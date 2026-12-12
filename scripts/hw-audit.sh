@@ -141,6 +141,27 @@ else
 	miss "dts 缺 adc-keys/recovery-key（无法长按复位进 MaskROM）"
 fi
 
+echo "== H10 关机链路（RK809 PMIC poweroff，2026-12-12 真机取证）=="
+# 真机取证：rk8xx_probe 在 devm_regmap_add_irq_chip 失败(-ENXIO, 0xf9)时直接 return，
+# 导致后面的 devm_register_sys_off_handler(POWER_OFF) 从未执行 → poweroff 只停机不断电。
+# 916 补丁把该致命返回降级为 dev_warn，让 poweroff handler 注册得以完成。
+if dts_has 'system-power-controller'; then
+	ok "dts rk809 节点声明 rockchip,system-power-controller（poweroff handler 注册前提）"
+else
+	miss "dts 缺 rockchip,system-power-controller → 内核不会注册 PMIC poweroff handler（无法关机）"
+fi
+POWEROFF_PATCH=$(patches_grep 'rk8xx-core.c.*poweroff|continuing without PMIC interrupts|keep poweroff handler')
+if [ -n "$POWEROFF_PATCH" ]; then
+	# 双重确认：补丁既要存在，也必须真的把致命 return 降级（不能只是空壳）
+	if grep -q 'continuing without PMIC interrupts' "$DEV"/kernel-patches/*.patch 2>/dev/null; then
+		ok "关机补丁存在且含 IRQ 失败降级逻辑: $(basename "$POWEROFF_PATCH" | head -1)"
+	else
+		miss "关机补丁存在但缺降级逻辑（poweroff handler 仍会被 IRQ 失败掐断）"
+	fi
+else
+	miss "缺 rk8xx IRQ 失败降级补丁 → 真机 probe 在 add_irq_chip 返回 -ENXIO，poweroff handler 不注册，无法关机"
+fi
+
 echo "== H5 存储 / 分区 =="
 if dts_has 'sdhci|sdmmc|mmc@'; then
 	ok "dts 含 eMMC/SD 节点"

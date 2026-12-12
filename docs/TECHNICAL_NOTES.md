@@ -81,6 +81,28 @@
 
 <!-- 2026-11-29 复位键行为层守卫 --> 系统运行时复位键除了「驱动链齐备」，**行为层**同样受守卫：`selftest.sh` 锁定定制 `/etc/rc.button/reset`（消除 1~4s 静默盲区、5s timeout 双触发长按判定、每次动作写 `g68-reset` 日志），`verify-critical.sh` 的 `RESET_KEY` 覆盖 `kmod-iio-rockchip-saradc` / `kmod-button-hotplug` / `kmod-input-core` 全链并做 config + manifest 双阶段断言；standalone 由 `docs/baseline.sha256` 冻结脚本指纹。跟随上游是「重建并复验」，不是守卫退化。
 
+#### 关机（poweroff）真正断电修复（2026-12-12，hybrid-full）
+
+**问题**：同硬件下群友飞牛固件能 `poweroff` 断电，本系列 OpenWrt 执行后只停机、风扇/电源不断。
+
+**取证（全程只读，未执行关机/刷机）**：
+
+| 证据 | 结果 | 含义 |
+| --- | --- | --- |
+| 真机 `/proc/kallsyms` | 有 `rk808_power_off`、`rk8xx_shutdown`、`devm_register_sys_off_handler`、`register_sys_off_handler` | 内核**已编译** poweroff 代码，缺 CONFIG 不是根因 |
+| 运行期 DT `/i2c@fdd40000/pmic@20/` | 存在 `rockchip,system-power-controller` | DTS 前提满足 |
+| 真机 `dmesg` | `rk8xx-i2c 0-0020: Failed to set masks in 0xf9: -6` → `error -ENXIO: Failed to add irq_chip` | PMIC INT 中断注册失败 |
+| 飞牛固件 DTB（`/leds`↔PMIC 交叉核对） | PMIC 节点同样是 `rockchip,rk809`、中断 `GPIO0_A3`、`pmic-reset-func=0`、`not-save-power-en=1` | 硬件描述一致，差异不在 DTS |
+| Linux 6.6 `drivers/mfd/rk8xx-core.c` | `devm_regmap_add_irq_chip()` 失败即 `return dev_err_probe(...)`；poweroff handler 注册在其**之后** | 根因：probe 提前返回，poweroff handler 从未注册 |
+
+**根因链**：本机 RK809 的 INT 脚未按 DTS 接到 GPIO0_A3 → `regmap_add_irq_chip` 写掩码寄存器 `0xf9`（RK817_INT_STS_MSK_REG0）返回 `-ENXIO` → `rk8xx_probe()` 致命返回 → 后面的 `devm_register_sys_off_handler(SYS_OFF_MODE_POWER_OFF_PREPARE, ..., rk808_power_off)` 被跳过 → 内核无 poweroff handler → `poweroff` 只停机不断电。飞牛固件用厂商 BSP 内核，对 IRQ 失败的处理不同（不掐断 probe），所以同样硬件能关机。
+
+**修复（`device/kernel-patches/916-rk8xx-keep-poweroff-on-irq-chip-failure.patch`）**：把 `if (ret) return dev_err_probe(...)` 改为 `dev_warn(...)` + `rk808->irq_data = NULL`，让 probe 继续走到 poweroff handler 注册。依据：`regmap_irq_get_domain(NULL)` 源码明确返回 NULL 安全，`devm_mfd_add_devices(..., NULL)` 仍注册 regulator/clkout/rtc 等基础 MFD 子设备，只是 IRQ 驱动的 pwrkey / RTC alarm 无中断（本机本来就没有该中断，零退化）。**关机本身只需经 I2C 写 RK817_SYS_CFG(3) 的 DEV_OFF 位，不依赖 PMIC 中断**。对中断正常的板子：不触发失败→无警告→行为完全不变。
+
+**防退化**：`verify-poweroff.sh` 三层守卫（DTS 锚点 / 补丁降级语义 / 对 6.6 源码 `git apply --check`）+ `hw-audit.sh` H10 + `selftest.sh` 关键补丁 916；接入 `build.yml`。内核升级导致 `rk8xx-core.c` 上下文变化、补丁无法干净应用时主动失败，提示重新适配，绝不静默产出「关不了机」的固件。
+
+**验证**：`916` 补丁对上游 v6.6 `rk8xx-core.c` `git apply --check` 通过，应用后确认 `irq_data=NULL` 降级分支正确；三层守卫本地实测全 `[OK]`。真机刷入后的断电效果仍需用户刷入 `hybrid-full` 构建产物实测（本次未刷机、未改真机）。
+
 ### 10.1 为什么叫“杂交”（Hybrid）
 
 不在 iStoreOS 里维护长期分叉的内核 / 设备树；设备层以**整文件 overlay** 交付，上游升级时冲突面最小。
@@ -174,6 +196,7 @@ configs/
 10. **蜂窝能力保持整体移除 + Modem 菜单隐藏**：config 中 32 个蜂窝包必须全部为 `is not set`（`verify-critical.sh` 两阶段守卫拦截重新引入），SMSC 以太网 PHY 驱动必须保留；`zz-hide-modem.json`（含 `admin/modem` 顶级节点）与 `91-g68-hide-modem-entry` 作为兜底必须投递且内容不被破坏；`zz-samba4-label.json` 保证 Samba4 标签为“网络共享++”。
 11. **内核补丁必须真实生效**：编译后打过补丁的 `dwmac-rk.c` 必须含 910/913/915 的应用后代码，板级 DTS 必须含 `pipegrf`/`sgmii-mac-sel`。包齐全 ≠ 网络可用（历史事故：补丁 hunk 静默失败导致刷入后 LAN 全瘫）。
 12. **系统运行时复位键恢复出厂链路完整且不退化**：DTS 必须 `KEY_RESTART`（禁 `KEY_F12`）、config 必须 `CONFIG_PACKAGE_kmod-iio-rockchip-saradc=y`、**最终 `packages.manifest` 必须真的含该驱动**；`selftest.sh` 静态三断言 + `verify-critical.sh` config/manifest 双阶段断言任一失配即 fail-fast。上游更新不得摘除守卫挂载点（跟随的是功能更新，不是守卫退化）。
+13. **关机（poweroff）真正断电链路完整且不退化**：DTS 的 `&i2c0/rk809` 必须保留 `rockchip,system-power-controller`；`device/kernel-patches/916-*.patch` 必须存在且保持「IRQ chip 初始化失败时降级为 dev_warn 并继续 probe」的语义（不得删除 poweroff handler 注册）；`verify-poweroff.sh` 三层守卫（DTS 锚点 / 补丁语义 / 对 6.6 源码可应用性）+ `hw-audit.sh` H10 任一失败即阻断构建。上游升级内核后若 `rk8xx-core.c` 改动导致 916 无法干净应用，`verify-poweroff.sh` 的 `git apply --check` 会主动失败，提示重新适配——绝不产出「`poweroff` 只停机不断电」的固件。
 
 ### 10.6 上游更新不变量如何被守住
 
@@ -189,6 +212,7 @@ configs/
 | **系统运行时 Reset 恢复出厂** | DTS `recovery-key` → `KEY_RESTART`（整文件 overlay）+ config 显式选 `kmod-iio-rockchip-saradc`；`adc-keys` 由 24.10 内核 builtin | `selftest.sh` 正向（`KEY_RESTART`）/ 反向（禁 `KEY_F12`）/ config 必选三断言 + `hw-audit.sh` 锚点核对；`verify-critical.sh` 在 defconfig 后的 `.config` 与最终 `packages.manifest` 各断言一次 `RESET_KEY`，缺驱动即阻断构建 / 禁止发布（2026-11-28 漏包事故不再重演） |；另由 `selftest.sh` 行为层守卫锁定定制 `rc.button/reset`，防 1~4s 静默盲区回退；另由 `selftest.sh` 锁定电源灯双频反馈与零裸 GPIO 写入
 | **DNS 唯一性**（dnsmasq-full 替代 dnsmasq） | config 显式二选一 | `selftest` §10 + defconfig 检查 + `verify-critical.sh` 三处确认互斥 |
 | **蜂窝能力整体移除**（用户决策，不含 4G/5G/短信） | config 显式关闭 32 个蜂窝包（`is not set`） | `selftest` §14 + `verify-critical.sh` 在 defconfig 后与 manifest 各查一次：任一蜂窝包重新出现即失败，同时反向锁定 SMSC 以太网 PHY 驱动不被误禁 |
+| **关机真正断电**（RK809 PMIC poweroff） | DTS `&i2c0/rk809` 保留 `rockchip,system-power-controller`；`device/kernel-patches/916-*.patch` 把 `rk8xx_probe()` 里 `devm_regmap_add_irq_chip` 的致命返回降级为 `dev_warn`，让后面的 poweroff handler 注册得以执行 | `verify-poweroff.sh` 三层守卫（DTS 锚点 + 补丁降级语义 + 对源码树 `git apply --check`）+ `hw-audit.sh` H10 + `selftest` 关键补丁 916；内核升级导致 `rk8xx-core.c` 上下文变化时主动失败，提示重新适配补丁 |
 
 > 换言之：上游更新只会带来"重新构建并复验"，任何会让 LAN/WAN、长按进 MaskROM 或系统运行时复位键恢复出厂失效、或把蜂窝能力带回的变化都会在中途 fail-fast，而不是产出一个刷入后拿不到 IP 或带多余蜂窝应用的固件。若上游升级 u-boot 或内核大版本，`apply-device.sh` 的版本守卫会主动报错停下，提示基于新版本重新移植 overlay——绝不带病构建。
 

@@ -129,6 +129,9 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: 硬件级内容审核（hw-audit，dts ↔ 驱动/配置）
         run: sh scripts/hw-audit.sh
+      - name: 关机链路守卫（RK809 PMIC poweroff，916 补丁可应用性）
+        shell: bash
+        run: HW_ROOT=istoreos sh scripts/verify-poweroff.sh 2>&1 | tee poweroff-guard.log
       - name: defconfig 合理性检查
         shell: bash
         run: |

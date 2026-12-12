@@ -1,0 +1,44 @@
+From: G68 hybrid CI <ci@local>
+Subject: [PATCH] mfd: rk8xx: keep poweroff handler when irq_chip init fails
+
+On the NSY G68-Plus RK3568 board the RK809 PMIC INT line is not wired to
+GPIO0_A3 as the vendor DTS claims. devm_regmap_add_irq_chip() fails with
+-ENXIO ("Failed to set masks in 0xf9"), and the unconditional error return
+in rk8xx_probe() skips registration of the system poweroff handler further
+down. Result: the kernel has no PMIC poweroff path and `poweroff` only halts
+the CPU without cutting power.
+
+Poweroff/restart do not need the PMIC IRQ chip -- they just write
+RK817_SYS_CFG(3) over I2C. So downgrade the irq_chip failure to a warning
+and let probe continue with irq_data == NULL. regmap_irq_get_domain(NULL)
+already returns NULL safely, so MFD cells (regulator/clkout/rtc) still get
+added; only IRQ-driven subdevices (pwrkey, rtc alarm) lose their interrupt,
+which this board never had working anyway.
+
+This restores `poweroff` on boards whose PMIC interrupt is absent/broken
+while leaving correctly-wired boards completely unchanged (no failure ->
+no warning -> identical behavior).
+
+Upstream reference for the register/bit used:
+  commit 0969a6f ("mfd: rk808: Add poweroff and reboot support for rk809 pmic")
+
+--- a/drivers/mfd/rk8xx-core.c
++++ b/drivers/mfd/rk8xx-core.c
+@@ -667,7 +667,15 @@ int rk8xx_probe(struct device *dev, int variant, unsigned int irq, struct regmap
+ 	ret = devm_regmap_add_irq_chip(dev, rk808->regmap, irq,
+ 				       IRQF_ONESHOT | dual_support, -1,
+ 				       rk808->regmap_irq_chip, &rk808->irq_data);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "Failed to add irq_chip\n");
++	if (ret) {
++		/*
++		 * G68-Plus: RK809 INT not wired -> -ENXIO here. Do not abort
++		 * probe: poweroff/restart handler registration below does not
++		 * depend on the IRQ chip, and `poweroff` must still work.
++		 * irq_data stays NULL; regmap_irq_get_domain(NULL) -> NULL.
++		 */
++		dev_warn(dev, "Failed to add irq_chip (%d); continuing without PMIC interrupts (poweroff still available)\n", ret);
++		rk808->irq_data = NULL;
++	}
+ 
+ 	for (i = 0; i < nr_pre_init_regs; i++) {

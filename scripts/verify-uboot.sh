@@ -205,23 +205,32 @@ if [ "$MODE" = "built" ]; then
 		has_str 'adc_channel_single_shot' "$BIN" \
 			&& ok "二进制含 ADC 采样符号" || bad "二进制缺 ADC 采样符号"
 		if has_ci 'bootflow|bootstd' "$BIN"; then
-			ok "产物已含 bootstd/bootflow：按目标态清单强判"
+			ok "产物含 bootstd/bootflow：按目标态清单强判"
 			CFG2=$(find "$ROOT/build_dir" -path '*u-boot-*/.config' 2>/dev/null | grep -E 'nsy-g68' | head -1 || true)
 			if [ -n "$CFG2" ]; then
 				while IFS= read -r line; do
 					case "$line" in ''|'#'*) continue ;; esac
 					grep -qx "$line" "$CFG2" && ok ".config: $line" || bad ".config 缺 $line"
 				done < "$SYMF"
-				if grep -qx 'CONFIG_CMD_BOOTFLOW=y' "$CFG2"; then
-					bad ".config 出现不存在的 CONFIG_CMD_BOOTFLOW=y"
+				# 版本感知：CMD_BOOTFLOW 在 2024.10 是合法符号，2026.04 起才被移除。
+				# 不得用 2026.04 的事实去判当前基线产物（2026-12-13 CI run#1 误报根因）。
+				UBVER=$(grep -aoE 'U-Boot 20[0-9]{2}\.[0-9]{2}' "$BIN" 2>/dev/null | head -1 || true)
+				if printf '%s' "$UBVER" | grep -Eq 'U-Boot 20(2[6-9]|[3-9][0-9])'; then
+					if grep -qx 'CONFIG_CMD_BOOTFLOW=y' "$CFG2"; then
+						bad "U-Boot ${UBVER#U-Boot }（2026.04+）不应再有 CONFIG_CMD_BOOTFLOW=y"
+					else
+						ok "${UBVER#U-Boot }: 无过时的 CONFIG_CMD_BOOTFLOW"
+					fi
+				elif grep -qx 'CONFIG_CMD_BOOTFLOW=y' "$CFG2"; then
+					info "${UBVER:-U-Boot 2024.10 基线}: CONFIG_CMD_BOOTFLOW=y 为合法基线符号"
 				else
-					ok ".config 未误用 CONFIG_CMD_BOOTFLOW"
+					ok "${UBVER:-U-Boot 基线}: 未选 CMD_BOOTFLOW"
 				fi
 			else
 				bad "找到 bootstd 产物但未找到 u-boot .config"
 			fi
 		else
-			info "当前产物无 bootstd/bootflow（2024.10 基线）：目标态符号留待 P1/P2，不判失败"
+			info "当前产物无 bootstd/bootflow：目标态符号留待 P1/P2，不判失败"
 		fi
 	else
 		bad "未找到 G68 的 u-boot-rockchip.bin"

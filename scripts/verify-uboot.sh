@@ -1,0 +1,233 @@
+#!/bin/sh
+# =============================================================================
+#  U-Boot 自检（方案 B）：按键链 + 引导链 + SPI 打包 + 固件守卫不退化
+#
+#  用法:
+#    sh scripts/verify-uboot.sh --repo
+#    sh scripts/verify-uboot.sh <iStoreOS源码根>            # 应用后
+#    sh scripts/verify-uboot.sh <iStoreOS源码根> --built    # 产物级
+#
+#  设计边界（重要）：
+#    当前固件仍是 U-Boot 2024.10 基线（OVERLAY_BASE=2024.10）。
+#    device/uboot/spi/ 是方案 B 的「目标态」资产，不进入固件构建链。
+#    只有当产物真的出现 bootstd/bootflow 时才按目标态清单强判，
+#    因此本守卫可在现有构建链上常驻，不会阻断固件构建。
+#
+#  本脚本只新增断言，不替换/弱化 verify-maskrom.sh 等既有守卫。
+# =============================================================================
+set -eu
+if [ "${1:-}" = "--repo" ]; then
+	ROOT=""
+	MODE="repo"
+else
+	ROOT="${1:?用法: verify-uboot.sh --repo | verify-uboot.sh <root> [--built]}"
+	MODE="applied"
+fi
+[ "${2:-}" = "--built" ] && MODE="built"
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+DEV="$HERE/device"
+UB="${ROOT:+$ROOT/package/boot/uboot-rockchip}"
+FAIL=0
+ok()   { printf '  [OK]   %s\n' "$*"; }
+bad()  { printf '  [FAIL] %s\n' "$*"; FAIL=$((FAIL+1)); }
+info() { printf '  [INFO] %s\n' "$*"; }
+# 产物字符串检查：CI 用 binutils 的 strings；Windows Git Bash 无 strings 时用 grep -a 等价回退。
+has_str() {
+	if command -v strings >/dev/null 2>&1; then
+		strings "$2" 2>/dev/null | grep -qF "$1"
+	else
+		grep -aqF "$1" "$2"
+	fi
+}
+has_ci() {
+	if command -v strings >/dev/null 2>&1; then
+		strings "$2" 2>/dev/null | grep -qiE "$1"
+	else
+		grep -aqiE "$1" "$2"
+	fi
+}
+
+echo "== [uboot] 1. 方案 B 设计资产（repo）=="
+for f in device/uboot/spi/bootstd.env \
+         device/uboot/spi/bootstd-symbols.txt \
+         device/uboot/spi/pack-spi.sh \
+         device/uboot/spi/SCHEME-B.md; do
+	[ -s "$HERE/$f" ] && ok "$f" || bad "缺 $f"
+done
+
+ENVF="$DEV/uboot/spi/bootstd.env"
+SYMF="$DEV/uboot/spi/bootstd-symbols.txt"
+PACK="$DEV/uboot/spi/pack-spi.sh"
+if [ -s "$ENVF" ]; then
+	grep -qx 'bootcmd=bootflow scan -lb' "$ENVF" \
+		&& ok "env: bootcmd=bootflow scan -lb" \
+		|| bad "env bootcmd 不是 bootflow scan -lb"
+	grep -qx 'boot_targets=usb nvme mmc0 dhcp' "$ENVF" \
+		&& ok "env: 启动顺序 usb → nvme → mmc0 → dhcp" \
+		|| bad "env boot_targets 顺序不对"
+	grep -qx 'fdtfile=rockchip/rk3568-nsy-g68-plus.dtb' "$ENVF" \
+		&& ok "env: fdtfile 指向板级 DTB" \
+		|| bad "env fdtfile 不对"
+	if grep -q 'rockusb' "$ENVF"; then
+		bad "env 依赖 rockusb（本机 U-Boot 实测无此命令）"
+	else
+		ok "env 不依赖 rockusb"
+	fi
+fi
+if [ -s "$SYMF" ]; then
+	for sym in CONFIG_BOOTSTD=y CONFIG_BOOTSTD_FULL=y CONFIG_BOOTSTD_DEFAULTS=y \
+	           CONFIG_BOOTMETH_SCRIPT=y CONFIG_CMD_BOOTFLOW_FULL=y \
+	           CONFIG_NVME_PCI=y CONFIG_PCIE_DW_ROCKCHIP=y CONFIG_CMD_USB=y \
+	           CONFIG_ADC=y CONFIG_SPL_ADC=y CONFIG_SARADC_ROCKCHIP=y \
+	           CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200; do
+		grep -qx "$sym" "$SYMF" && ok "符号清单: $sym" || bad "符号清单缺 $sym"
+	done
+	if grep -q '^CONFIG_CMD_BOOTFLOW=y' "$SYMF"; then
+		bad "符号清单含不存在的 CONFIG_CMD_BOOTFLOW=y"
+	else
+		ok "符号清单未误用 CONFIG_CMD_BOOTFLOW"
+	fi
+fi
+if [ -s "$PACK" ]; then
+	grep -q 'count=32' "$PACK" && ok "打包: 32MiB 铺底" || bad "打包未铺满 32MiB"
+	grep -Fq "tr '\\000' '\\377'" "$PACK" && ok "打包: 0xff 擦除态" || bad "打包未用 0xff 铺底"
+	grep -q 'conv=notrunc' "$PACK" && ok "打包: binman 产物覆盖写入" || bad "打包缺 conv=notrunc"
+	grep -q 'sha256sum' "$PACK" && ok "打包: 输出 sha256" || bad "打包缺 sha256sum"
+	if grep -qE '/dev/(nvme|mmcblk|mtd)' "$PACK"; then
+		bad "打包脚本出现真实块设备（误写风险）"
+	else
+		ok "打包脚本只写普通文件"
+	fi
+fi
+
+echo "== [uboot] 2. 按键链反向守卫（拒绝主线两个静默失效坑）=="
+BM="$DEV/uboot/overlay/arch/arm/mach-rockchip/boot_mode.c"
+DEF="$DEV/uboot/static/nsy-g68-plus-rk3568_defconfig"
+if [ -s "$BM" ]; then
+	grep -Eq '^#define[[:space:]]+RK_DNL_ADC_CHAN[[:space:]]+0' "$BM" \
+		&& ok "ADC 通道 0（本机实测按键通道）" \
+		|| bad "overlay 未声明 ADC 通道 0"
+	# 只看有效代码行：overlay 的注释里会解释"不要写空桩"，不能把注释当回归。
+	BMCODE=$(grep -vE '^[[:space:]]*(\*|//)' "$BM" || true)
+	if printf '%s\n' "$BMCODE" | grep -Eq 'adc_channel_single_shot\(dev->name,[[:space:]]*1,'; then
+		bad "主线硬编码 ADC 通道 1 回归（按键会静默失效）"
+	else
+		ok "无 ADC 通道 1 硬编码"
+	fi
+	if printf '%s\n' "$BMCODE" | grep -Eq '#if[[:space:]]*\(CONFIG_ROCKCHIP_BOOT_MODE_REG[[:space:]]*==[[:space:]]*0\)'; then
+		bad "BOOT_MODE_REG==0 空桩回归（整段按键逻辑会被编译掉）"
+	else
+		ok "无 BOOT_MODE_REG==0 空桩"
+	fi
+	grep -q '#define CONFIG_ROCKCHIP_BOOT_MODE_REG 0xfdc20200' "$BM" \
+		&& ok "overlay 自带寄存器兜底 0xfdc20200" \
+		|| bad "overlay 缺寄存器兜底"
+	grep -q 'BOOT_BROM_DOWNLOAD\|0xEF08A53C' "$BM" \
+		&& ok "写 BROM magic 的路径存在" \
+		|| bad "缺 BROM magic 写入"
+else
+	bad "缺 boot_mode.c overlay"
+fi
+grep -qx 'CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200' "$DEF" \
+	&& ok "defconfig: BOOT_MODE_REG=0xfdc20200" \
+	|| bad "defconfig 缺 BOOT_MODE_REG=0xfdc20200"
+for sym in CONFIG_ADC=y CONFIG_SPL_ADC=y CONFIG_SARADC_ROCKCHIP=y; do
+	grep -qx "$sym" "$DEF" && ok "defconfig: $sym" || bad "defconfig 缺 $sym"
+done
+
+echo "== [uboot] 3. 固件守卫不退化 / SPI 资产不进固件构建 =="
+for f in scripts/verify-maskrom.sh scripts/verify-critical.sh scripts/verify-network.sh \
+         scripts/verify-poweroff.sh scripts/check-lf.sh scripts/check-partition-table.py; do
+	[ -s "$HERE/$f" ] && ok "守卫存在: $f" || bad "守卫缺失: $f"
+done
+WF="$HERE/.github/workflows/build.yml"
+for pat in 'verify-critical.sh config' 'verify-critical.sh manifest' \
+           'verify-network.sh source' 'verify-poweroff.sh' \
+           'check-partition-table.py' 'verify-maskrom.sh istoreos --built' \
+           'verify-uboot.sh'; do
+	grep -Fq "$pat" "$WF" && ok "CI 挂载: $pat" || bad "CI 缺挂载: $pat"
+done
+SELF="$HERE/scripts/selftest.sh"
+for pat in 'verify-maskrom.sh' 'check-lf.sh' 'verify-uboot.sh'; do
+	grep -Fq "$pat" "$SELF" && ok "selftest 挂载: $pat" || bad "selftest 缺挂载: $pat"
+done
+CFG="$HERE/configs/g68-hybrid.config"
+grep -qx 'CONFIG_TARGET_rockchip_armv8_DEVICE_nsy_g68-plus=y' "$CFG" \
+	&& ok "固件目标未变: G68 设备已选中" || bad "固件目标被改动"
+grep -qx 'CONFIG_PACKAGE_dnsmasq-full=y' "$CFG" \
+	&& ok "固件网络守卫未变: dnsmasq-full" || bad "dnsmasq-full 丢失"
+if grep -qx 'CONFIG_PACKAGE_dnsmasq=y' "$CFG"; then
+	bad "dnsmasq 与 dnsmasq-full 同时选中"
+else
+	ok "dnsmasq 互斥关系未变"
+fi
+if grep -qx '2024.10' "$DEV/uboot/OVERLAY_BASE"; then
+	ok "OVERLAY_BASE 仍锁 2024.10（未接 2026.04 升级）"
+else
+	bad "OVERLAY_BASE 被改动（需重新生成 overlay，属 P1/P2）"
+fi
+if grep -q 'device/uboot/spi' "$HERE/scripts/apply-device.sh"; then
+	bad "SPI 资产被注入固件构建链（会与现有固件冲突）"
+else
+	ok "SPI 资产与固件构建链隔离"
+fi
+
+if [ "$MODE" != "repo" ]; then
+	echo "== [uboot] 4. 应用结果（$MODE）=="
+	if [ -d "$UB" ]; then
+		if ls "$UB"/patches-* >/dev/null 2>&1; then
+			bad "源码树出现 patches-*（overlay-only 被破坏）"
+		else
+			ok "源码树仍为 overlay-only"
+		fi
+		for f in arch/arm/mach-rockchip/boot_mode.c \
+		         arch/arm/mach-rockchip/Makefile \
+		         arch/arm/mach-rockchip/rk3568/rk3568.c \
+		         arch/arm/dts/Makefile; do
+			cmp -s "$DEV/uboot/overlay/$f" "$UB/src/$f" \
+				&& ok "overlay 生效: $f" || bad "overlay 未生效/被改写: $f"
+		done
+		cmp -s "$DEF" "$UB/src/configs/nsy-g68-plus-rk3568_defconfig" \
+			&& ok "defconfig 与库存一致" || bad "defconfig 与库存不一致"
+	else
+		bad "找不到源码树 U-Boot 包目录: $UB"
+	fi
+fi
+
+if [ "$MODE" = "built" ]; then
+	echo "== [uboot] 5. 产物级（built）=="
+	BIN=$(find "$ROOT/build_dir" -name 'u-boot-rockchip.bin' -path '*nsy-g68-plus*' 2>/dev/null | head -1 || true)
+	[ -n "$BIN" ] || BIN=$(find "$ROOT/staging_dir" -name '*nsy-g68-plus*u-boot-rockchip.bin' 2>/dev/null | head -1 || true)
+	if [ -n "$BIN" ]; then
+		ok "产物: $BIN ($(stat -c%s "$BIN" 2>/dev/null || echo '?') 字节)"
+		has_str 'download key pressed' "$BIN" \
+			&& ok "二进制含按键路径字符串" || bad "二进制缺按键路径字符串"
+		has_str 'adc_channel_single_shot' "$BIN" \
+			&& ok "二进制含 ADC 采样符号" || bad "二进制缺 ADC 采样符号"
+		if has_ci 'bootflow|bootstd' "$BIN"; then
+			ok "产物已含 bootstd/bootflow：按目标态清单强判"
+			CFG2=$(find "$ROOT/build_dir" -path '*u-boot-*/.config' 2>/dev/null | grep -E 'nsy-g68' | head -1 || true)
+			if [ -n "$CFG2" ]; then
+				while IFS= read -r line; do
+					case "$line" in ''|'#'*) continue ;; esac
+					grep -qx "$line" "$CFG2" && ok ".config: $line" || bad ".config 缺 $line"
+				done < "$SYMF"
+				if grep -qx 'CONFIG_CMD_BOOTFLOW=y' "$CFG2"; then
+					bad ".config 出现不存在的 CONFIG_CMD_BOOTFLOW=y"
+				else
+					ok ".config 未误用 CONFIG_CMD_BOOTFLOW"
+				fi
+			else
+				bad "找到 bootstd 产物但未找到 u-boot .config"
+			fi
+		else
+			info "当前产物无 bootstd/bootflow（2024.10 基线）：目标态符号留待 P1/P2，不判失败"
+		fi
+	else
+		bad "未找到 G68 的 u-boot-rockchip.bin"
+	fi
+fi
+
+echo
+[ "$FAIL" -gt 0 ] && { echo "U-Boot 自检失败：$FAIL 项"; exit 1; }
+echo "U-Boot 自检通过 ✅（按键链 / 引导链 / SPI 资产 / 固件守卫不退化）"

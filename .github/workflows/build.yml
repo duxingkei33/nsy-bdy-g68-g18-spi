@@ -314,6 +314,11 @@ jobs:
         run: |
           set -euo pipefail
           sh scripts/verify-maskrom.sh istoreos --built
+      - name: U-Boot 方案 B 自检（按键链/引导链/固件守卫不退化，产物级）
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh scripts/verify-uboot.sh istoreos --built 2>&1 | tee uboot-selftest.log
   build:
     needs: [ prepare, uboot-check ]
     if: always() && needs.prepare.result == 'success' && needs.uboot-check.result == 'success' && (inputs.stage == 'full' || github.event_name != 'workflow_dispatch')

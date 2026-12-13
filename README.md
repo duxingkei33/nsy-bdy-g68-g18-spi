@@ -96,6 +96,16 @@
 
 > 升级镜像约 **100 MiB**（squashfs 压缩后）；`rootfs_data` 文件系统在首次启动时自动创建。
 
+### 3.4 U-Boot 自检与 SPI 方案 B 资产
+
+本仓 U-Boot 仍为 **2024.10 基线**（`device/uboot/OVERLAY_BASE` 锁定），长按 Reset 进 MaskROM 的 overlay 投递方式不变。新增的 U-Boot 自检只做**加严**，不改固件目标、不动既有守卫：
+
+- `scripts/verify-uboot.sh`：`--repo` / 应用后 / `--built` 三模式，检查按键链（ADC 通道 0、`0xfdc20200`、无主线空桩）、引导链目标态、SPI 打包约束，以及**固件守卫不退化**（`verify-critical` / `verify-network` / `verify-poweroff` / `check-partition-table.py` 的 CI 挂载点仍在）。
+- `scripts/verify-maskrom.sh`：新增两条**反向断言**，拒绝主线 2026.04 的「ADC 通道写死 1」与「`BOOT_MODE_REG==0` 空桩」回归；原有断言一条未删。
+- `device/uboot/spi/`：`bootstd.env`、`bootstd-symbols.txt`、`pack-spi.sh`、`SCHEME-B.md` 是方案 B（SPI 负责按键 + USB/NVMe/eMMC 引导）的**目标态资产**，**不进入 eMMC 固件构建链**；P3 真机验证通过前不代表已支持 NVMe 启动。
+
+> 真正把 U-Boot 升到 2026.04 属于 P1/P2，会触发 `OVERLAY_BASE` 版本守卫——那是预期行为，必须重新生成 overlay 并复验，不要绕过。
+
 ---
 
 ## 四、刷机前注意事项

@@ -55,6 +55,29 @@ grep -q "set_back_to_bootrom_dnl_flag" "$O/arch/arm/mach-rockchip/boot_mode.c" &
 grep -q "0xEF08A53C\|EF08A53C" "$O/arch/arm/mach-rockchip/boot_mode.c" && ok "boot_mode.c: BROM magic 0xEF08A53C" || bad "boot_mode.c 缺 magic"
 grep -q "RK_DNL_ADC_CHAN" "$O/arch/arm/mach-rockchip/boot_mode.c" && ok "boot_mode.c: ADC 通道可覆盖(默认 0)" || bad "boot_mode.c 缺 RK_DNL_ADC_CHAN"
 grep -q "0xfdc20200" "$O/arch/arm/mach-rockchip/boot_mode.c" && ok "boot_mode.c: 寄存器地址 0xfdc20200（自带兜底）" || bad "boot_mode.c 缺 0xfdc20200 兜底"
+
+# ---- 反向守卫：主线 2026.04 的两个静默失效坑（2026-12-13 新增，只加不删）----
+# 坑 1：主线把 ADC 通道写死为 1；本机按键在通道 0，采通道 1 永远读不到按下。
+# 坑 2：主线留了 "#if (CONFIG_ROCKCHIP_BOOT_MODE_REG == 0) { return 0; }" 空桩，
+#       宏未定义时整段按键逻辑被编译掉，产物里 printf 还在但 forever 不触发。
+# 移植到 2026.04 时若有人把 overlay 退回主线原版，这里必须第一时间失败。
+BM="$O/arch/arm/mach-rockchip/boot_mode.c"
+grep -Eq '^#define[[:space:]]+RK_DNL_ADC_CHAN[[:space:]]+0' "$BM" \
+	&& ok "反向断言: ADC 通道 0（非主线硬编码 1）" \
+	|| bad "反向断言失败: overlay 未声明 ADC 通道 0"
+# 只看有效代码行：overlay 注释里会解释"不要写空桩"，不能把注释当回归。
+BMCODE=$(grep -vE '^[[:space:]]*(\*|//)' "$BM" || true)
+if printf '%s\n' "$BMCODE" | grep -Eq 'adc_channel_single_shot\(dev->name,[[:space:]]*1,'; then
+	bad "反向断言失败: ADC 通道 1 硬编码回归"
+else
+	ok "反向断言: 无 ADC 通道 1 硬编码"
+fi
+if printf '%s\n' "$BMCODE" | grep -Eq '#if[[:space:]]*\(CONFIG_ROCKCHIP_BOOT_MODE_REG[[:space:]]*==[[:space:]]*0\)'; then
+	bad "反向断言失败: BOOT_MODE_REG==0 空桩回归（按键会静默失效）"
+else
+	ok "反向断言: 无 BOOT_MODE_REG==0 空桩"
+fi
+
 grep -q "spl_board_init" "$O/arch/arm/mach-rockchip/rk3568/rk3568.c" && ok "rk3568.c: spl_board_init" || bad "rk3568.c 缺 spl_board_init"
 grep -q "setup_boot_mode" "$O/arch/arm/mach-rockchip/rk3568/rk3568.c" && ok "rk3568.c: 调 setup_boot_mode" || bad "rk3568.c 未调 setup_boot_mode"
 grep -q "obj-y += boot_mode.o" "$O/arch/arm/mach-rockchip/Makefile" && ok "Makefile: boot_mode.o 编入 SPL" || bad "Makefile 未把 boot_mode.o 编入 SPL"

@@ -96,6 +96,16 @@
 
 > 升级镜像约 **100 MiB**（squashfs 压缩后）；`rootfs_data` 文件系统在首次启动时自动创建。
 
+### 3.4 U-Boot 自检与 SPI 方案 B 资产
+
+本仓 U-Boot 仍为 **2024.10 基线**（`device/uboot/OVERLAY_BASE` 锁定），长按 Reset 进 MaskROM 的 overlay 投递方式不变。新增的 U-Boot 自检只做**加严**，不改固件目标、不动既有守卫：
+
+- `scripts/verify-uboot.sh`：`--repo` / 应用后 / `--built` 三模式，检查按键链（ADC 通道 0、`0xfdc20200`、无主线空桩）、引导链目标态、SPI 打包约束，以及**固件守卫不退化**（`verify-critical` / `verify-network` / `verify-poweroff` / `check-partition-table.py` 的 CI 挂载点仍在）。
+- `scripts/verify-maskrom.sh`：新增两条**反向断言**，拒绝主线 2026.04 的「ADC 通道写死 1」与「`BOOT_MODE_REG==0` 空桩」回归；原有断言一条未删。
+- `device/uboot/spi/`：`bootstd.env`、`bootstd-symbols.txt`、`pack-spi.sh`、`SCHEME-B.md` 是方案 B（SPI 负责按键 + USB/NVMe/eMMC 引导）的**目标态资产**，**不进入 eMMC 固件构建链**；P3 真机验证通过前不代表已支持 NVMe 启动。
+
+> 真正把 U-Boot 升到 2026.04 属于 P1/P2，会触发 `OVERLAY_BASE` 版本守卫——那是预期行为，必须重新生成 overlay 并复验，不要绕过。
+
 ---
 
 ## 四、刷机前注意事项
@@ -197,6 +207,7 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 - **SSL 栈为 mbedtls**：不选 `luci-ssl-openssl`（会与基座 `libustream-mbedtls` 冲突）。
 - **网口 1000 Mb/s**：SGMII 1000 Mb/s fixed-link 工作（真机实测）。
 - **需真机验收**：LAN/WAN、eMMC/USB、长按 Reset、中文界面与商城建议实机逐项确认。
+- **NVMe 启动尚未真机验证**：本仓仍以 **eMMC** 为交付目标。方案 B（自建 SPI U-Boot 实现「长按 Reset 进 MaskROM + USB/NVMe/eMMC 顺序引导」）目前只落地了自检与目标态资产（`device/uboot/spi/`），**未刷机验证、不宣称支持 NVMe 启动**；细节见[3.4 节](#34-u-boot-自检与-spi-方案-b-资产)。
 
 ---
 
@@ -213,6 +224,8 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 | 服务菜单里找不到 Modem / Cellular Network | 这是刻意移除的：固件不含任何 4G/5G/短信能力，如需蜂窝请另刷带蜂窝的版本 |
 | 服务里两个“网络共享”分别是什么 | “网络共享++”是 samba4，“网络共享”是 ksmbd；默认启用 samba4、关闭 ksmbd 自启，二者共用 445 端口不可同时自启 |
 | 上游 iStoreOS 更新后会不会把 LAN / 长按进 MaskROM 改坏 | 不会静默改坏：上游变更会自动触发重建，关键网络包与复位键链路在构建时逐项校验，任一漂移即阻断构建，不会发布带病固件 |
+| 能不能把固件写进 NVMe / 拆掉 eMMC 用 NVMe | 当前交付不支持：RK3568 BootROM 只认 SPI/eMMC/SDMMC，NVMe 不在枚举列表；拆掉 eMMC 后 RKDevTool 不会自动刷 NVMe，刷进去也因无引导固件起不来。要走 NVMe 需先刷支持 NVMe 的 SPI（方案 B，尚待真机验证），再用 U盘跳板 `dd` 落盘，见[3.4 节](#34-u-boot-自检与-spi-方案-b-资产) |
+| 刷了第三方 U盘版 SPI 后进不了 MaskROM 怎么办 | 该 SPI 通常撤回了长按 Reset 进 MaskROM，需拆机短接 SPI 测试点进 MaskROM 回退（先备份原机 32MB SPI）；本仓自建方案的目的正是保住按键，但须 P3 真机验证 |
 
 ---
 
@@ -234,8 +247,10 @@ git clone https://github.com/iiibeloved/istoreos-hybrid-g68.git
 cd istoreos-hybrid-g68
 git clone --depth 1 -b istoreos-24.10 https://github.com/istoreos/istoreos.git
 sh scripts/apply-device.sh istoreos          # 注入设备层（含小包源 feeds.conf、分区表、复位键脚本）
-sh scripts/selftest.sh istoreos              # 静态自检：配置/补丁/脚本行尾
+sh scripts/selftest.sh istoreos              # 静态自检：配置/补丁/脚本行尾/U-Boot 方案 B 自检
 sh scripts/hw-audit.sh                       # 硬件级审核：DTS ↔ 驱动/配置交叉核对
+sh scripts/verify-uboot.sh --repo            # 只查本仓：按键链/引导链资产/固件守卫不退化（无需源码树）
+sh scripts/verify-uboot.sh istoreos          # 查应用结果：overlay 是否完整投递且未被改写
 ```
 
 **③ 更新 feeds 并锁定版本**（`../scripts`、`../configs` 指本仓库根目录）：
@@ -298,6 +313,7 @@ sh ../scripts/verify-critical.sh manifest ../packages.manifest # 最终产物包
 本 README 只讲**怎么用**。以下踩坑记录、实现路径与构建机制已整理到独立档案，供查询与学习：
 
 - [docs/TECHNICAL_NOTES.md](docs/TECHNICAL_NOTES.md) —— 复位键依赖链与静默盲区修复、电源灯选型过程、关键机制、构建流水线、仓库结构、不变量清单、上游更新如何守住。本地编译命令见[十、本地编译](#十本地编译)。
+- [device/uboot/spi/SCHEME-B.md](device/uboot/spi/SCHEME-B.md) —— 方案 B 的 SPI 引导目标形态、关键约束（通道 0 / 空桩 / bootstd 符号）、与固件构建链的隔离关系、刷写回退与 P3 真机 Gate。目标态资产在 `device/uboot/spi/`（`bootstd.env`、`bootstd-symbols.txt`、`pack-spi.sh`），**未真机验证**。
 
 ---
 

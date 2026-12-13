@@ -19,6 +19,11 @@ echo "== 0.5 文本文件行尾守卫（.gitattributes 强制 LF + 工作区/ind
 # 统一交给 check-lf.sh：仓库属性 + 工作区 + git index 三层校验。
 sh "$HERE/scripts/check-lf.sh" || FAIL=$((FAIL+1))
 
+echo "== 0.6 U-Boot 方案 B 自检（按键链 / 引导链 / 固件守卫不退化）=="
+# 2026-12-13 新增：只做加严，不替换 verify-maskrom / check-lf 等既有守卫。
+# --repo 形态的资产断言在 --repo 模式已覆盖；这里再核对应用后的 overlay 与目标隔离。
+sh "$HERE/scripts/verify-uboot.sh" "$ROOT" || FAIL=$((FAIL+1))
+
 echo "== 1. 内核 DTS 关键节点 =="
 KDTS="$ROOT/target/linux/rockchip/files/arch/arm64/boot/dts/rockchip/rk3568-nsy-g68-plus.dts"
 for pat in "adc-keys" "io-channels = <&saradc 0>" "&saradc" "recovery-key" "&xpcs"; do

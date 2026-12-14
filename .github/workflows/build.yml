@@ -319,6 +319,30 @@ jobs:
         run: |
           set -euo pipefail
           sh scripts/verify-uboot.sh istoreos --built 2>&1 | tee uboot-selftest.log
+      - name: 打包 SPI 引导镜像（32 MiB）
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=$(find istoreos/build_dir -name 'u-boot-rockchip.bin' -path '*nsy-g68-plus*' 2>/dev/null | head -1 || true)
+          [ -n "$BIN" ] || { echo "::error::未找到 G68 的 u-boot-rockchip.bin，无法打包 SPI 镜像"; exit 1; }
+          sh device/uboot/spi/pack-spi.sh "$BIN" spi-boot-hybrid-full.img hybrid-full \
+            | tee spi-pack.log
+          sh scripts/verify-spi-image.sh spi-boot-hybrid-full.img hybrid-full \
+            | tee spi-image-check.log
+          sha256sum spi-boot-hybrid-full.img > spi-sha256sums
+          echo "SPI_SHA=$(awk '{print $1}' spi-sha256sums)" >> "$GITHUB_ENV"
+      - name: 上传 SPI 镜像 artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spi-boot-hybrid-full-${{ github.run_number }}
+          path: |
+            spi-boot-hybrid-full.img
+            spi-sha256sums
+            spi-pack.log
+            spi-image-check.log
+          if-no-files-found: error
+          retention-days: 30
   build:
     needs: [ prepare, uboot-check ]
     if: always() && needs.prepare.result == 'success' && needs.uboot-check.result == 'success' && (inputs.stage == 'full' || github.event_name != 'workflow_dispatch')
@@ -479,6 +503,17 @@ jobs:
           # 则禁止发布 Release（defconfig 后的守卫之外再加一道产物级兜底）。
           sh scripts/verify-critical.sh manifest packages.manifest
           sha256sum "$(basename "$IMG")" > sha256sums
+          # SPI 引导镜像：与固件同源的 binman 产物打包成 32 MiB，和 sysupgrade
+          # 一起发布。产物级校验会报告 bootstd/bootflow 是否启用（未启用仅 INFO，
+          # 不阻断本仓固件发布；真正用于 NVMe 引导须以产物实际能力为准）。
+          UBIN=$(find istoreos/build_dir -name 'u-boot-rockchip.bin' -path '*nsy-g68-plus*' 2>/dev/null | head -1 || true)
+          [ -n "$UBIN" ] || { echo "::error::未找到 G68 的 u-boot-rockchip.bin，无法打包 SPI 镜像"; exit 1; }
+          sh device/uboot/spi/pack-spi.sh "$UBIN" spi-boot-hybrid-full.img hybrid-full \
+            | tee spi-pack.log
+          sh scripts/verify-spi-image.sh spi-boot-hybrid-full.img hybrid-full \
+            | tee spi-image-check.log
+          sha256sum spi-boot-hybrid-full.img >> sha256sums
+          echo "SPI_SHA=$(awk '$2=="spi-boot-hybrid-full.img"{print $1}' sha256sums)" >> "$GITHUB_ENV"
           echo "IMG=$(basename "$IMG")" >> "$GITHUB_ENV"
           echo "SHA=$SHA" >> "$GITHUB_ENV"
           echo "PKGCOUNT=$CNT" >> "$GITHUB_ENV"
@@ -499,6 +534,7 @@ jobs:
           name: g68-hybrid-image-${{ github.run_number }}
           path: |
             *.img.gz
+            spi-boot-*.img
             *.sha256
             *.sha256sums
           retention-days: 14
@@ -518,6 +554,13 @@ jobs:
             echo "- 基座: iStoreOS \`$ISTOREOS_BRANCH\` @ \`$(sed -n 's/^commit=//p' upstream.lock)\`"
             echo "- 包数: **${PKGCOUNT}** 个"
             echo "- 镜像 sha256: \`${SHA}\`"
+            echo ""
+            echo "### SPI 引导镜像（与固件同源，一起发布）"
+            echo ""
+            echo "- 资产: \`spi-boot-hybrid-full.img\`（32 MiB = 33554432 字节，尾部 0xff 擦除态）"
+            echo "- sha256: \`${SPI_SHA:-见 sha256sums}\`"
+            echo "- 刷法：RKDevTool 高级功能 → Loader 选 \`rk356x_spl_loader_v1.21.113.bin\` → 镜像选本文件 → 勾「强制按地址写」→ 地址 0x00000000 → 执行。刷 SPI 只换引导层，固件仍按刷机场景单独写入 eMMC / NVMe / U 盘。"
+            echo "- 引导能力：产物级校验报告见构建日志 \`spi-image-check.log\`。当前 U-Boot 基线若未含 bootstd/bootflow，则该 SPI 仅能引导 eMMC；NVMe / USB 引导需待 U-Boot 迁移后重新打包发布，**不要据此宣称已支持 NVMe 启动**。"
             echo ""
             echo "### 内置独立仓库应用（本次构建实际版本）"
             echo ""
@@ -543,8 +586,8 @@ jobs:
             echo ""
             echo "> 若长按无效，可用短接触点法兜底（BROM 模式，loader 相同）"
           } > notes.md
-          gh release create "$TAG" *.img.gz sha256sums packages.manifest --title "G68 iStoreOS 杂交固件 $TAG" --notes-file notes.md || \
-            gh release upload "$TAG" *.img.gz sha256sums packages.manifest --clobber
+          gh release create "$TAG" *.img.gz spi-boot-hybrid-full.img sha256sums packages.manifest --title "G68 iStoreOS 杂交固件 $TAG" --notes-file notes.md || \
+            gh release upload "$TAG" *.img.gz spi-boot-hybrid-full.img sha256sums packages.manifest --clobber
       - name: 回写 upstream.lock
         if: success()
         env:

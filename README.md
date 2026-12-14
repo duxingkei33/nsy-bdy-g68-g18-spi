@@ -1,9 +1,9 @@
 # 农商云NSY G68-PLUS和彼度云G18 Pro（RK3568,8+256） · iStoreOS 杂交固件（swconfig 版）
 
-[![构建状态](https://github.com/iiibeloved/istoreos-hybrid-g68/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/istoreos-hybrid-g68/actions/workflows/build.yml)
-[![最新 Release](https://img.shields.io/github/v/release/iiibeloved/istoreos-hybrid-g68)](https://github.com/iiibeloved/istoreos-hybrid-g68/releases/latest)
+[![构建状态](https://github.com/iiibeloved/iStoreOS-Hybrid-Full/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/iStoreOS-Hybrid-Full/actions/workflows/build.yml)
+[![最新 Release](https://img.shields.io/github/v/release/iiibeloved/iStoreOS-Hybrid-Full)](https://github.com/iiibeloved/iStoreOS-Hybrid-Full/releases/latest)
 
-> 一句话简介：给 **农商云NSY G68-PLUS和彼度云G18 Pro（RK3568,8+256）** 用的完整 iStoreOS 固件，保留官方全部应用生态，支持**长按 Reset 直接进 MaskROM** 刷机；网络采用久经真机验证的 **RTL8367S / swconfig（4 个 LAN + 1 个 WAN）** 方案。
+> 一句话简介：本仓库（`iiibeloved/iStoreOS-Hybrid-Full`，原 `hybrid-full`）给 **农商云NSY G68-PLUS和彼度云G18 Pro（RK3568,8+256）** 用的完整 iStoreOS 固件，保留官方全部应用生态，支持**长按 Reset 直接进 MaskROM** 刷机；网络采用久经真机验证的 **RTL8367S / swconfig（4 个 LAN + 1 个 WAN）** 方案。
 
 第一次接触本固件？按顺序看这四节即可完成刷机：**[固件特点](#二固件特点) → [刷机前注意事项](#四刷机前注意事项) → [刷机方法](#五刷机方法) → [刷机后注意事项](#六刷机后注意事项)**。想了解实现细节与排错过程，见文末[进阶文档](#十一进阶与可追溯文档)。
 
@@ -98,11 +98,18 @@
 
 ### 3.4 U-Boot 自检与 SPI 方案 B 资产
 
-本仓 U-Boot 仍为 **2024.10 基线**（`device/uboot/OVERLAY_BASE` 锁定），长按 Reset 进 MaskROM 的 overlay 投递方式不变。新增的 U-Boot 自检只做**加严**，不改固件目标、不动既有守卫：
+本仓 U-Boot 仍为 **2024.10 基线**（`device/uboot/OVERLAY_BASE` 锁定），但已在该基线启用 **bootstd/bootflow**，不需要升级到 2026.04；长按 Reset 进 MaskROM 的 overlay 投递方式不变。目标启动顺序：
 
-- `scripts/verify-uboot.sh`：`--repo` / 应用后 / `--built` 三模式，检查按键链（ADC 通道 0、`0xfdc20200`、无主线空桩）、引导链目标态、SPI 打包约束，以及**固件守卫不退化**（`verify-critical` / `verify-network` / `verify-poweroff` / `check-partition-table.py` 的 CI 挂载点仍在）。
+```text
+boot_targets=usb mmc0 nvme dhcp
+```
+
+含义：**插着固件 U盘时优先进 U盘临时系统**（第 16 章 U盘跳板刷 NVMe 的主动开关）；**拔掉 U盘后** eMMC 有有效固件就启动 eMMC，无 eMMC 或无有效启动项再扫 NVMe，最后 DHCP。
+
+- `scripts/verify-uboot.sh`：`--repo` / 应用后 / `--built` 三模式，检查按键链（ADC 通道 0、`0xfdc20200`、无主线空桩）、bootstd/bootflow 目标符号、`usb mmc0 nvme` 顺序、SPI 打包约束，以及**固件守卫不退化**（`verify-critical` / `verify-network` / `verify-poweroff` / `check-partition-table.py` 的 CI 挂载点仍在）。`--built` 缺任一目标能力即失败。
 - `scripts/verify-maskrom.sh`：新增两条**反向断言**，拒绝主线 2026.04 的「ADC 通道写死 1」与「`BOOT_MODE_REG==0` 空桩」回归；原有断言一条未删。
-- `device/uboot/spi/`：`bootstd.env`、`bootstd-symbols.txt`、`pack-spi.sh`、`SCHEME-B.md` 是方案 B（SPI 负责按键 + USB/NVMe/eMMC 引导）的**目标态资产**，**不进入 eMMC 固件构建链**；P3 真机验证通过前不代表已支持 NVMe 启动。
+- `scripts/verify-spi-image.sh`：产物级强判 32 MiB、尾部 0xff、SPL 存在、`bootflow`、`usb mmc0 nvme` 与 `download key pressed`；不再对缺 bootstd 的镜像只报 INFO。
+- `device/uboot/spi/`：`bootstd.env`、`bootstd-symbols.txt`、`pack-spi.sh`、`SCHEME-B.md` 是方案 B 资产；`bootstd-symbols.txt` 明确 `CONFIG_CMD_BOOTFLOW=y` 在 2024.10 合法、2026.04 起才移除。**P3 真机验证通过前，只能说源码/产物级具备能力，不宣称真机已支持 NVMe/USB 启动。**
 
 > 真正把 U-Boot 升到 2026.04 属于 P1/P2，会触发 `OVERLAY_BASE` 版本守卫——那是预期行为，必须重新生成 overlay 并复验，不要绕过。
 
@@ -183,23 +190,23 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 
 ## 七、下载与校验
 
-- **最新 Release**：<https://github.com/iiibeloved/istoreos-hybrid-g68/releases/latest>
+- **最新 Release**：<https://github.com/iiibeloved/iStoreOS-Hybrid-Full/releases/latest>
 - 版本号、镜像与校验值**以 Release 页面为准**（本仓库持续更新，本文不写死版本号与哈希，避免过期）。
 
 | 资产 | 说明 |
 | --- | --- |
 | `istoreos-rockchip-armv8-nsy_g68-plus-squashfs-sysupgrade.img.gz` | 固件镜像（约 100 MiB，刷机前需解压） |
-| `spi-boot-hybrid-full.img` | **SPI 引导镜像**（32 MiB = 33554432 字节，尾部 0xff；与固件同源构建，一起发布）。刷法：RKDevTool 第 1 行选 loader `rk356x_spl_loader_v1.21.113.bin`（地址 0x00000000），第 2 行选本文件（地址 0x00000000），**勾「强制按地址写」**后执行。刷 SPI 只换引导层，固件仍按目标介质单独写入 |
+| `spi-boot-hybrid-full.img` | **SPI 引导镜像**（文件名沿用历史 variant，仓库名改为 `iStoreOS-Hybrid-Full` 后不变；32 MiB = 33554432 字节，尾部 0xff；与固件同源构建，一起发布）。刷法：RKDevTool 第 1 行选 loader `rk356x_spl_loader_v1.21.113.bin`（地址 0x00000000），第 2 行选本文件（地址 0x00000000），**勾「强制按地址写」**后执行。刷 SPI 只换引导层，固件仍按目标介质单独写入 |
 | `sha256sums` | 固件与 SPI 镜像的校验值 |
 | `packages.manifest` | 本次构建完整包清单（含依赖展开，以 Release 附件为准） |
 
-> **SPI 镜像的能力边界（务必先读）**：构建时 `scripts/verify-spi-image.sh` 会校验尺寸/padding/SPL，并**如实报告产物是否含 bootstd/bootflow**（构建日志 `spi-image-check.log`）。当前 U-Boot 基线为 2024.10 且**未启用 bootstd**，因此该镜像**只保证替换引导层、从 eMMC 引导**；**不宣称支持 USB/NVMe 启动**，也未过 P3 真机 Gate。是否已升级以实际 Release 说明与构建日志为准。刷机前先备份原厂 32MB SPI（`spi-backup-YYYYMMDD.img`，纯英文文件名）。
+> **SPI 镜像的能力边界（务必先读）**：构建时 `scripts/verify-spi-image.sh` 强判尺寸/padding/SPL、`bootflow`、`usb mmc0 nvme` 顺序与 `download key pressed` 字符串（构建日志 `spi-image-check.log`）。当前 U-Boot 基线为 2024.10，已启用 bootstd/bootflow；顺序为 **U盘优先；拔 U盘后 eMMC→NVMe**。但 **P3 真机 Gate 未过**，只能说源码/产物级具备能力，不宣称真机已验证支持 NVMe/USB 启动。刷机前先备份原厂 32MB SPI（`spi-backup-YYYYMMDD.img`，纯英文文件名）。
 
 **国内加速**（把 `<tag>` 和 `<file>` 替换为实际版本号与文件名，`https://` 后拼接以下前缀）：
 
-- `https://gh-proxy.com/https://github.com/iiibeloved/istoreos-hybrid-g68/releases/download/<tag>/<file>`
-- `https://ghfast.top/https://github.com/iiibeloved/istoreos-hybrid-g68/releases/download/<tag>/<file>`
-- `https://ghproxy.net/https://github.com/iiibeloved/istoreos-hybrid-g68/releases/download/<tag>/<file>`
+- `https://gh-proxy.com/https://github.com/iiibeloved/iStoreOS-Hybrid-Full/releases/download/<tag>/<file>`
+- `https://ghfast.top/https://github.com/iiibeloved/iStoreOS-Hybrid-Full/releases/download/<tag>/<file>`
+- `https://ghproxy.net/https://github.com/iiibeloved/iStoreOS-Hybrid-Full/releases/download/<tag>/<file>`
 
 ---
 
@@ -210,7 +217,7 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 - **SSL 栈为 mbedtls**：不选 `luci-ssl-openssl`（会与基座 `libustream-mbedtls` 冲突）。
 - **网口 1000 Mb/s**：SGMII 1000 Mb/s fixed-link 工作（真机实测）。
 - **需真机验收**：LAN/WAN、eMMC/USB、长按 Reset、中文界面与商城建议实机逐项确认。
-- **NVMe 启动尚未真机验证**：本仓仍以 **eMMC** 为交付目标。方案 B（自建 SPI U-Boot 实现「长按 Reset 进 MaskROM + USB/NVMe/eMMC 顺序引导」）目前只落地了自检与目标态资产（`device/uboot/spi/`），**未刷机验证、不宣称支持 NVMe 启动**；细节见[3.4 节](#34-u-boot-自检与-spi-方案-b-资产)。
+- **NVMe 启动尚未真机验证**：本仓仍以 **eMMC** 为交付目标。方案 B 已在源码启用 2024.10 bootstd/bootflow，顺序为 `usb mmc0 nvme dhcp`，并生成/发布 SPI 镜像；但**未刷机验证、不宣称真机支持 NVMe/USB 启动**；细节见[3.4 节](#34-u-boot-自检与-spi-方案-b-资产)。
 
 ---
 
@@ -227,8 +234,8 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 | 服务菜单里找不到 Modem / Cellular Network | 这是刻意移除的：固件不含任何 4G/5G/短信能力，如需蜂窝请另刷带蜂窝的版本 |
 | 服务里两个“网络共享”分别是什么 | “网络共享++”是 samba4，“网络共享”是 ksmbd；默认启用 samba4、关闭 ksmbd 自启，二者共用 445 端口不可同时自启 |
 | 上游 iStoreOS 更新后会不会把 LAN / 长按进 MaskROM 改坏 | 不会静默改坏：上游变更会自动触发重建，关键网络包与复位键链路在构建时逐项校验，任一漂移即阻断构建，不会发布带病固件 |
-| 能不能把固件写进 NVMe / 拆掉 eMMC 用 NVMe | 当前交付不支持：RK3568 BootROM 只认 SPI/eMMC/SDMMC，NVMe 不在枚举列表；拆掉 eMMC 后 RKDevTool 不会自动刷 NVMe，刷进去也因无引导固件起不来。要走 NVMe 需先刷支持 NVMe 的 SPI（方案 B，尚待真机验证），再用 U盘跳板 `dd` 落盘，见[3.4 节](#34-u-boot-自检与-spi-方案-b-资产) |
-| 刷了第三方 U盘版 SPI 后进不了 MaskROM 怎么办 | 该 SPI 通常撤回了长按 Reset 进 MaskROM，需拆机短接 SPI 测试点进 MaskROM 回退（先备份原机 32MB SPI）；本仓自建方案的目的正是保住按键，但须 P3 真机验证 |
+| 能不能把固件写进 NVMe / 拆掉 eMMC 用 NVMe | 可以走 SPI 方案，但尚未真机验收：RK3568 BootROM 不认 NVMe，必须先刷本仓 `spi-boot-hybrid-full.img`，由 SPI U-Boot 在 U-Boot 阶段扫 NVMe；固件用 U盘跳板 `dd` 或 PC 离线整盘写入。插 U盘时为跳板模式，拔 U盘后 eMMC 优先、无 eMMC 再 NVMe，见[3.4 节](#34-u-boot-自检与-spi-方案-b-资产) |
+| 刷了第三方 U盘版 SPI 后进不了 MaskROM 怎么办 | 该 SPI 通常撤回了长按 Reset 进 MaskROM，需拆机短接 SPI 测试点进 MaskROM 回退（先备份原机 32MB SPI）；本仓自建 SPI 镜像的源码与产物守卫已强判按键链，但仍须 P3 真机验证 |
 
 ---
 
@@ -246,8 +253,8 @@ sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g
 **② 克隆本仓库**（含设备层脚本与配置），再克隆上游源码到本仓库目录内：
 
 ```sh
-git clone https://github.com/iiibeloved/istoreos-hybrid-g68.git
-cd istoreos-hybrid-g68
+git clone https://github.com/iiibeloved/iStoreOS-Hybrid-Full.git
+cd iStoreOS-Hybrid-Full
 git clone --depth 1 -b istoreos-24.10 https://github.com/istoreos/istoreos.git
 sh scripts/apply-device.sh istoreos          # 注入设备层（含小包源 feeds.conf、分区表、复位键脚本）
 sh scripts/selftest.sh istoreos              # 静态自检：配置/补丁/脚本行尾/U-Boot 方案 B 自检
@@ -316,7 +323,7 @@ sh ../scripts/verify-critical.sh manifest ../packages.manifest # 最终产物包
 本 README 只讲**怎么用**。以下踩坑记录、实现路径与构建机制已整理到独立档案，供查询与学习：
 
 - [docs/TECHNICAL_NOTES.md](docs/TECHNICAL_NOTES.md) —— 复位键依赖链与静默盲区修复、电源灯选型过程、关键机制、构建流水线、仓库结构、不变量清单、上游更新如何守住。本地编译命令见[十、本地编译](#十本地编译)。
-- [device/uboot/spi/SCHEME-B.md](device/uboot/spi/SCHEME-B.md) —— 方案 B 的 SPI 引导目标形态、关键约束（通道 0 / 空桩 / bootstd 符号）、与固件构建链的隔离关系、刷写回退与 P3 真机 Gate。目标态资产在 `device/uboot/spi/`（`bootstd.env`、`bootstd-symbols.txt`、`pack-spi.sh`），**未真机验证**。
+- [device/uboot/spi/SCHEME-B.md](device/uboot/spi/SCHEME-B.md) —— 方案 B 的 SPI 引导目标形态、关键约束（通道 0 / 空桩 / bootstd 符号）、与固件构建链的隔离关系、刷写回退与 P3 真机 Gate。资产在 `device/uboot/spi/`（`bootstd.env`、`bootstd-symbols.txt`、`pack-spi.sh`）；当前目标顺序 `usb mmc0 nvme dhcp`，**源码/产物级已具备，未真机验证**。
 
 ---
 

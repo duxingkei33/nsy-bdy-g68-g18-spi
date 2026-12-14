@@ -85,3 +85,20 @@ CONFIG_SARADC_ROCKCHIP=y
 #   PMU_GRF 基址 0xfdc20000 + 0x200 (OS_REG0) = 0xfdc20200
 #   写入 BROM magic = 0xEF08A53C (BOOT_BROM_DOWNLOAD)
 CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200
+
+# ---------- standard boot（bootstd/bootflow）----------
+# 目标：U盘在位时优先进 U盘临时系统（第 16 章 U盘跳板刷 NVMe）；
+# U盘不在时 eMMC 优先；eMMC 无有效启动项时扫描 NVMe，最后 DHCP。
+# U-Boot 2024.10 主线已完整支持 bootstd（见 v2024.10 boot/Kconfig、cmd/Kconfig），无需升级到 2026.04。
+# 这里显式固化 boot_targets，避免依赖板级默认值得到不一致顺序。
+CONFIG_BOOTSTD=y
+CONFIG_BOOTSTD_FULL=y
+CONFIG_BOOTSTD_DEFAULTS=y
+CONFIG_BOOTMETH_SCRIPT=y
+CONFIG_BOOTMETH_EXTLINUX=y
+CONFIG_CMD_BOOTFLOW=y
+CONFIG_CMD_BOOTFLOW_FULL=y
+CONFIG_USE_BOOTCOMMAND=y
+CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; bootflow scan -lb"
+# 顺序：usb(U盘跳板) → mmc0(eMMC) → nvme → dhcp。
+# 插 U盘用于跳板刷机；拔 U盘后常态为 eMMC 优先，eMMC 无有效启动项再 NVMe。

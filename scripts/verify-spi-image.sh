@@ -7,8 +7,8 @@
 #   2) 尾部为 0xff 擦除态（末 64 KiB 全 0xff）
 #   3) 起始处非 0xff（SPL 存在，BootROM 有可读引导代码）
 #   4) 报告 U-Boot 版本串
-#   5) 报告 bootstd/bootflow 能力：当前 2024.10 基线若未启用，只 INFO 不强判；
-#      一旦产物含 bootflow，则按方案 B 目标态强判 boot_targets 关键介质。
+#   5) 强制 bootstd/bootflow 能力：本轮目标镜像必须含 bootflow；
+#      同时强判 USB→eMMC→NVMe 的 boot_targets 顺序与长按进 MaskROM 字符串。
 set -eu
 IMG=${1:?用法: verify-spi-image.sh <spi-boot-*.img> [variant]}
 VARIANT=${2:-hybrid-full}
@@ -48,19 +48,18 @@ for tok in (b'U-Boot 20', b'U-Boot SPL 20'):
         ver = d[i:i+40].split(b'\x00')[0]
         break
 print('  [INFO] 版本串: %s' % (ver.decode('ascii', 'replace') if ver else '未检出'))
-for k in (b'bootflow', b'bootstd', b'boot_targets', b'usb nvme mmc0', b'download key pressed'):
+for k in (b'bootflow', b'bootstd', b'boot_targets', b'usb mmc0 nvme', b'download key pressed'):
     print('  [INFO] 字符串 %-24s %s' % (k.decode(), '存在' if k in d else '缺失'))
 PY
 
-# bootstd 能力判定（版本感知，与 verify-uboot.sh 一致）：
-# 只有产物真的出现 bootflow/bootstd 才按目标态强判，避免 2024.10 基线误报阻断。
+# bootstd 能力判定：本轮 SPI 镜像就是要重建为方案 B 目标态，缺 bootflow 直接失败。
 if grep -aqE 'bootflow|bootstd' "$IMG"; then
 	ok "产物含 bootstd/bootflow：按方案 B 目标态强判"
-	for s in 'bootflow' 'usb nvme mmc0' 'download key pressed'; do
+	for s in 'bootflow' 'usb mmc0 nvme' 'download key pressed'; do
 		grep -aqF "$s" "$IMG" && ok "目标态字符串: $s" || bad "目标态字符串缺失: $s"
 	done
 else
-	info "产物未含 bootstd/bootflow（当前 2024.10 基线）：仅能引导 eMMC，NVMe/USB 引导待 U-Boot 迁移后重打包"
+	bad "产物未含 bootstd/bootflow：不满足 SPI 引导 NVMe/USB 的目标态"
 fi
 
 [ "$FAIL" -eq 0 ] || { echo "SPI 镜像校验失败: $FAIL 项" >&2; exit 1; }

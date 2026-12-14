@@ -9,9 +9,9 @@
 #
 #  设计边界（重要）：
 #    当前固件仍是 U-Boot 2024.10 基线（OVERLAY_BASE=2024.10）。
-#    device/uboot/spi/ 是方案 B 的「目标态」资产，不进入固件构建链。
-#    只有当产物真的出现 bootstd/bootflow 时才按目标态清单强判，
-#    因此本守卫可在现有构建链上常驻，不会阻断固件构建。
+#    device/uboot/spi/ 是方案 B 的目标态资产；其 defconfig 已开启 bootstd/bootflow。
+#    repo 模式检查源码资产与固件守卫不退化；--built 产物级强判 bootstd/bootflow、
+#    USB→eMMC→NVMe 启动顺序与长按进 MaskROM 字符串，不满足即阻断发布。
 #
 #  本脚本只新增断言，不替换/弱化 verify-maskrom.sh 等既有守卫。
 # =============================================================================
@@ -59,11 +59,11 @@ ENVF="$DEV/uboot/spi/bootstd.env"
 SYMF="$DEV/uboot/spi/bootstd-symbols.txt"
 PACK="$DEV/uboot/spi/pack-spi.sh"
 if [ -s "$ENVF" ]; then
-	grep -qx 'bootcmd=bootflow scan -lb' "$ENVF" \
-		&& ok "env: bootcmd=bootflow scan -lb" \
-		|| bad "env bootcmd 不是 bootflow scan -lb"
-	grep -qx 'boot_targets=usb nvme mmc0 dhcp' "$ENVF" \
-		&& ok "env: 启动顺序 usb → nvme → mmc0 → dhcp" \
+	grep -qx "bootcmd=setenv boot_targets 'usb mmc0 nvme dhcp'; bootflow scan -lb" "$ENVF" \
+		&& ok "env: bootcmd 固化 USB→eMMC→NVMe bootflow scan" \
+		|| bad "env bootcmd 未固化 USB→eMMC→NVMe bootflow scan"
+	grep -qx 'boot_targets=usb mmc0 nvme dhcp' "$ENVF" \
+		&& ok "env: 启动顺序 usb → mmc0 → nvme → dhcp" \
 		|| bad "env boot_targets 顺序不对"
 	grep -qx 'fdtfile=rockchip/rk3568-nsy-g68-plus.dtb' "$ENVF" \
 		&& ok "env: fdtfile 指向板级 DTB" \
@@ -76,17 +76,14 @@ if [ -s "$ENVF" ]; then
 fi
 if [ -s "$SYMF" ]; then
 	for sym in CONFIG_BOOTSTD=y CONFIG_BOOTSTD_FULL=y CONFIG_BOOTSTD_DEFAULTS=y \
-	           CONFIG_BOOTMETH_SCRIPT=y CONFIG_CMD_BOOTFLOW_FULL=y \
+	           CONFIG_BOOTMETH_SCRIPT=y CONFIG_BOOTMETH_EXTLINUX=y \
+	           CONFIG_CMD_BOOTFLOW=y CONFIG_CMD_BOOTFLOW_FULL=y CONFIG_USE_BOOTCOMMAND=y \
+	           'CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; bootflow scan -lb"' \
 	           CONFIG_NVME_PCI=y CONFIG_PCIE_DW_ROCKCHIP=y CONFIG_CMD_USB=y \
 	           CONFIG_ADC=y CONFIG_SPL_ADC=y CONFIG_SARADC_ROCKCHIP=y \
 	           CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200; do
-		grep -qx "$sym" "$SYMF" && ok "符号清单: $sym" || bad "符号清单缺 $sym"
+		grep -Fqx "$sym" "$SYMF" && ok "符号清单: $sym" || bad "符号清单缺 $sym"
 	done
-	if grep -q '^CONFIG_CMD_BOOTFLOW=y' "$SYMF"; then
-		bad "符号清单含不存在的 CONFIG_CMD_BOOTFLOW=y"
-	else
-		ok "符号清单未误用 CONFIG_CMD_BOOTFLOW"
-	fi
 fi
 if [ -s "$PACK" ]; then
 	grep -q 'count=32' "$PACK" && ok "打包: 32MiB 铺底" || bad "打包未铺满 32MiB"
@@ -204,6 +201,8 @@ if [ "$MODE" = "built" ]; then
 			&& ok "二进制含按键路径字符串" || bad "二进制缺按键路径字符串"
 		has_str 'adc_channel_single_shot' "$BIN" \
 			&& ok "二进制含 ADC 采样符号" || bad "二进制缺 ADC 采样符号"
+		has_str 'usb mmc0 nvme' "$BIN" \
+			&& ok "二进制含 USB→eMMC→NVMe 启动顺序" || bad "二进制缺 USB→eMMC→NVMe 启动顺序"
 		if has_ci 'bootflow|bootstd' "$BIN"; then
 			ok "产物含 bootstd/bootflow：按目标态清单强判"
 			CFG2=$(find "$ROOT/build_dir" -path '*u-boot-*/.config' 2>/dev/null | grep -E 'nsy-g68' | head -1 || true)
@@ -230,7 +229,7 @@ if [ "$MODE" = "built" ]; then
 				bad "找到 bootstd 产物但未找到 u-boot .config"
 			fi
 		else
-			info "当前产物无 bootstd/bootflow：目标态符号留待 P1/P2，不判失败"
+			bad "当前产物无 bootstd/bootflow：不满足 SPI 引导 NVMe/USB 的目标态"
 		fi
 	else
 		bad "未找到 G68 的 u-boot-rockchip.bin"

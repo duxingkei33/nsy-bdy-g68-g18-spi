@@ -1,21 +1,36 @@
-# 方案 B · U-Boot 2026.04 defconfig 必须具备的符号清单
-# 说明：这是 P1/P2 迁移的「目标态」，当前固件仍是 2024.10 基线（OVERLAY_BASE=2024.10）。
-# verify-uboot.sh 只在产物中出现 bootstd/bootflow 时才按本清单强判，
-# 避免未迁移时阻断现有固件构建。
+# 方案 B · U-Boot 标准启动（bootstd/bootflow）符号清单
+# 2026-12-14 更新：U-Boot 2024.10 主线已完整支持 bootstd（v2024.10 boot/Kconfig、
+# cmd/Kconfig 实证），因此不再需要升级到 2026.04。本清单已在 hybrid-full 的
+# nsy-g68-plus-rk3568_defconfig 中启用，产物级自检按本清单强判。
+#
+# 版本感知说明：CMD_BOOTFLOW 在 2024.10 是合法符号（cmd/Kconfig: depends on BOOTSTD,
+# default y），2026.04 起被移除。verify-uboot.sh 按版本判断，勿用 2026.04 的事实
+# 去判 2024.10 产物（2026-12-13 run 误报根因）。
 
+# --- bootstd 核心（2024.10 已支持）---
 CONFIG_BOOTSTD=y
 CONFIG_BOOTSTD_FULL=y
 CONFIG_BOOTSTD_DEFAULTS=y
 CONFIG_BOOTMETH_SCRIPT=y
+CONFIG_BOOTMETH_EXTLINUX=y
+CONFIG_CMD_BOOTFLOW=y
 CONFIG_CMD_BOOTFLOW_FULL=y
-CONFIG_NVME_PCI=y
-CONFIG_PCIE_DW_ROCKCHIP=y
+CONFIG_USE_BOOTCOMMAND=y
+CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; bootflow scan -lb"
+
+# --- 介质驱动：USB / NVMe / PCIe（引导 U盘/NVMe/eMMC 的硬前提）---
 CONFIG_USB=y
 CONFIG_CMD_USB=y
+CONFIG_NVME_PCI=y
+CONFIG_PCIE_DW_ROCKCHIP=y
+
+# --- 按键进 MaskROM：ADC 通道 0 + 显式寄存器（整文件 overlay + defconfig 双保险）---
 CONFIG_ADC=y
 CONFIG_SPL_ADC=y
 CONFIG_SARADC_ROCKCHIP=y
 CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200
 
-# 禁止项：主线没有 CONFIG_CMD_BOOTFLOW，写它会导致符号无效/编译不符。
-# CONFIG_CMD_BOOTFLOW is not set
+# 说明：Y神镜像 env 的原顺序是 usb nvme mmc0 dhcp；本项目按用户目标改为
+# usb mmc0 nvme dhcp：U盘在位优先进 U盘临时系统（跳板刷 NVMe），拔 U盘后 eMMC 优先，
+# eMMC 无有效启动项再 NVMe；在 bootcmd 中显式固化。
+# P3 真机仍需验证：插 U盘→启 U盘；拔 U盘且有 eMMC 固件→启 eMMC；无 eMMC/无有效启动项→启 NVMe；长按 Reset→MaskROM。

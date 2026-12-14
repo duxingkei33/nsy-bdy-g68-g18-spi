@@ -504,8 +504,8 @@ jobs:
           sh scripts/verify-critical.sh manifest packages.manifest
           sha256sum "$(basename "$IMG")" > sha256sums
           # SPI 引导镜像：与固件同源的 binman 产物打包成 32 MiB，和 sysupgrade
-          # 一起发布。产物级校验会报告 bootstd/bootflow 是否启用（未启用仅 INFO，
-          # 不阻断本仓固件发布；真正用于 NVMe 引导须以产物实际能力为准）。
+          # 一起发布。产物级校验强判 bootstd/bootflow、USB→eMMC→NVMe 顺序与按键字符串；
+          # 不满足目标态即阻断本仓 Release，避免误发不具备跳板/NVMe 能力的旧镜像。
           UBIN=$(find istoreos/build_dir -name 'u-boot-rockchip.bin' -path '*nsy-g68-plus*' 2>/dev/null | head -1 || true)
           [ -n "$UBIN" ] || { echo "::error::未找到 G68 的 u-boot-rockchip.bin，无法打包 SPI 镜像"; exit 1; }
           sh device/uboot/spi/pack-spi.sh "$UBIN" spi-boot-hybrid-full.img hybrid-full \
@@ -560,7 +560,7 @@ jobs:
             echo "- 资产: \`spi-boot-hybrid-full.img\`（32 MiB = 33554432 字节，尾部 0xff 擦除态）"
             echo "- sha256: \`${SPI_SHA:-见 sha256sums}\`"
             echo "- 刷法：RKDevTool 高级功能 → Loader 选 \`rk356x_spl_loader_v1.21.113.bin\` → 镜像选本文件 → 勾「强制按地址写」→ 地址 0x00000000 → 执行。刷 SPI 只换引导层，固件仍按刷机场景单独写入 eMMC / NVMe / U 盘。"
-            echo "- 引导能力：产物级校验报告见构建日志 \`spi-image-check.log\`。当前 U-Boot 基线若未含 bootstd/bootflow，则该 SPI 仅能引导 eMMC；NVMe / USB 引导需待 U-Boot 迁移后重新打包发布，**不要据此宣称已支持 NVMe 启动**。"
+            echo "- 引导能力：产物级校验报告见构建日志 \`spi-image-check.log\`。本次目标态为 bootstd/bootflow + \`boot_targets=usb mmc0 nvme dhcp\`：插着写好固件的 U盘时优先进 U盘临时系统（跳板刷 NVMe）；拔掉 U盘后 eMMC 有有效固件则启动 eMMC，无 eMMC 或无有效启动项时扫描 NVMe；长按 Reset 进 MaskROM 的字符串/源码守卫已强判，最终行为仍以真机 P3 验证为准。"
             echo ""
             echo "### 内置独立仓库应用（本次构建实际版本）"
             echo ""

@@ -189,8 +189,11 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 | 资产 | 说明 |
 | --- | --- |
 | `istoreos-rockchip-armv8-nsy_g68-plus-squashfs-sysupgrade.img.gz` | 固件镜像（约 100 MiB，刷机前需解压） |
-| `sha256sums` | 镜像校验值 |
+| `spi-boot-hybrid-full.img` | **SPI 引导镜像**（32 MiB = 33554432 字节，尾部 0xff；与固件同源构建，一起发布）。刷法：RKDevTool 第 1 行选 loader `rk356x_spl_loader_v1.21.113.bin`（地址 0x00000000），第 2 行选本文件（地址 0x00000000），**勾「强制按地址写」**后执行。刷 SPI 只换引导层，固件仍按目标介质单独写入 |
+| `sha256sums` | 固件与 SPI 镜像的校验值 |
 | `packages.manifest` | 本次构建完整包清单（含依赖展开，以 Release 附件为准） |
+
+> **SPI 镜像的能力边界（务必先读）**：构建时 `scripts/verify-spi-image.sh` 会校验尺寸/padding/SPL，并**如实报告产物是否含 bootstd/bootflow**（构建日志 `spi-image-check.log`）。当前 U-Boot 基线为 2024.10 且**未启用 bootstd**，因此该镜像**只保证替换引导层、从 eMMC 引导**；**不宣称支持 USB/NVMe 启动**，也未过 P3 真机 Gate。是否已升级以实际 Release 说明与构建日志为准。刷机前先备份原厂 32MB SPI（`spi-backup-YYYYMMDD.img`，纯英文文件名）。
 
 **国内加速**（把 `<tag>` 和 `<file>` 替换为实际版本号与文件名，`https://` 后拼接以下前缀）：
 

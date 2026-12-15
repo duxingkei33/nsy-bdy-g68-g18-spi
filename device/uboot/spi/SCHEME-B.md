@@ -28,7 +28,7 @@ SPI NOR 负责两件事，且互不干扰：
 
 1. 备份原机 32 MiB SPI（`dd if=/dev/mtd0 of=spi-backup.bin`）与 NVMe 上的 `/mnt/nvme0n1-1/Configs`。
 2. MaskROM → RKDevTool 强写地址 `0x00000000`，目标选 **SPI NOR**（不是 NVMe）。
-3. 打包：`sh device/uboot/spi/pack-spi.sh <binman产物> spi-boot.img`。
+3. 打包：`sh device/uboot/spi/pack-spi.sh <binman产物> SPI.img`。
 4. 回退：MaskROM 下 `mtd write spi-backup.bin /dev/mtd0`；不动 eMMC 镜像。
 
 ## P3 真机 Gate（未做）

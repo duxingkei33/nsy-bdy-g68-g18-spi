@@ -98,7 +98,11 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
    - 勾「强制按地址写」→ 执行到 100%
 7. 断电、拔线、上电，等 1~3 分钟。
 
-> **刷固件「存储」必须选 EMMC**，不是 SPINOR。
+> 💀 **「存储」与「文件」是强制对应关系，绝不能搞错**：
+> - 「存储」选 **EMMC** → `System` 行只能选 iStoreOS 固件 `istoreos-rockchip-armv8-nsy_g68-plus-squashfs-sysupgrade.img`；
+> - 「存储」选 **SPINOR** → `System` 行只能选 `SPI.img`。
+>
+> 即 **EMMC ⇔ 固件、SPINOR ⇔ SPI.img，一对一锁定**。混搭会写错媒质，直接变砖。
 
 ---
 
@@ -162,7 +166,7 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 
 ### 刷写 SPI 注意事项
 
-1. **「存储」必须选 SPINOR**，不是 EMMC——选反会把 32 MiB 引导镜像写进 eMMC 前 32 MiB（覆盖 idbloader/u-boot），eMMC 变砖。
+1. **「存储」与「文件」强制对应、一对一锁定**：`EMMC ⇔ iStoreOS 固件`、`SPINOR ⇔ SPI.img`。刷 `SPI.img` 时「存储」必须选 SPINOR，一旦选成 EMMC，32 MiB 引导镜像会写进 eMMC 前 32 MiB（覆盖 idbloader/u-boot），**eMMC 变砖**；反之把固件写进 SPINOR 会灌爆 32 MiB SPI 并弄丢长按进 MaskROM。
 2. **两行文件别搞反**：`Loader` 行永远是 `rk356x_spl_loader_v1.21.113.bin`（约 300 KB）；`System` 行才填 `SPI.img`（32 MiB）。把 SPI.img 填进 Loader 或反之都会写错。
 3. **先备份再刷**：刷坏失联时，靠原厂 `spi-backup.img` 恢复（进 MaskROM 同法写回，存储选 SPINOR）。
 4. **刷 SPI 只换引导层，不是刷固件**：刷完 SPI 后，固件仍要单独写到目标盘，两件事别漏。

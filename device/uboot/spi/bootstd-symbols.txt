@@ -16,7 +16,7 @@ CONFIG_BOOTMETH_EXTLINUX=y
 CONFIG_CMD_BOOTFLOW=y
 CONFIG_CMD_BOOTFLOW_FULL=y
 CONFIG_USE_BOOTCOMMAND=y
-CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb || run fb_boot"
+CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; setenv try_bootscr_boot 'for p in 1 2 3 4 8 5 6 7 9; do for d in / /boot/; do if test -e nvme 0:$p ${d}boot.scr; then load nvme 0:$p ${d}boot.scr $scriptaddr && source $scriptaddr; fi; done; done'; setenv try_rockchip_fw 'mw.l 0x01fffff8 0 1; mw.l 0x04fffff8 0 1; read nvme 0:5 0x01fffff8 0 0x14000; if itest.l *0x01fffff8 == 0x4c4e524b; then booti 0x02000000 0x05000000:0x2000000 0x07000800; fi'; setenv boot_one_dev 'run try_bootscr_boot; run try_rockchip_fw'; setenv fb_boot 'echo SPI-FB fallback; pci enum; run boot_one_dev'; bootflow scan -lb || run fb_boot"
 
 # --- 介质驱动：USB / NVMe / PCIe（引导 U盘/NVMe/eMMC 的硬前提）---
 CONFIG_USB=y

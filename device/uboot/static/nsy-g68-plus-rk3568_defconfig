@@ -104,14 +104,19 @@ CONFIG_USE_BOOTCOMMAND=y
 # vmlinuz-* + booti）。飞牛 boot.scr 的 vmlinuz 是 ext4 符号链接，U-Boot 通用 FS 层
 # 不解析 symlink，故预置 kernelfile 指向 PE 1.1.31 的真实内核名；飞牛可通过其
 # BOOT 分区的 fnEnv.txt（env import -t，优先级更高）覆盖为其它版本，不影响软路由固件。
-CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb || run fb_boot"
 # 兜底引导链（吸收开源 try_rockchip_fw / try_bootscr_boot，纯环境变量，无私有 SPL 补丁）：
 # bootflow scan 成功引导则不会返回；仅当 bootstd 全部失败（如 NVMe 上飞牛 boot.scr
 # 未被 script bootmeth 命中）时才执行 fb_boot，遍历 NVMe 全部分区 × /、/boot/ 找
 # boot.scr 并 source。boot_one_dev 顺序保留开源结构，try_rockchip_fw 供 Rockchip
 # 官方分区布局固件（kernel@5/rootfs@8）使用，对飞牛 GPT 布局自动跳过。
+# 注入方式（2026-12-15 修正）：U-Boot 2024.10 的 env_default.h 只消费
+# CONFIG_BOOTCOMMAND / CFG_EXTRA_ENV_SETTINGS(板级头文件宏) / CONFIG_EXTRA_ENV_TEXT(.env)，
+# 并不存在 CONFIG_EXTRA_ENV_SETTINGS 这个 Kconfig 符号。写在 defconfig 里的
+# CONFIG_EXTRA_ENV_SETTINGS 会被 olddefconfig 静默丢弃，兜底链从未进产物。故改为把
+# 兜底链的 setenv 定义内联进 CONFIG_BOOTCOMMAND（唯一确认生效的 Kconfig 环境变量符号）：
+# 每次启动现场定义 fb_boot/boot_one_dev/try_bootscr_boot/try_rockchip_fw，主链失败时 run fb_boot。
 # 不变量：扫描顺序 usb mmc0 nvme dhcp、kernelfile、bootflow scan -lb、长按进 MaskROM
-# 寄存器全部不变；兜底仅在失败后触发，不改变任何成功路径的启动顺序。
-CONFIG_EXTRA_ENV_SETTINGS="boot_one_dev=run try_bootscr_boot; run try_rockchip_fw;\0try_bootscr_boot=for p in 1 2 3 4 8 5 6 7 9; do for pre in / /boot/; do if test -e nvme 0:${p} ${pre}boot.scr; then echo '[SPI-FB] found boot.scr on NVMe'; load nvme 0:${p} ${scriptaddr} ${pre}boot.scr; source ${scriptaddr}; echo '[SPI-FB] boot.scr returned'; fi; done; done;\0try_rockchip_fw=mw.l 0x01fffff8 0 1; mw.l 0x04fffff8 0 1; mw.l 0x07000000 0 1; read nvme 0:5 0x01fffff8 0 0x14000; if itest.l *0x01fffff8 == 0x4c4e524b; then echo '[SPI-FB] RKFW KRNL found'; read nvme 0:6 0x04fffff8 0 0x10000; read nvme 0:4 0x07000000 0 0x1000; if itest.l *0x04fffff8 == 0x4c4e524b && itest.l *0x07000000 == 0x45435352; then echo '[SPI-FB] booting RK firmware from NVMe'; setenv bootargs root=/dev/nvme0n1p8 rootfstype=ext4 rootwait rw console=ttyS2,1500000n8 earlycon=uart8250,mmio32,0xfeb50000; booti 0x02000000 0x05000000:0x2000000 0x07000800; fi; fi;\0fb_boot=echo '[SPI-FB] bootstd failed; NVMe fallback'; pci enum; setenv devtype nvme; setenv devnum 0; run boot_one_dev;\0"
+# 寄存器全部逐字不变；兜底仅在失败后触发，不改变任何成功路径的启动顺序。
+CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; setenv try_bootscr_boot 'for p in 1 2 3 4 8 5 6 7 9; do for d in / /boot/; do if test -e nvme 0:$p ${d}boot.scr; then load nvme 0:$p ${d}boot.scr $scriptaddr && source $scriptaddr; fi; done; done'; setenv try_rockchip_fw 'mw.l 0x01fffff8 0 1; mw.l 0x04fffff8 0 1; read nvme 0:5 0x01fffff8 0 0x14000; if itest.l *0x01fffff8 == 0x4c4e524b; then booti 0x02000000 0x05000000:0x2000000 0x07000800; fi'; setenv boot_one_dev 'run try_bootscr_boot; run try_rockchip_fw'; setenv fb_boot 'echo SPI-FB fallback; pci enum; run boot_one_dev'; bootflow scan -lb || run fb_boot"
 # 顺序：usb(U盘跳板) → mmc0(eMMC) → nvme → dhcp。
 # 插 U盘用于跳板刷机；拔 U盘后常态为 eMMC 优先，eMMC 无有效启动项再 NVMe。

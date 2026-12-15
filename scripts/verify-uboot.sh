@@ -85,11 +85,27 @@ if [ -s "$SYMF" ]; then
 	for sym in CONFIG_BOOTSTD=y CONFIG_BOOTSTD_FULL=y CONFIG_BOOTSTD_DEFAULTS=y \
 	           CONFIG_BOOTMETH_SCRIPT=y CONFIG_BOOTMETH_EXTLINUX=y \
 	           CONFIG_CMD_BOOTFLOW=y CONFIG_CMD_BOOTFLOW_FULL=y CONFIG_USE_BOOTCOMMAND=y \
-	           'CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb || run fb_boot"' \
 	           CONFIG_NVME_PCI=y CONFIG_PCIE_DW_ROCKCHIP=y CONFIG_CMD_USB=y \
 	           CONFIG_ADC=y CONFIG_SPL_ADC=y CONFIG_SARADC_ROCKCHIP=y \
 	           CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200; do
 		grep -Fqx "$sym" "$SYMF" && ok "符号清单: $sym" || bad "符号清单缺 $sym"
+	done
+	# CONFIG_BOOTCOMMAND 整行含兜底链 setenv（内含单引号/分号），不放入 for 列表以免破坏
+	# shell 引号；改为从 defconfig 读取权威行，确认 SYMF 与之一致且主链+兜底关键字齐全。
+	DCF="$DEV/uboot/static/nsy-g68-plus-rk3568_defconfig"
+	BC=$(grep '^CONFIG_BOOTCOMMAND=' "$DCF" 2>/dev/null || true)
+	if [ -n "$BC" ] && printf '%s\n' "$BC" | grep -Fqx -f /dev/stdin "$SYMF" 2>/dev/null; then
+		ok "符号清单: CONFIG_BOOTCOMMAND 与 defconfig 一致"
+	elif [ -n "$BC" ] && grep -qF "$BC" "$SYMF"; then
+		ok "符号清单: CONFIG_BOOTCOMMAND 与 defconfig 一致"
+	else
+		bad "符号清单: CONFIG_BOOTCOMMAND 与 defconfig 不一致或缺失"
+	fi
+	for kw in 'boot_targets usb mmc0 nvme dhcp' 'bootflow scan -lb || run fb_boot' \
+	          'try_bootscr_boot' 'SPI-FB' 'vmlinuz-6.18.18-trim'; do
+		printf '%s\n' "$BC" | grep -qF "$kw" \
+			&& ok "符号清单 bootcmd 含: $kw" \
+			|| bad "符号清单 bootcmd 缺: $kw"
 	done
 fi
 if [ -s "$PACK" ]; then

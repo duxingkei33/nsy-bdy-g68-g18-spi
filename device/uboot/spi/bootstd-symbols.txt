@@ -16,7 +16,7 @@ CONFIG_BOOTMETH_EXTLINUX=y
 CONFIG_CMD_BOOTFLOW=y
 CONFIG_CMD_BOOTFLOW_FULL=y
 CONFIG_USE_BOOTCOMMAND=y
-CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; bootflow scan -lb"
+CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb"
 
 # --- 介质驱动：USB / NVMe / PCIe（引导 U盘/NVMe/eMMC 的硬前提）---
 CONFIG_USB=y
@@ -34,3 +34,20 @@ CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200
 # usb mmc0 nvme dhcp：U盘在位优先进 U盘临时系统（跳板刷 NVMe），拔 U盘后 eMMC 优先，
 # eMMC 无有效启动项再 NVMe；在 bootcmd 中显式固化。
 # P3 真机仍需验证：插 U盘→启 U盘；拔 U盘且有 eMMC 固件→启 eMMC；无 eMMC/无有效启动项→启 NVMe；长按 Reset→MaskROM。
+#
+# --- 双系统引导能力（2026-12-15 新增，产物级字符串强判，不列入 .config 强判清单）---
+# 同一版 SPI 镜像要同时引导两类系统，bootstd 之外还需以下能力；它们由现有符号
+# select / 板级默认自带，故不在 defconfig 中重复声明，改由 verify-uboot.sh --built
+# 与 verify-spi-image.sh 对产物做字符串强判，避免依赖 .config 细节误报：
+#   CONFIG_CMD_GPT=y          → select EFI_PARTITION + PARTITION_UUIDS（飞牛是 GPT 整盘）
+#   CONFIG_DOS_PARTITION      → 四仓/OpenWrt 固件是 MBR（root=PARTUUID= 磁盘签名）
+#   CONFIG_CMD_PART           → `part uuid`（飞牛 boot.scr 取 bootuuid/rootuuid）
+#   CONFIG_CMD_FS_GENERIC     → 通用 `load`（两类 boot.scr 都用它，而非 ext4load/fatload）
+#   CONFIG_FS_EXT4 / CONFIG_CMD_EXT4 → 飞牛 BOOT 分区是 ext4（label BOOT）
+#   CONFIG_CMD_BOOTI / CONFIG_CMD_BOOTM → 飞牛 booti，软路由固件 bootm
+#   CONFIG_CMD_FDT + CONFIG_OF_LIBFDT_OVERLAY → 飞牛 fdt addr/resize/apply
+#   CONFIG_CMD_IMPORTENV      → 飞牛 fnEnv.txt 的 `env import -t`
+#   CONFIG_CMD_TEST / CONFIG_HUSH_PARSER → 飞牛 boot.scr 的 `if test -e`
+#   nvme_bootdev              → bootstd 能把 NVMe 枚举为 bootdev
+# 取证来源：`fnos_Mainland-PE_arm_1.1.31_nsy-g68-plus_1353.img` 的 GPT/ext4 解析、
+# BOOT 分区 boot.cmd/boot.scr 全文、U-Boot v2024.10 boot/bootmeth_script.c 与 cmd/Kconfig。

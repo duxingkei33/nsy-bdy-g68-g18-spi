@@ -9,6 +9,9 @@
 #   4) 报告 U-Boot 版本串
 #   5) 强制 bootstd/bootflow 能力：本轮目标镜像必须含 bootflow；
 #      同时强判 USB→eMMC→NVMe 的 boot_targets 顺序与长按进 MaskROM 字符串。
+#   6) 强制双系统引导能力：OpenWrt/iStoreOS（MBR + boot.scr + kernel.img + bootm）
+#      与飞牛 fnOS PE（GPT + ext4 BOOT 分区 + boot.scr + vmlinuz-* + booti）共用
+#      同一 bootstd 链；kernelfile 预置绕开飞牛 vmlinuz 符号链接。
 set -eu
 IMG=${1:?用法: verify-spi-image.sh <spi-boot-*.img> [variant]}
 VARIANT=${2:-hybrid-full}
@@ -48,7 +51,8 @@ for tok in (b'U-Boot 20', b'U-Boot SPL 20'):
         ver = d[i:i+40].split(b'\x00')[0]
         break
 print('  [INFO] 版本串: %s' % (ver.decode('ascii', 'replace') if ver else '未检出'))
-for k in (b'bootflow', b'bootstd', b'boot_targets', b'usb mmc0 nvme', b'download key pressed'):
+for k in (b'bootflow', b'bootstd', b'boot_targets', b'usb mmc0 nvme', b'download key pressed',
+          b'kernelfile', b'vmlinuz-6.18.18-trim', b'part uuid', b'ext4load', b'nvme_bootdev'):
     print('  [INFO] 字符串 %-24s %s' % (k.decode(), '存在' if k in d else '缺失'))
 PY
 
@@ -57,6 +61,11 @@ if grep -aqE 'bootflow|bootstd' "$IMG"; then
 	ok "产物含 bootstd/bootflow：按方案 B 目标态强判"
 	for s in 'bootflow' 'usb mmc0 nvme' 'download key pressed'; do
 		grep -aqF "$s" "$IMG" && ok "目标态字符串: $s" || bad "目标态字符串缺失: $s"
+	done
+	# 双系统能力：缺任一即不能同时引导软路由固件与飞牛 PE，阻断发布。
+	for s in 'kernelfile' 'vmlinuz-6.18.18-trim' 'load binary file from a filesystem' \
+	         'part uuid' 'ext4load' 'fdt apply' 'nvme_bootdev'; do
+		grep -aqF "$s" "$IMG" && ok "双系统能力: $s" || bad "双系统能力缺失: $s"
 	done
 else
 	bad "产物未含 bootstd/bootflow：不满足 SPI 引导 NVMe/USB 的目标态"

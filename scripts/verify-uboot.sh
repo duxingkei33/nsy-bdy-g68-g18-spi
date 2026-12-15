@@ -59,14 +59,17 @@ ENVF="$DEV/uboot/spi/bootstd.env"
 SYMF="$DEV/uboot/spi/bootstd-symbols.txt"
 PACK="$DEV/uboot/spi/pack-spi.sh"
 if [ -s "$ENVF" ]; then
-	grep -qx "bootcmd=setenv boot_targets 'usb mmc0 nvme dhcp'; bootflow scan -lb" "$ENVF" \
-		&& ok "env: bootcmd 固化 USB→eMMC→NVMe bootflow scan" \
-		|| bad "env bootcmd 未固化 USB→eMMC→NVMe bootflow scan"
+	grep -qx "bootcmd=setenv boot_targets 'usb mmc0 nvme dhcp'; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb" "$ENVF" \
+		&& ok "env: bootcmd 固化 USB→eMMC→NVMe + 飞牛 kernelfile" \
+		|| bad "env bootcmd 未固化双系统兼容写法"
 	grep -qx 'boot_targets=usb mmc0 nvme dhcp' "$ENVF" \
 		&& ok "env: 启动顺序 usb → mmc0 → nvme → dhcp" \
 		|| bad "env boot_targets 顺序不对"
+	grep -qx 'kernelfile=vmlinuz-6.18.18-trim' "$ENVF" \
+		&& ok "env: 飞牛 PE 内核名已预置（绕开 vmlinuz 符号链接）" \
+		|| bad "env 缺飞牛 kernelfile 预置"
 	grep -qx 'fdtfile=rockchip/rk3568-nsy-g68-plus.dtb' "$ENVF" \
-		&& ok "env: fdtfile 指向板级 DTB" \
+		&& ok "env: fdtfile 指向板级 DTB（与飞牛 /dtb/ 路径一致）" \
 		|| bad "env fdtfile 不对"
 	if grep -q 'rockusb' "$ENVF"; then
 		bad "env 依赖 rockusb（本机 U-Boot 实测无此命令）"
@@ -78,7 +81,7 @@ if [ -s "$SYMF" ]; then
 	for sym in CONFIG_BOOTSTD=y CONFIG_BOOTSTD_FULL=y CONFIG_BOOTSTD_DEFAULTS=y \
 	           CONFIG_BOOTMETH_SCRIPT=y CONFIG_BOOTMETH_EXTLINUX=y \
 	           CONFIG_CMD_BOOTFLOW=y CONFIG_CMD_BOOTFLOW_FULL=y CONFIG_USE_BOOTCOMMAND=y \
-	           'CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; bootflow scan -lb"' \
+	           'CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb"' \
 	           CONFIG_NVME_PCI=y CONFIG_PCIE_DW_ROCKCHIP=y CONFIG_CMD_USB=y \
 	           CONFIG_ADC=y CONFIG_SPL_ADC=y CONFIG_SARADC_ROCKCHIP=y \
 	           CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200; do
@@ -228,9 +231,18 @@ if [ "$MODE" = "built" ]; then
 			else
 				bad "找到 bootstd 产物但未找到 u-boot .config"
 			fi
-		else
-			bad "当前产物无 bootstd/bootflow：不满足 SPI 引导 NVMe/USB 的目标态"
-		fi
+		echo "== [uboot] 5b. 双系统引导能力（OpenWrt/iStoreOS + 飞牛 fnOS PE）=="
+		# 这些能力由 CMD_GPT / BOOT_DEFAULTS / 板级默认 select 产生，产物级字符串
+		# 强判比 .config 清单更可靠；缺任一即说明该镜像不能同时引导两类系统。
+		for s in 'kernelfile' 'vmlinuz-6.18.18-trim' 'load binary file from a filesystem' \
+		         'part uuid' 'ext4load' 'fdt apply' 'nvme_bootdev'; do
+			has_str "$s" "$BIN" \
+				&& ok "双系统产物能力: $s" \
+				|| bad "双系统产物能力缺失: $s"
+		done
+	else
+		bad "当前产物无 bootstd/bootflow：不满足 SPI 引导 NVMe/USB 的目标态"
+	fi
 	else
 		bad "未找到 G68 的 u-boot-rockchip.bin"
 	fi

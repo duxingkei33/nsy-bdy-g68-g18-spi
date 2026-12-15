@@ -99,6 +99,11 @@ CONFIG_BOOTMETH_EXTLINUX=y
 CONFIG_CMD_BOOTFLOW=y
 CONFIG_CMD_BOOTFLOW_FULL=y
 CONFIG_USE_BOOTCOMMAND=y
-CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; bootflow scan -lb"
+# 双系统兼容：同一版 SPI 镜像既引导 OpenWrt/iStoreOS 固件（MBR + 根目录 boot.scr +
+# kernel.img + bootm），也引导飞牛 fnOS PE（GPT + ext4 BOOT 分区 + 根目录 boot.scr +
+# vmlinuz-* + booti）。飞牛 boot.scr 的 vmlinuz 是 ext4 符号链接，U-Boot 通用 FS 层
+# 不解析 symlink，故预置 kernelfile 指向 PE 1.1.31 的真实内核名；飞牛可通过其
+# BOOT 分区的 fnEnv.txt（env import -t，优先级更高）覆盖为其它版本，不影响软路由固件。
+CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb"
 # 顺序：usb(U盘跳板) → mmc0(eMMC) → nvme → dhcp。
 # 插 U盘用于跳板刷机；拔 U盘后常态为 eMMC 优先，eMMC 无有效启动项再 NVMe。

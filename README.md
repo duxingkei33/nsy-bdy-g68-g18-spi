@@ -106,6 +106,15 @@ boot_targets=usb mmc0 nvme dhcp
 
 含义：**插着固件 U盘时优先进 U盘临时系统**（第 16 章 U盘跳板刷 NVMe 的主动开关）；**拔掉 U盘后** eMMC 有有效固件就启动 eMMC，无 eMMC 或无有效启动项再扫 NVMe，最后 DHCP。
 
+**一版镜像引导两类系统**：bootstd 的 `bootmeth_script` 按 `/`、`/boot/` 前缀找根目录 `boot.scr`，两类系统都命中同一条链。
+
+| 系统 | 分区表 | 引导分区 | boot.scr 关键动作 |
+| --- | --- | --- | --- |
+| OpenWrt / iStoreOS（本仓固件） | MBR | 第 1 分区（16 MiB，含 `boot.scr` + `kernel.img`） | `load ${devtype} ${devnum}:1 ${kernel_addr_r} kernel.img` → `bootm`；`root=PARTUUID=`（MBR 磁盘签名） |
+| 飞牛 fnOS PE（如 `fnos_Mainland-PE_arm_1.1.31_nsy-g68-plus_1353.img`） | **GPT** | `BOOT`（ext4，325 MiB，LBA 65536 起） | `part uuid` 取 bootuuid/rootuuid → `load` 内核/dtb → `fdt apply` → `booti`；`root=PARTUUID=`（GPT 分区 GUID） |
+
+兼容要点：`CONFIG_CMD_GPT=y` 会 select `EFI_PARTITION` + `PARTITION_UUIDS`，`cmd/fs.c` 的通用 `load`、`CONFIG_FS_EXT4`、`part uuid`、`fdt apply`、`env import -t`、`test -e`、`booti` 均已在产物中实证；`nvme_bootdev` 使 bootstd 能枚举 NVMe。**飞牛 BOOT 分区的 `vmlinuz` 是 ext4 符号链接，U-Boot 不解析 symlink**，故默认 env 预置 `kernelfile=vmlinuz-6.18.18-trim`（对应 PE 1.1.31 的真实内核名）；飞牛 `boot.scr` 会 `env import -t` 加载 `fnEnv.txt`，其它版本在该文件写 `kernelfile=<新内核名>` 即可覆盖。本仓固件的 `boot.scr` 不读 `kernelfile`，不受影响。
+
 - `scripts/verify-uboot.sh`：`--repo` / 应用后 / `--built` 三模式，检查按键链（ADC 通道 0、`0xfdc20200`、无主线空桩）、bootstd/bootflow 目标符号、`usb mmc0 nvme` 顺序、SPI 打包约束，以及**固件守卫不退化**（`verify-critical` / `verify-network` / `verify-poweroff` / `check-partition-table.py` 的 CI 挂载点仍在）。`--built` 缺任一目标能力即失败。
 - `scripts/verify-maskrom.sh`：新增两条**反向断言**，拒绝主线 2026.04 的「ADC 通道写死 1」与「`BOOT_MODE_REG==0` 空桩」回归；原有断言一条未删。
 - `scripts/verify-spi-image.sh`：产物级强判 32 MiB、尾部 0xff、SPL 存在、`bootflow`、`usb mmc0 nvme` 与 `download key pressed`；不再对缺 bootstd 的镜像只报 INFO。
@@ -200,7 +209,7 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 | `sha256sums` | 固件与 SPI 镜像的校验值 |
 | `packages.manifest` | 本次构建完整包清单（含依赖展开，以 Release 附件为准） |
 
-> **SPI 镜像的能力边界（务必先读）**：构建时 `scripts/verify-spi-image.sh` 强判尺寸/padding/SPL、`bootflow`、`usb mmc0 nvme` 顺序与 `download key pressed` 字符串（构建日志 `spi-image-check.log`）。当前 U-Boot 基线为 2024.10，已启用 bootstd/bootflow；顺序为 **U盘优先；拔 U盘后 eMMC→NVMe**。但 **P3 真机 Gate 未过**，只能说源码/产物级具备能力，不宣称真机已验证支持 NVMe/USB 启动。刷机前先备份原厂 32MB SPI（`spi-backup-YYYYMMDD.img`，纯英文文件名）。
+> **SPI 镜像的能力边界（务必先读）**：构建时 `scripts/verify-spi-image.sh` 强判尺寸/padding/SPL、`bootflow`、`usb mmc0 nvme` 顺序、`download key pressed`，以及双系统能力串（`kernelfile` / `vmlinuz-6.18.18-trim` / `part uuid` / `ext4load` / `fdt apply` / `nvme_bootdev` / 通用 `load` 帮助串），详见构建日志 `spi-image-check.log`。当前 U-Boot 基线为 2024.10，已启用 bootstd/bootflow；顺序为 **U盘优先；拔 U盘后 eMMC→NVMe**；同一版镜像按[3.4 节](#34-u-boot-自检与-spi-方案-b-资产)同时兼容软路由固件与飞牛 PE。但 **P3 真机 Gate 未过**，只能说源码/产物级具备能力，不宣称真机已验证支持 NVMe/USB 启动或飞牛引导。刷机前先备份原厂 32MB SPI（`spi-backup-YYYYMMDD.img`，纯英文文件名）。
 
 **国内加速**（把 `<tag>` 和 `<file>` 替换为实际版本号与文件名，`https://` 后拼接以下前缀）：
 
@@ -236,6 +245,7 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 | 上游 iStoreOS 更新后会不会把 LAN / 长按进 MaskROM 改坏 | 不会静默改坏：上游变更会自动触发重建，关键网络包与复位键链路在构建时逐项校验，任一漂移即阻断构建，不会发布带病固件 |
 | 能不能把固件写进 NVMe / 拆掉 eMMC 用 NVMe | 可以走 SPI 方案，但尚未真机验收：RK3568 BootROM 不认 NVMe，必须先刷本仓 `spi-boot-hybrid-full.img`，由 SPI U-Boot 在 U-Boot 阶段扫 NVMe；固件用 U盘跳板 `dd` 或 PC 离线整盘写入。插 U盘时为跳板模式，拔 U盘后 eMMC 优先、无 eMMC 再 NVMe，见[3.4 节](#34-u-boot-自检与-spi-方案-b-资产) |
 | 刷了第三方 U盘版 SPI 后进不了 MaskROM 怎么办 | 该 SPI 通常撤回了长按 Reset 进 MaskROM，需拆机短接 SPI 测试点进 MaskROM 回退（先备份原机 32MB SPI）；本仓自建 SPI 镜像的源码与产物守卫已强判按键链，但仍须 P3 真机验证 |
+| 飞牛 fnOS PE 整盘镜像写到 NVMe 后，本仓 SPI 能引导吗 | 取证显示 PE 是 GPT（BOOT ext4 325 MiB + rootfs），BOOT 根目录有 `boot.scr`，走 `part uuid` → `load` → `fdt apply` → `booti`，本仓产物已具备全部命令与 GPT/ext4 支持；唯一坑是 `vmlinuz` 为符号链接，故预置 `kernelfile=vmlinuz-6.18.18-trim`（PE 1.1.31），其它版本在飞牛 `fnEnv.txt` 覆盖。**尚未真机验证**，见[3.4 节](#34-u-boot-自检与-spi-方案-b-资产) |
 
 ---
 

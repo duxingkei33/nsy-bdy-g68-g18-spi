@@ -561,6 +561,7 @@ jobs:
             echo "- sha256: \`${SPI_SHA:-见 sha256sums}\`"
             echo "- 刷法：RKDevTool 高级功能 → Loader 选 \`rk356x_spl_loader_v1.21.113.bin\` → 镜像选本文件 → 勾「强制按地址写」→ 地址 0x00000000 → 执行。刷 SPI 只换引导层，固件仍按刷机场景单独写入 eMMC / NVMe / U 盘。"
             echo "- 引导能力：产物级校验报告见构建日志 \`spi-image-check.log\`。本次目标态为 bootstd/bootflow + \`boot_targets=usb mmc0 nvme dhcp\`：插着写好固件的 U盘时优先进 U盘临时系统（跳板刷 NVMe）；拔掉 U盘后 eMMC 有有效固件则启动 eMMC，无 eMMC 或无有效启动项时扫描 NVMe；长按 Reset 进 MaskROM 的字符串/源码守卫已强判，最终行为仍以真机 P3 验证为准。"
+            echo "- 双系统引导：同一版镜像同时支持 OpenWrt/iStoreOS 固件（MBR + 根目录 \`boot.scr\` + \`kernel.img\` + \`bootm\`）与飞牛 fnOS PE（GPT + ext4 BOOT 分区 + \`boot.scr\` + \`vmlinuz-*\` + \`booti\`）。飞牛 \`vmlinuz\` 是 ext4 符号链接、U-Boot 不解析，故默认 env 预置 \`kernelfile=vmlinuz-6.18.18-trim\`（对应 PE 1.1.31）；其它飞牛版本可在其 BOOT 分区 \`fnEnv.txt\` 中用 \`kernelfile=\` 覆盖，软路由固件不读此变量、不受影响。产物级守卫强判 GPT/ext4/通用 load/part uuid/booti/fdt/NVMe bootdev 字符串。"
             echo ""
             echo "### 内置独立仓库应用（本次构建实际版本）"
             echo ""

@@ -92,7 +92,10 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 3. **按住 Reset 不松手 → 通电 → 显示「发现一个 MaskROM 设备」后松开**（长按无效可用拆机短接兜底）。
 4. 「高级功能」→ Boot 选 `rk356x_spl_loader_v1.21.113.bin` → 点「下载」。
 5. 「获取当前存储」→「切换存储」确认目标介质 →「擦除所有」到 100%。
-6. 「下载镜像」→ 存储选 **EMMC** → 勾 `Loader` 行（地址 0）与 `System` 行（地址 0，选解压后的 `.img`）→ 勾「强制按地址写」→ 执行到 100%。
+6. 「下载镜像」→ 存储选 **EMMC** → 只勾两行（文件名务必对应，选错会变砖）：
+   - `Loader` 行（地址 0）→ 选 **`rk356x_spl_loader_v1.21.113.bin`**（约 300 KB 的 loader，**不是 `SPI.img`**）
+   - `System` 行（地址 0）→ 选解压后的固件 **`istoreos-rockchip-armv8-nsy_g68-plus-squashfs-sysupgrade.img`**（约 4.7 GiB，**不是 loader**）
+   - 勾「强制按地址写」→ 执行到 100%
 7. 断电、拔线、上电，等 1~3 分钟。
 
 > **刷固件「存储」必须选 EMMC**，不是 SPINOR。
@@ -121,11 +124,11 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 | --- | --- |
 | 1 | **备份原厂 SPI**：「高级功能」→ 切换存储到 SPINOR → 导出镜像存 `spi-backup.img` |
 | 2 | 进 MaskROM（长按 Reset 或短接 SPI 脚 1/4） |
-| 3 | 「高级功能」→ Boot 选 loader → 下载（载入 DDR） |
-| 4 | 「下载镜像」→ **存储选 SPINOR** → 勾 `Loader` 行（地址 0）+ `System` 行（地址 0，选 `SPI.img`）→ 勾「强制按地址写」→ 执行 |
+| 3 | 「高级功能」→ Boot 选 **`rk356x_spl_loader_v1.21.113.bin`** → 下载（载入 DDR） |
+| 4 | 「下载镜像」→ **存储选 SPINOR** → 只勾两行：`Loader` 行（地址 0，选 **`rk356x_spl_loader_v1.21.113.bin`**）+ `System` 行（地址 0，选 **`SPI.img`**）→ 勾「强制按地址写」→ 执行 |
 | 5 | 断电重上电；固件仍须单独写到目标盘（eMMC / NVMe / U 盘） |
 
-> 刷 `SPI.img`「存储」必须选 **SPINOR**，刷固件才选 EMMC——**选反直接变砖**。
+> 两种刷写里，`Loader` 行**始终填 `rk356x_spl_loader_v1.21.113.bin`**（约 300 KB 的 loader），只有 `System` 行换文件：刷固件选 `...-sysupgrade.img`、刷 SPI 选 `SPI.img`。**两行文件别搞反**——`SPI.img` 是 32 MiB 引导镜像，`...-sysupgrade.img` 是 ~4.7 GiB 固件，选错直接变砖。
 
 ### 能力边界
 

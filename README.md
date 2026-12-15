@@ -85,13 +85,15 @@
 LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置」（清空则不勾）→ 执行
 ```
 
-### 首次刷写 / 进不去系统 → MaskROM
+### 首次刷写 / 进不去系统 → MaskROM（官方教程同款，不碰 SPI.img）
+
+> 这是厂商官方教程同款的「固件刷 eMMC」路线，**全程不涉及 `SPI.img`**（有 eMMC 不必刷 SPI）。固件自带 U-Boot，刷完即可用、也能长按 Reset 进 MaskROM。
 
 1. 装驱动，打开 RKDevTool。
 2. 设备**断电**，双公头线连 OTG 口。
-3. **按住 Reset 不松手 → 通电 → 显示「发现一个 MaskROM 设备」后松开**（长按无效可用拆机短接兜底）。
+3. **按住 Reset 不松手 → 通电 → 显示「发现一个 MaskROM 设备」后松开**（长按无效可用拆机短接兜底；没进可在「高级功能」点「进入 maskrom」）。
 4. 「高级功能」→ Boot 选 `rk356x_spl_loader_v1.21.113.bin` → 点「下载」。
-5. 「获取当前存储」→「切换存储」确认目标介质 →「擦除所有」到 100%。
+5. 「高级功能」→「获取当前存储」→ 若显示 **SPI**（机器没拆 SPI 时）先「擦除所有」清空 SPI；再点 **EMMC** →「切换存储」→「擦除所有」清空 EMMC，进度到 100%。
 6. 「下载镜像」→ 存储选 **EMMC** → 只勾两行（文件名务必对应，选错会变砖）：
    - `Loader` 行（地址 0）→ 选 **`rk356x_spl_loader_v1.21.113.bin`**（约 300 KB 的 loader，**不是 `SPI.img`**）
    - `System` 行（地址 0）→ 选解压后的固件 **`istoreos-rockchip-armv8-nsy_g68-plus-squashfs-sysupgrade.img`**（约 4.7 GiB，**不是 loader**）

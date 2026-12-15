@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPI 引导镜像产物级校验（不接触块设备，只读普通文件）
-# 用法: sh scripts/verify-spi-image.sh <spi-boot-*.img> [variant]
+# 用法: sh scripts/verify-spi-image.sh <SPI.img> [variant]
 #
 # 校验项：
 #   1) 文件大小必须精确 32 MiB（33554432 字节）
@@ -13,7 +13,7 @@
 #      与飞牛 fnOS PE（GPT + ext4 BOOT 分区 + boot.scr + vmlinuz-* + booti）共用
 #      同一 bootstd 链；kernelfile 预置绕开飞牛 vmlinuz 符号链接。
 set -eu
-IMG=${1:?用法: verify-spi-image.sh <spi-boot-*.img> [variant]}
+IMG=${1:?用法: verify-spi-image.sh <SPI.img> [variant]}
 VARIANT=${2:-hybrid-full}
 SPI_SIZE=33554432
 

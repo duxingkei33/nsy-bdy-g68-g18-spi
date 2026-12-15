@@ -325,19 +325,19 @@ jobs:
           set -euo pipefail
           BIN=$(find istoreos/build_dir -name 'u-boot-rockchip.bin' -path '*nsy-g68-plus*' 2>/dev/null | head -1 || true)
           [ -n "$BIN" ] || { echo "::error::未找到 G68 的 u-boot-rockchip.bin，无法打包 SPI 镜像"; exit 1; }
-          sh device/uboot/spi/pack-spi.sh "$BIN" spi-boot-hybrid-full.img hybrid-full \
+          sh device/uboot/spi/pack-spi.sh "$BIN" SPI.img hybrid-full \
             | tee spi-pack.log
-          sh scripts/verify-spi-image.sh spi-boot-hybrid-full.img hybrid-full \
+          sh scripts/verify-spi-image.sh SPI.img hybrid-full \
             | tee spi-image-check.log
-          sha256sum spi-boot-hybrid-full.img > spi-sha256sums
+          sha256sum SPI.img > spi-sha256sums
           echo "SPI_SHA=$(awk '{print $1}' spi-sha256sums)" >> "$GITHUB_ENV"
       - name: 上传 SPI 镜像 artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: spi-boot-hybrid-full-${{ github.run_number }}
+          name: SPI-${{ github.run_number }}
           path: |
-            spi-boot-hybrid-full.img
+            SPI.img
             spi-sha256sums
             spi-pack.log
             spi-image-check.log
@@ -508,12 +508,12 @@ jobs:
           # 不满足目标态即阻断本仓 Release，避免误发不具备跳板/NVMe 能力的旧镜像。
           UBIN=$(find istoreos/build_dir -name 'u-boot-rockchip.bin' -path '*nsy-g68-plus*' 2>/dev/null | head -1 || true)
           [ -n "$UBIN" ] || { echo "::error::未找到 G68 的 u-boot-rockchip.bin，无法打包 SPI 镜像"; exit 1; }
-          sh device/uboot/spi/pack-spi.sh "$UBIN" spi-boot-hybrid-full.img hybrid-full \
+          sh device/uboot/spi/pack-spi.sh "$UBIN" SPI.img hybrid-full \
             | tee spi-pack.log
-          sh scripts/verify-spi-image.sh spi-boot-hybrid-full.img hybrid-full \
+          sh scripts/verify-spi-image.sh SPI.img hybrid-full \
             | tee spi-image-check.log
-          sha256sum spi-boot-hybrid-full.img >> sha256sums
-          echo "SPI_SHA=$(awk '$2=="spi-boot-hybrid-full.img"{print $1}' sha256sums)" >> "$GITHUB_ENV"
+          sha256sum SPI.img >> sha256sums
+          echo "SPI_SHA=$(awk '$2=="SPI.img"{print $1}' sha256sums)" >> "$GITHUB_ENV"
           echo "IMG=$(basename "$IMG")" >> "$GITHUB_ENV"
           echo "SHA=$SHA" >> "$GITHUB_ENV"
           echo "PKGCOUNT=$CNT" >> "$GITHUB_ENV"
@@ -534,7 +534,7 @@ jobs:
           name: g68-hybrid-image-${{ github.run_number }}
           path: |
             *.img.gz
-            spi-boot-*.img
+            SPI.img
             *.sha256
             *.sha256sums
           retention-days: 14
@@ -557,7 +557,7 @@ jobs:
             echo ""
             echo "### SPI 引导镜像（与固件同源，一起发布）"
             echo ""
-            echo "- 资产: \`spi-boot-hybrid-full.img\`（32 MiB = 33554432 字节，尾部 0xff 擦除态）"
+            echo "- 资产: \`SPI.img\`（32 MiB = 33554432 字节，尾部 0xff 擦除态）"
             echo "- sha256: \`${SPI_SHA:-见 sha256sums}\`"
             echo "- 刷法：RKDevTool 高级功能 → Loader 选 \`rk356x_spl_loader_v1.21.113.bin\` → 镜像选本文件 → 勾「强制按地址写」→ 地址 0x00000000 → 执行。刷 SPI 只换引导层，固件仍按刷机场景单独写入 eMMC / NVMe / U 盘。"
             echo "- 引导能力：产物级校验报告见构建日志 \`spi-image-check.log\`。本次目标态为 bootstd/bootflow + \`boot_targets=usb mmc0 nvme dhcp\`：插着写好固件的 U盘时优先进 U盘临时系统（跳板刷 NVMe）；拔掉 U盘后 eMMC 有有效固件则启动 eMMC，无 eMMC 或无有效启动项时扫描 NVMe；长按 Reset 进 MaskROM 的字符串/源码守卫已强判，最终行为仍以真机 P3 验证为准。"
@@ -587,8 +587,8 @@ jobs:
             echo ""
             echo "> 若长按无效，可用短接触点法兜底（BROM 模式，loader 相同）"
           } > notes.md
-          gh release create "$TAG" *.img.gz spi-boot-hybrid-full.img sha256sums packages.manifest --title "G68 iStoreOS 杂交固件 $TAG" --notes-file notes.md || \
-            gh release upload "$TAG" *.img.gz spi-boot-hybrid-full.img sha256sums packages.manifest --clobber
+          gh release create "$TAG" *.img.gz SPI.img sha256sums packages.manifest --title "G68 iStoreOS 杂交固件 $TAG" --notes-file notes.md || \
+            gh release upload "$TAG" *.img.gz SPI.img sha256sums packages.manifest --clobber
       - name: 回写 upstream.lock
         if: success()
         env:

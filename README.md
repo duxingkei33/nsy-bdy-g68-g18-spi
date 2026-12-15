@@ -85,7 +85,7 @@
 LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置」（清空则不勾）→ 执行
 ```
 
-### 首次刷写 / 进不去系统 → MaskROM（USB 刷机）
+### 首次刷写 / 进不去系统 → MaskROM
 
 1. 装驱动，打开 RKDevTool。
 2. 设备**断电**，双公头线连 OTG 口。
@@ -118,17 +118,57 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 
 `usb → mmc0(eMMC) → nvme → dhcp`：插 U 盘进 U 盘（跳板写 NVMe）；拔 U 盘后 eMMC 优先，无 eMMC 或无有效启动项再 NVMe。
 
-### 刷写 SPI
+### 刷写 SPI（详细步骤）
 
-| 步 | 操作 |
-| --- | --- |
-| 1 | **备份原厂 SPI**：「高级功能」→ 切换存储到 SPINOR → 导出镜像存 `spi-backup.img` |
-| 2 | 进 MaskROM（长按 Reset 或短接 SPI 脚 1/4） |
-| 3 | 「高级功能」→ Boot 选 **`rk356x_spl_loader_v1.21.113.bin`** → 下载（载入 DDR） |
-| 4 | 「下载镜像」→ **存储选 SPINOR** → 只勾两行：`Loader` 行（地址 0，选 **`rk356x_spl_loader_v1.21.113.bin`**）+ `System` 行（地址 0，选 **`SPI.img`**）→ 勾「强制按地址写」→ 执行 |
-| 5 | 断电重上电；固件仍须单独写到目标盘（eMMC / NVMe / U 盘） |
+> 刷写 `SPI.img` 与刷固件是**两次独立操作**、目标介质和文件都不同。动手前先确认：确实需要 SPI（见上面的「可选」说明），并已做好备份。
 
-> 两种刷写里，`Loader` 行**始终填 `rk356x_spl_loader_v1.21.113.bin`**（约 300 KB 的 loader），只有 `System` 行换文件：刷固件选 `...-sysupgrade.img`、刷 SPI 选 `SPI.img`。**两行文件别搞反**——`SPI.img` 是 32 MiB 引导镜像，`...-sysupgrade.img` 是 ~4.7 GiB 固件，选错直接变砖。
+**① 备份原厂 SPI（务必先做，回退的唯一软件保险）**
+
+```
+进 MaskROM → RKDevTool「高级功能」→「切换存储」选 SPINOR →「导出镜像」存为 spi-backup-YYYYMMDD.img（纯英文路径）
+系统还能进时，另可：dd if=/dev/mtd0 of=/tmp/spi-backup.img 再 scp 回 PC，双保险
+```
+
+**② 进 MaskROM**（二选一）
+
+- 长按 Reset：断电 → 按住 Reset → 通电 → 显示「发现一个 MaskROM 设备」后松开；
+- 长按失效时：拆机短接 SPI 芯片脚 1（CS#）与脚 4（GND）→ 通电进 MaskROM。
+
+**③ 下载 loader 建通道**
+
+```
+「高级功能」→ Boot 选 rk356x_spl_loader_v1.21.113.bin → 点「下载」（载入 DDR，不落盘）
+```
+
+**④ 下载镜像写 SPI**
+
+```
+「下载镜像」页：
+- 「存储」选 SPINOR（关键！不是 EMMC）
+- 只勾两行（文件名务必对应）：
+    Loader 行（地址 0）→ rk356x_spl_loader_v1.21.113.bin
+    System 行（地址 0）→ SPI.img（32 MiB 引导镜像）
+- 勾「强制按地址写」→ 执行到 100%
+```
+
+**⑤ 断电重上电，验证**
+
+```
+断电、拔线（短接的话松镊子）、重新上电
+→ 有 eMMC 且固件在位：正常进系统
+→ 无 eMMC 也没插 U 盘：停在 U-Boot 命令行 => 属正常（SPI 里只有引导层）
+→ 固件仍须另外刷到目标盘（eMMC / NVMe / U 盘），见各自场景
+```
+
+### 刷写 SPI 注意事项
+
+1. **「存储」必须选 SPINOR**，不是 EMMC——选反会把 32 MiB 引导镜像写进 eMMC 前 32 MiB（覆盖 idbloader/u-boot），eMMC 变砖。
+2. **两行文件别搞反**：`Loader` 行永远是 `rk356x_spl_loader_v1.21.113.bin`（约 300 KB）；`System` 行才填 `SPI.img`（32 MiB）。把 SPI.img 填进 Loader 或反之都会写错。
+3. **先备份再刷**：刷坏失联时，靠原厂 `spi-backup.img` 恢复（进 MaskROM 同法写回，存储选 SPINOR）。
+4. **刷 SPI 只换引导层，不是刷固件**：刷完 SPI 后，固件仍要单独写到目标盘，两件事别漏。
+5. **「强制按地址写」+ 地址 0**：不勾会写不进或偏移错位导致 BootROM 找不到 SPL；但它不是纠错开关，镜像/介质选错一样变砖。
+6. **纯英文短路径**：文件名/路径用英文（如 `G:\flash\SPI.img`），中文或过长路径会报误导性错误。
+7. **回退**：能进系统时 `mtd write /tmp/spi-backup.img /dev/mtd0`；失联时短接 SPI 进 MaskROM 写回备份。
 
 ### 能力边界
 

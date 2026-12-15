@@ -3,7 +3,7 @@
 [![构建状态](https://github.com/iiibeloved/iStoreOS-Hybrid-Full/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/iStoreOS-Hybrid-Full/actions/workflows/build.yml)
 [![最新 Release](https://img.shields.io/github/v/release/iiibeloved/iStoreOS-Hybrid-Full)](https://github.com/iiibeloved/iStoreOS-Hybrid-Full/releases/latest)
 
-> 完整 iStoreOS 固件：官方应用生态全保留，支持**长按 Reset 进 MaskROM** 刷机；网络为真机验证的 **RTL8367S / swconfig（4 LAN + 1 WAN）** 方案。另随 Release 发布 **SPI 引导镜像 `SPI.img`**，可引导 eMMC / NVMe / U 盘上的 iStoreOS 与飞牛 fnOS。
+> 完整 iStoreOS 固件：官方应用生态全保留，支持**长按 Reset 进 MaskROM** 刷机；网络为真机验证的 **RTL8367S / swconfig（4 LAN + 1 WAN）** 方案。另随 Release 发布（**可选**）**SPI 引导镜像 `SPI.img`**，可引导 eMMC / NVMe / U 盘上的 iStoreOS 与飞牛 fnOS。
 
 ---
 
@@ -56,7 +56,7 @@
 | 资产 | 说明 |
 | --- | --- |
 | `istoreos-rockchip-armv8-nsy_g68-plus-squashfs-sysupgrade.img.gz` | 固件镜像（约 100 MiB，刷机前需解压成 `.img`） |
-| `SPI.img` | **SPI 引导镜像**（32 MiB，引导层，见下文） |
+| `SPI.img` | **SPI 引导镜像**（32 MiB，**可选**，仅无 eMMC / 跑 NVMe / 引导飞牛时需要，见下文） |
 | `sha256sums` | 上述镜像的 SHA-256 |
 | `packages.manifest` | 完整包清单（含依赖展开，权威清单） |
 
@@ -102,6 +102,8 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 ## SPI 引导镜像
 
 `SPI.img` 是自建引导层，让机器能**从 SPI 出发按需启动 eMMC / NVMe / U 盘上的系统**，并保留长按 Reset 进 MaskROM。
+
+> **SPI 刷写是可选项，不是必选项。** 真机**有 eMMC**、且固件就刷在 eMMC 上时，**不必刷 `SPI.img`**——固件自带 U-Boot，直接按上文「刷机方法」把固件刷进 eMMC，即可正常使用、也能长按 Reset 进 MaskROM。只有以下情况才需要刷 `SPI.img`：**机器无 eMMC**、**想把固件跑在 NVMe**、**要引导 NVMe 上的飞牛**、或**想统一由 SPI 引导层管理启动**。
 
 ### 它能干什么
 

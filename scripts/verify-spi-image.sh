@@ -67,6 +67,10 @@ if grep -aqE 'bootflow|bootstd' "$IMG"; then
 	         'part uuid' 'ext4load' 'fdt apply' 'nvme_bootdev'; do
 		grep -aqF "$s" "$IMG" && ok "双系统能力: $s" || bad "双系统能力缺失: $s"
 	done
+	# NVMe 兜底链：bootflow 全失败才触发，主链扫描/启动顺序、MaskROM 全部不变。
+	for s in 'fb_boot' 'try_bootscr_boot' 'SPI-FB'; do
+		grep -aqF "$s" "$IMG" && ok "NVMe 兜底链: $s" || bad "NVMe 兜底链缺失: $s"
+	done
 else
 	bad "产物未含 bootstd/bootflow：不满足 SPI 引导 NVMe/USB 的目标态"
 fi

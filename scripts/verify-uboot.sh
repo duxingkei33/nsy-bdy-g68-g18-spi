@@ -59,9 +59,13 @@ ENVF="$DEV/uboot/spi/bootstd.env"
 SYMF="$DEV/uboot/spi/bootstd-symbols.txt"
 PACK="$DEV/uboot/spi/pack-spi.sh"
 if [ -s "$ENVF" ]; then
-	grep -qx "bootcmd=setenv boot_targets 'usb mmc0 nvme dhcp'; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb" "$ENVF" \
-		&& ok "env: bootcmd 固化 USB→eMMC→NVMe + 飞牛 kernelfile" \
-		|| bad "env bootcmd 未固化双系统兼容写法"
+	grep -qx "bootcmd=setenv boot_targets 'usb mmc0 nvme dhcp'; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb || run fb_boot" "$ENVF" \
+		&& ok "env: bootcmd 固化 USB→eMMC→NVMe + 飞牛 kernelfile + NVMe 兜底" \
+		|| bad "env bootcmd 未固化双系统兼容写法（含兜底链）"
+	# 兜底链资产：bootflow 全失败才触发，主链不变量逐字保留
+	grep -q "fb_boot=" "$ENVF" && grep -q "try_bootscr_boot=" "$ENVF" \
+		&& ok "env: NVMe 兜底链 fb_boot/try_bootscr_boot 在册" \
+		|| bad "env 缺 NVMe 兜底链变量"
 	grep -qx 'boot_targets=usb mmc0 nvme dhcp' "$ENVF" \
 		&& ok "env: 启动顺序 usb → mmc0 → nvme → dhcp" \
 		|| bad "env boot_targets 顺序不对"
@@ -81,7 +85,7 @@ if [ -s "$SYMF" ]; then
 	for sym in CONFIG_BOOTSTD=y CONFIG_BOOTSTD_FULL=y CONFIG_BOOTSTD_DEFAULTS=y \
 	           CONFIG_BOOTMETH_SCRIPT=y CONFIG_BOOTMETH_EXTLINUX=y \
 	           CONFIG_CMD_BOOTFLOW=y CONFIG_CMD_BOOTFLOW_FULL=y CONFIG_USE_BOOTCOMMAND=y \
-	           'CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb"' \
+	           'CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb || run fb_boot"' \
 	           CONFIG_NVME_PCI=y CONFIG_PCIE_DW_ROCKCHIP=y CONFIG_CMD_USB=y \
 	           CONFIG_ADC=y CONFIG_SPL_ADC=y CONFIG_SARADC_ROCKCHIP=y \
 	           CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200; do
@@ -239,6 +243,14 @@ if [ "$MODE" = "built" ]; then
 			has_str "$s" "$BIN" \
 				&& ok "双系统产物能力: $s" \
 				|| bad "双系统产物能力缺失: $s"
+		done
+		# NVMe 兜底链（2026-12-15 新增）：bootflow 全失败才触发，主链顺序不变。
+		# 只在产物二进制层强判字符串；不把 CONFIG_EXTRA_ENV_SETTINGS 列入 .config
+		# 逐行清单，避免 kconfig 重写长字符串导致精确行匹配误报。
+		for s in 'fb_boot' 'try_bootscr_boot' 'SPI-FB'; do
+			has_str "$s" "$BIN" \
+				&& ok "NVMe 兜底链产物能力: $s" \
+				|| bad "NVMe 兜底链产物能力缺失: $s"
 		done
 	else
 		bad "当前产物无 bootstd/bootflow：不满足 SPI 引导 NVMe/USB 的目标态"

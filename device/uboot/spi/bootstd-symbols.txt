@@ -16,7 +16,7 @@ CONFIG_BOOTMETH_EXTLINUX=y
 CONFIG_CMD_BOOTFLOW=y
 CONFIG_CMD_BOOTFLOW_FULL=y
 CONFIG_USE_BOOTCOMMAND=y
-CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb"
+CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb || run fb_boot"
 
 # --- 介质驱动：USB / NVMe / PCIe（引导 U盘/NVMe/eMMC 的硬前提）---
 CONFIG_USB=y

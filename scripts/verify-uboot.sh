@@ -296,7 +296,10 @@ if [ "$MODE" = "built" ]; then
 		echo "== [uboot] 5b. 双系统引导能力（OpenWrt/iStoreOS + 飞牛 fnOS PE）=="
 		# 这些能力由 CMD_GPT / BOOT_DEFAULTS / 板级默认 select 产生，产物级字符串
 		# 强判比 .config 清单更可靠；缺任一即说明该镜像不能同时引导两类系统。
-		for s in 'kernelfile' 'load binary file from a filesystem' \
+		# 方案 B：不预置 kernelfile，故不再强判产物含 'kernelfile' 字符串（旧产物中它只来自
+		# bootcmd 的 setenv，已移除）；飞牛 boot.scr 回落默认 vmlinuz，由 U-Boot ext4 驱动跟随
+		# 符号链接解析。
+		for s in 'load binary file from a filesystem' \
 		         'part uuid' 'ext4load' 'fdt apply' 'nvme_bootdev'; do
 			has_str "$s" "$BIN" \
 				&& ok "双系统产物能力: $s" \

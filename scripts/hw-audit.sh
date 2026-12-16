@@ -23,7 +23,9 @@ WARN_ONLY=0
 
 # 仓库内部分文件可能是 CRLF（u-boot defconfig 历史上就是），统一转 LF 后再比对
 NORM="$(mktemp -d)"
-trap 'rm -rf "$NORM"' EXIT
+# 清理失败不应改变脚本退出码（set -e 下 EXIT trap 返回非零会把已通过的审计变成失败；
+# 某些环境 rm 被包装拦截时即如此）。
+trap 'rm -rf "$NORM" 2>/dev/null || true' EXIT
 norm() { tr -d '\r' < "$1" > "$NORM/$(basename "$1")"; echo "$NORM/$(basename "$1")"; }
 DTS=$(norm "$DTS")
 CFG=$(norm "$CFG")

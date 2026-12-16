@@ -331,6 +331,17 @@ jobs:
             | tee spi-image-check.log
           sha256sum SPI.img > spi-sha256sums
           echo "SPI_SHA=$(awk '{print $1}' spi-sha256sums)" >> "$GITHUB_ENV"
+      - name: 上传 SPI 校验日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uboot-check-log-${{ github.run_number }}
+          path: |
+            uboot-selftest.log
+            spi-pack.log
+            spi-image-check.log
+          if-no-files-found: ignore
+          retention-days: 14
       - name: 上传 SPI 镜像 artifact
         if: success()
         uses: actions/upload-artifact@v4

@@ -72,7 +72,7 @@ if [ -n "$ROOT" ] && [ -d "$ROOT" ]; then
 		else
 			bad "916 补丁无法应用于当前内核源码（上游可能改了 rk8xx-core.c，需重新适配）"
 		fi
-		rm -rf "$TMP"
+		rm -rf "$TMP" 2>/dev/null || true
 	else
 		printf '  [SKIP] 源码树中未找到 drivers/mfd/rk8xx-core.c，跳过可应用性验证\n'
 	fi

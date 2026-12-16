@@ -23,7 +23,7 @@ WARN=0
 TMP_SEL="/tmp/dep-guard-sel.$$"
 TMP_CON="/tmp/dep-guard-con.$$"
 TMP_CON2="/tmp/dep-guard-con2.$$"
-cleanup() { rm -f "$TMP_SEL" "$TMP_CON" "$TMP_CON2"; }
+cleanup() { rm -f "$TMP_SEL" "$TMP_CON" "$TMP_CON2" 2>/dev/null || true; }
 trap cleanup EXIT HUP INT TERM
 
 ok()   { printf '  [OK]   %s\n' "$*"; }

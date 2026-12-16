@@ -1,7 +1,7 @@
 # 农商云NSY G68-PLUS / 彼度云G18 Pro（RK3568, 8+256）· iStoreOS 杂交固件
 
-[![构建状态](https://github.com/iiibeloved/iStoreOS-Hybrid-Full/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/iStoreOS-Hybrid-Full/actions/workflows/build.yml)
-[![最新 Release](https://img.shields.io/github/v/release/iiibeloved/iStoreOS-Hybrid-Full)](https://github.com/iiibeloved/iStoreOS-Hybrid-Full/releases/latest)
+[![构建状态](https://github.com/iiibeloved/iStoreOS-Hybrid-Full-G68/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/iStoreOS-Hybrid-Full-G68/actions/workflows/build.yml)
+[![最新 Release](https://img.shields.io/github/v/release/iiibeloved/iStoreOS-Hybrid-Full-G68)](https://github.com/iiibeloved/iStoreOS-Hybrid-Full-G68/releases/latest)
 
 > 完整 iStoreOS 固件：官方应用生态全保留，支持**长按 Reset 进 MaskROM** 刷机；网络为真机验证的 **RTL8367S / swconfig（4 LAN + 1 WAN）** 方案。另随 Release 发布（**可选**）**SPI 引导镜像 `SPI.img`**，可引导 eMMC / NVMe / U 盘上的 iStoreOS 与飞牛 fnOS。
 
@@ -49,7 +49,7 @@
 
 ## 下载与资产
 
-最新版本见 <https://github.com/iiibeloved/iStoreOS-Hybrid-Full/releases/latest>，版本号与哈希以 Release 页面为准。
+最新版本见 <https://github.com/iiibeloved/iStoreOS-Hybrid-Full-G68/releases/latest>，版本号与哈希以 Release 页面为准。
 
 ### 固件资产
 
@@ -235,7 +235,7 @@ sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g
   libgnutls28-dev device-tree-compiler bc bzip2 patch perl cpio xsltproc
 
 # 克隆
-git clone https://github.com/iiibeloved/iStoreOS-Hybrid-Full.git && cd iStoreOS-Hybrid-Full
+git clone https://github.com/iiibeloved/iStoreOS-Hybrid-Full-G68.git && cd iStoreOS-Hybrid-Full-G68
 git clone --depth 1 -b istoreos-24.10 https://github.com/istoreos/istoreos.git
 sh scripts/apply-device.sh istoreos
 sh scripts/selftest.sh istoreos

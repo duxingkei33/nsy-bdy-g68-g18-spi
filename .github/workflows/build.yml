@@ -659,3 +659,5 @@ jobs:
           done
           if [ -z "$NUMS" ]; then echo "没有未关闭的失败 issue"; fi
           exit 0
+
+# trigger: manual proxy push 2026-12-13T07:31:13Z — verify uboot-selftest-2026 CMD_BOOTFLOW fix

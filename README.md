@@ -44,6 +44,7 @@
 - **完整 iStoreOS 生态**：商店、初始化向导、Docker、SMB（samba4/ksmbd）、WebDAV、NFS、网盘与下载工具等全部内置。
 - **中文界面齐全**，服务菜单可一键按序整理（`menusort`）。
 - **核心功能自动守卫**：网络生命线、复位键链路、关机能力在构建时逐项校验，上游更新不会静默退化。
+- **可选 SPI 引导镜像 `SPI.img`**（随 Release 同源发布）：USB → eMMC → NVMe 按序引导，**3 轮有限重扫**抗 NVMe 枚举慢，失败走 NVMe 兜底链；一版引导软路由固件与飞牛 fnOS（飞牛改内核无需改配置）；**长按 Reset 进 MaskROM 不变**。
 
 ---
 
@@ -117,12 +118,36 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 ### 它能干什么
 
 - 引导 **U 盘 / eMMC / NVMe** 上的 iStoreOS 固件；
-- 引导 **NVMe 上的飞牛 fnOS PE**（GPT + ext4 引导分区）；
-- 一版镜像通吃软路由固件与飞牛，**不需要两版**。
+- 引导 **NVMe 上的飞牛 fnOS PE**（GPT + ext4 引导分区），飞牛升级换内核也**无需改配置**（详见下方「飞牛兼容（方案 B）」）；
+- 一版镜像通吃软路由固件与飞牛，**不需要两版**；
+- **长按 Reset 进 MaskROM** 与三介质引导并存，互不干扰。
 
 ### 启动顺序
 
 `usb → mmc0(eMMC) → nvme → dhcp`：插 U 盘进 U 盘（跳板写 NVMe）；拔 U 盘后 eMMC 优先，无 eMMC 或无有效启动项再 NVMe。
+
+### 有限重扫（防 NVMe 枚举慢于首次扫描）
+
+U-Boot 的 `bootflow scan` 只扫一轮；若 PCIe / NVMe 枚举慢于首次扫描（冷启动、慢速盘常见），会当轮判定"无 NVMe 启动项"而漏掉。为此 SPI 引导链内置**最多 3 轮有限重扫**，成功即停，不会无限循环：
+
+| 轮次 | 行为 |
+| --- | --- |
+| 第 1 轮 | 立即按 `usb → mmc0 → nvme → dhcp` 扫描 |
+| 失败 | `sleep 1` → `pci enum`（触发 PCIe 重新枚举）→ 第 2 轮 |
+| 第 2 轮失败 | `sleep 2` → `pci enum` → 第 3 轮 |
+| 第 3 轮仍失败 | 进入 **NVMe 兜底链（SPI-FB）**：遍历 NVMe 各分区 `/`、`/boot/` 找 `boot.scr` 并 source；兼容 Rockchip 官方 `kernel@5/rootfs@8` 分区布局 |
+
+- 每轮顺序不变，仍是 `usb → mmc0 → nvme → dhcp`；任何一轮成功启动即停，不影响 USB / eMMC 正常启动速度。
+- 串口日志会打印 `SPI-BOOT retry N` / `SPI-FB fallback` 标记，便于确认走到了哪一轮。
+
+### 飞牛兼容（方案 B：不预置 kernelfile，符号链接自动跟随）
+
+飞牛 BOOT 分区的 `vmlinuz` 是 **ext4 符号链接**，指向当前真实内核（如 `vmlinuz-6.18.18-trim`）。**本版不再预置 `kernelfile`**：飞牛 `boot.scr` 回落默认 `vmlinuz`，U-Boot 2024.10 的 ext4 驱动本身会跟随符号链接（递归上限 8 层）解析到真实内核。
+
+- **飞牛升级换内核名后无需任何改动**，也无需改 `fnEnv.txt`；
+- 个别情况仍可用飞牛 BOOT 分区的 `fnEnv.txt` 覆盖 `kernelfile`（优先级更高）；
+- 本仓 iStoreOS 固件的 `boot.scr` 不读 `kernelfile`，对软路由固件零影响；
+- 该版 SPI 与固件同源构建，产物同时支持软路由固件（`bootm`）与飞牛（`booti`）。
 
 ### 刷写 SPI（详细步骤）
 
@@ -181,7 +206,9 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 
 ### 能力边界
 
-`SPI.img` 的 bootstd / 引导顺序 / 双系统能力在构建时由 `verify-spi-image.sh` 强判；但 **P3 真机验证未过**，目前仅源码/产物级具备能力，不宣称真机已验证 NVMe/飞牛启动。刷 SPI 与刷固件是两件独立操作。
+`SPI.img` 的 bootstd / 引导顺序 / 有限重扫 / NVMe 兜底 / 双系统能力在构建时由 `verify-uboot.sh --built` 与 `verify-spi-image.sh` 强判（失败即阻断发布）；但 **P3 真机验证未过**，目前仅源码/产物级具备能力，不宣称真机已验证 NVMe/飞牛启动。刷 SPI 与刷固件是两件独立操作。
+
+> **常见误区**：SPI 里只有引导层，不含系统。刷完 SPI 后若各盘都无固件，停在 U-Boot 命令行属正常现象，把固件刷到 eMMC / NVMe / U 盘即可引导。
 
 ---
 
@@ -220,6 +247,8 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 | 刷了第三方 SPI 进不了 MaskROM | 拆机短接 SPI 脚 1/4 进 MaskROM，写回原厂备份 |
 | 能否把固件写 NVMe / 拆 eMMC 用 NVMe | 可走 SPI 方案（刷 `SPI.img` + 固件写 NVMe），但尚未真机验收，见上节 |
 | NVMe 上飞牛能引导吗 | `SPI.img` 已具备引导飞牛能力；方案 B 不预置 `kernelfile`，由 U-Boot ext4 驱动跟随 `vmlinuz` 符号链接到当前内核，升级换版本无需改 `fnEnv.txt`（仍可用其覆盖）；尚未真机验证 |
+| NVMe 冷启动偶尔进不去、重启才行 | 新版 SPI 已内置最多 3 轮有限重扫（失败 sleep 1/2 秒 + `pci enum` 后重扫），第 3 轮仍失败才进 NVMe 兜底；串口可见 `SPI-BOOT retry N` / `SPI-FB fallback` |
+| 飞牛升级内核后要不要改 SPI / fnEnv | 不用。方案 B 下 `vmlinuz` 符号链接由 U-Boot ext4 驱动自动跟随；仍可用 `fnEnv.txt` 覆盖 `kernelfile` 强制指定 |
 
 ---
 

@@ -219,7 +219,7 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 | 刷机失败/校验失败 | 重新擦除所有 → 勾「强制按地址写」→ 核对 sha256 |
 | 刷了第三方 SPI 进不了 MaskROM | 拆机短接 SPI 脚 1/4 进 MaskROM，写回原厂备份 |
 | 能否把固件写 NVMe / 拆 eMMC 用 NVMe | 可走 SPI 方案（刷 `SPI.img` + 固件写 NVMe），但尚未真机验收，见上节 |
-| NVMe 上飞牛能引导吗 | `SPI.img` 已具备引导飞牛能力，`kernelfile` 预置适配 PE 1.1.31，其它版本在飞牛 `fnEnv.txt` 覆盖；尚未真机验证 |
+| NVMe 上飞牛能引导吗 | `SPI.img` 已具备引导飞牛能力；方案 B 不预置 `kernelfile`，由 U-Boot ext4 驱动跟随 `vmlinuz` 符号链接到当前内核，升级换版本无需改 `fnEnv.txt`（仍可用其覆盖）；尚未真机验证 |
 
 ---
 

@@ -16,7 +16,7 @@ CONFIG_BOOTMETH_EXTLINUX=y
 CONFIG_CMD_BOOTFLOW=y
 CONFIG_CMD_BOOTFLOW_FULL=y
 CONFIG_USE_BOOTCOMMAND=y
-CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; setenv try_bootscr_boot 'for p in 1 2 3 4 8 5 6 7 9; do for d in / /boot/; do if test -e nvme 0:$p ${d}boot.scr; then load nvme 0:$p ${d}boot.scr $scriptaddr && source $scriptaddr; fi; done; done'; setenv try_rockchip_fw 'mw.l 0x01fffff8 0 1; mw.l 0x04fffff8 0 1; read nvme 0:5 0x01fffff8 0 0x14000; if itest.l *0x01fffff8 == 0x4c4e524b; then booti 0x02000000 0x05000000:0x2000000 0x07000800; fi'; setenv boot_one_dev 'run try_bootscr_boot; run try_rockchip_fw'; setenv fb_boot 'echo SPI-FB fallback; pci enum; run boot_one_dev'; bootflow scan -lb || run fb_boot"
+CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv try_bootscr_boot 'for p in 1 2 3 4 8 5 6 7 9; do for d in / /boot/; do if test -e nvme 0:$p ${d}boot.scr; then load nvme 0:$p ${d}boot.scr $scriptaddr && source $scriptaddr; fi; done; done'; setenv try_rockchip_fw 'mw.l 0x01fffff8 0 1; mw.l 0x04fffff8 0 1; read nvme 0:5 0x01fffff8 0 0x14000; if itest.l *0x01fffff8 == 0x4c4e524b; then booti 0x02000000 0x05000000:0x2000000 0x07000800; fi'; setenv boot_one_dev 'run try_bootscr_boot; run try_rockchip_fw'; setenv fb_boot 'echo SPI-FB fallback; pci enum; run boot_one_dev'; setenv scan_try 'bootflow scan -lb'; setenv boot_scan3 'for n in 1 2 3; do if run scan_try; then exit 0; fi; if test $n -lt 3; then echo SPI-BOOT retry $n; sleep $n; pci enum; fi; done; run fb_boot'; run boot_scan3"
 
 # --- 介质驱动：USB / NVMe / PCIe（引导 U盘/NVMe/eMMC 的硬前提）---
 CONFIG_USB=y
@@ -30,10 +30,22 @@ CONFIG_SPL_ADC=y
 CONFIG_SARADC_ROCKCHIP=y
 CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200
 
+# --- 有限重扫（2026-12-16 新增，2024.10 基线）---
+# 顺序 usb→mmc0→nvme→dhcp 不变，最多 3 轮、成功即停；第 1 轮失败 sleep 1、第 2 轮失败 sleep 2，
+# 每次重试前 pci enum；第 3 轮仍失败才进 fb_boot。CONFIG_CMD_SLEEP 在 v2024.10 默认 y 无依赖。
+# bootflow reset 子命令在 v2024.10 不存在，但 bootflow scan 每次开头 bootstd_clear_glob() 清重。
+CONFIG_CMD_SLEEP=y
+
 # 说明：Y神镜像 env 的原顺序是 usb nvme mmc0 dhcp；本项目按用户目标改为
 # usb mmc0 nvme dhcp：U盘在位优先进 U盘临时系统（跳板刷 NVMe），拔 U盘后 eMMC 优先，
 # eMMC 无有效启动项再 NVMe；在 bootcmd 中显式固化。
 # P3 真机仍需验证：插 U盘→启 U盘；拔 U盘且有 eMMC 固件→启 eMMC；无 eMMC/无有效启动项→启 NVMe；长按 Reset→MaskROM。
+#
+# --- 飞牛内核解析（2026-12-16 改为方案 B：不预置 kernelfile）---
+# 飞牛 BOOT 分区的 vmlinuz 是 ext4 符号链接；U-Boot 2024.10 ext4 驱动 ext4fs_open →
+# ext4fs_find_file1 本身会跟随 symlink（上限 8 层），所以飞牛 boot.scr 回落默认
+# kernelfile="vmlinuz" 时即可被自动解引用，升级换内核名也不用改 fnEnv.txt。
+# 四仓/OpenWrt/iStoreOS 的 boot.scr 不读 kernelfile，零影响。
 #
 # --- 双系统引导能力（2026-12-15 新增，产物级字符串强判，不列入 .config 强判清单）---
 # 同一版 SPI 镜像要同时引导两类系统，bootstd 之外还需以下能力；它们由现有符号

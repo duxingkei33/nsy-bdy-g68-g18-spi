@@ -11,7 +11,7 @@
 #      同时强判 USB→eMMC→NVMe 的 boot_targets 顺序与长按进 MaskROM 字符串。
 #   6) 强制双系统引导能力：OpenWrt/iStoreOS（MBR + boot.scr + kernel.img + bootm）
 #      与飞牛 fnOS PE（GPT + ext4 BOOT 分区 + boot.scr + vmlinuz-* + booti）共用
-#      同一 bootstd 链；kernelfile 预置绕开飞牛 vmlinuz 符号链接。
+#      同一 bootstd 链；方案 B 不预置 kernelfile，由 U-Boot ext4 驱动跟随 vmlinuz 符号链接。
 set -eu
 IMG=${1:?用法: verify-spi-image.sh <SPI.img> [variant]}
 VARIANT=${2:-hybrid-full}
@@ -52,7 +52,7 @@ for tok in (b'U-Boot 20', b'U-Boot SPL 20'):
         break
 print('  [INFO] 版本串: %s' % (ver.decode('ascii', 'replace') if ver else '未检出'))
 for k in (b'bootflow', b'bootstd', b'boot_targets', b'usb mmc0 nvme', b'download key pressed',
-          b'kernelfile', b'vmlinuz-6.18.18-trim', b'part uuid', b'ext4load', b'nvme_bootdev'):
+          b'kernelfile', b'boot_scan3', b'SPI-BOOT retry', b'part uuid', b'ext4load', b'nvme_bootdev'):
     print('  [INFO] 字符串 %-24s %s' % (k.decode(), '存在' if k in d else '缺失'))
 PY
 
@@ -63,11 +63,16 @@ if grep -aqE 'bootflow|bootstd' "$IMG"; then
 		grep -aqF "$s" "$IMG" && ok "目标态字符串: $s" || bad "目标态字符串缺失: $s"
 	done
 	# 双系统能力：缺任一即不能同时引导软路由固件与飞牛 PE，阻断发布。
-	for s in 'kernelfile' 'vmlinuz-6.18.18-trim' 'load binary file from a filesystem' \
+	# 方案 B：不预置 kernelfile（由 ext4 symlink 跟随解析 vmlinuz）；不再强判具体内核版本串。
+	for s in 'kernelfile' 'load binary file from a filesystem' \
 	         'part uuid' 'ext4load' 'fdt apply' 'nvme_bootdev'; do
 		grep -aqF "$s" "$IMG" && ok "双系统能力: $s" || bad "双系统能力缺失: $s"
 	done
-	# NVMe 兜底链：bootflow 全失败才触发，主链扫描/启动顺序、MaskROM 全部不变。
+	# 有限重扫：3 轮上限、成功即停、第 3 轮失败才兜底。
+	for s in 'boot_scan3' 'scan_try' 'SPI-BOOT retry' 'bootflow scan -lb' 'sleep $n' 'pci enum'; do
+		grep -aqF "$s" "$IMG" && ok "有限重扫: $s" || bad "有限重扫缺失: $s"
+	done
+	# NVMe 兜底链：3 轮全失败才触发，主链扫描/启动顺序、MaskROM 全部不变。
 	for s in 'fb_boot' 'try_bootscr_boot' 'SPI-FB'; do
 		grep -aqF "$s" "$IMG" && ok "NVMe 兜底链: $s" || bad "NVMe 兜底链缺失: $s"
 	done

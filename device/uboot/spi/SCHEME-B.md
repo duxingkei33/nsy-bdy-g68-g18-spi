@@ -7,7 +7,7 @@
 SPI NOR 负责两件事，且互不干扰：
 
 1. 长按 Reset → SPL 采 ADC 通道 0 → 写 BROM magic `0xEF08A53C` 到 `0xfdc20200` → 复位进 MaskROM；
-2. U-Boot proper 执行 `bootflow scan -lb`，按 `usb → mmc0 → nvme → dhcp` 找 `/boot.scr`。插着写好固件的 U盘时优先进 U盘临时系统（第 16 章 U盘跳板刷 NVMe 的开关）；拔掉 U盘后 eMMC 优先，无 eMMC 或无有效启动项再扫 NVMe。
+2. U-Boot proper 执行 `bootflow scan -lb`，按 `usb → mmc0 → nvme → dhcp` 找 `/boot.scr`。插着写好固件的 U盘时优先进 U盘临时系统（第 16 章 U盘跳板刷 NVMe 的开关）；拔掉 U盘后 eMMC 优先，无 eMMC 或无有效启动项再扫 NVMe。扫描失败时最多重扫 3 轮（第 1 轮失败等 1 秒、第 2 轮失败等 2 秒，每次重试前 `pci enum`，成功即停）；第 3 轮仍失败才进 NVMe 兜底（`fb_boot`）。
 
 固件继续用现有四仓 `sysupgrade.img`，放 U盘 / NVMe / eMMC 均可，零改动。
 

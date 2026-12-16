@@ -38,9 +38,7 @@
 
 飞牛 PE 整盘镜像（GPT 分区，`BOOT`(ext4 325 MiB) + `rootfs`(3309 MiB)）的 BOOT 分区根目录有 `boot.scr`，依赖 `part uuid` / 通用 `load` / `fdt apply` / `booti` 等能力——这些都已在产物中具备。
 
-**唯一卡点**：飞牛 BOOT 分区的 `vmlinuz` 是 **ext4 符号链接**（指向 `vmlinuz-6.18.18-trim`），而 U-Boot 的 ext4/通用 FS 层**不解析符号链接**，`load ... vmlinuz` 会把 20 字节链接文本当内核，`booti` 失败。
-
-**解法**：飞牛 `boot.scr` 第一行是 `test -n "${kernelfile}" || kernelfile="vmlinuz"`，只要环境预置 `kernelfile` 就不回落符号链接。故默认 env 固化 `kernelfile=vmlinuz-6.18.18-trim`（对应 PE 1.1.31 真实内核名）；飞牛其它版本可在其 `fnEnv.txt`（`env import -t` 加载，官方参数入口）覆盖。本仓固件 `boot.scr` 不读 `kernelfile`，零影响。
+**卡点修正（2026-12-16，方案 B）**：飞牛 BOOT 分区的 `vmlinuz` 是 **ext4 符号链接**（指向 `vmlinuz-6.18.18-trim`）。早期误以为 U-Boot 不解析符号链接，实际核查 U-Boot 2024.10 `fs/ext4/ext4_common.c`（`ext4fs_open` → `ext4fs_find_file1`）**会跟随 symlink**（递归上限 8 层，支持快/慢链接）。因此**不再预置 `kernelfile`**：让飞牛 `boot.scr` 回落默认 `kernelfile="vmlinuz"`，由 U-Boot 自动解引用到当前真实内核——飞牛升级换了内核名也无需改 `fnEnv.txt`。飞牛 `fnEnv.txt`（`env import -t`）仍可按需覆盖 `kernelfile`。本仓固件 `boot.scr` 不读 `kernelfile`，零影响。
 
 ### 2.4 启动顺序的最终口径（曾反复调整）
 
@@ -86,9 +84,9 @@
 
 | 文件 | 关键内容 |
 | --- | --- |
-| `device/uboot/static/nsy-g68-plus-rk3568_defconfig` | 启用 bootstd 全家桶；`CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb"`；保留 NVMe/PCIe/USB/ADC 通道 0/寄存器 `0xfdc20200` |
+| `device/uboot/static/nsy-g68-plus-rk3568_defconfig` | 启用 bootstd 全家桶；`CONFIG_BOOTCOMMAND` 内联：`boot_targets=usb mmc0 nvme dhcp`、`scan_try=bootflow scan -lb`、`boot_scan3`（最多 3 轮、成功即停、重试前 `sleep`/`pci enum`）、兜底 `fb_boot`/`try_bootscr_boot`/`try_rockchip_fw`；**不预置 `kernelfile`**（方案 B）；保留 NVMe/PCIe/USB/ADC 通道 0/寄存器 `0xfdc20200` |
 | `device/uboot/overlay/arch/arm/mach-rockchip/boot_mode.c` | 整文件覆盖：通道 0 + 显式寄存器 + 无空桩 + BROM magic |
-| `device/uboot/spi/bootstd.env` | 目标 env：`bootcmd` / `boot_targets` / `kernelfile` / `fdtfile` |
+| `device/uboot/spi/bootstd.env` | 目标 env：`bootcmd` / `boot_targets` / `scan_try` / `boot_scan3` / `fb_boot` / `fdtfile`（不再有 `kernelfile` 预置） |
 | `device/uboot/spi/bootstd-symbols.txt` | 目标符号清单 + 双系统能力注释（GPT/ext4/通用load/part uuid/booti/fdt/env import/test/NVMe bootdev） |
 | `device/uboot/spi/pack-spi.sh` | 32 MiB 打包：0xff 铺底 + binman 产物覆盖 + 尺寸/哈希断言 |
 | `.github/workflows/build.yml` | uboot-check 打包+校验+上传 SPI artifact；build 同源打包 + Release 发布 `SPI.img` |

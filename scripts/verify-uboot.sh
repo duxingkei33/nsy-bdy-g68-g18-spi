@@ -59,19 +59,26 @@ ENVF="$DEV/uboot/spi/bootstd.env"
 SYMF="$DEV/uboot/spi/bootstd-symbols.txt"
 PACK="$DEV/uboot/spi/pack-spi.sh"
 if [ -s "$ENVF" ]; then
-	grep -qx "bootcmd=setenv boot_targets 'usb mmc0 nvme dhcp'; setenv kernelfile vmlinuz-6.18.18-trim; bootflow scan -lb || run fb_boot" "$ENVF" \
-		&& ok "env: bootcmd 固化 USB→eMMC→NVMe + 飞牛 kernelfile + NVMe 兜底" \
-		|| bad "env bootcmd 未固化双系统兼容写法（含兜底链）"
-	# 兜底链资产：bootflow 全失败才触发，主链不变量逐字保留
+	grep -q "setenv boot_targets 'usb mmc0 nvme dhcp'" "$ENVF" \
+		&& grep -q 'boot_scan3' "$ENVF" \
+		&& ok "env: bootcmd 固化 USB→eMMC→NVMe + 3 轮有限重扫（含兜底）" \
+		|| bad "env bootcmd 未固化为 3 轮有限重扫写法"
+	# 兜底链资产：3 轮全失败才触发，主链不变量逐字保留
 	grep -q "fb_boot=" "$ENVF" && grep -q "try_bootscr_boot=" "$ENVF" \
 		&& ok "env: NVMe 兜底链 fb_boot/try_bootscr_boot 在册" \
 		|| bad "env 缺 NVMe 兜底链变量"
+	grep -q "scan_try" "$ENVF" && grep -q "boot_scan3" "$ENVF" \
+		&& grep -q 'sleep \$n' "$ENVF" && grep -q "pci enum" "$ENVF" \
+		&& ok "env: 重扫链 scan_try/boot_scan3/sleep \$n/pci enum 在册" \
+		|| bad "env 缺有限重扫链变量（scan_try/boot_scan3/sleep/pci enum）"
 	grep -qx 'boot_targets=usb mmc0 nvme dhcp' "$ENVF" \
 		&& ok "env: 启动顺序 usb → mmc0 → nvme → dhcp" \
 		|| bad "env boot_targets 顺序不对"
-	grep -qx 'kernelfile=vmlinuz-6.18.18-trim' "$ENVF" \
-		&& ok "env: 飞牛 PE 内核名已预置（绕开 vmlinuz 符号链接）" \
-		|| bad "env 缺飞牛 kernelfile 预置"
+	if grep -q '^kernelfile=' "$ENVF"; then
+		bad "env 仍预置 kernelfile（方案 B：不预置，交给 ext4 symlink 跟随）"
+	else
+		ok "env: 不预置 kernelfile（方案 B，飞牛 boot.scr 回落 vmlinuz 符号链接由 U-Boot 跟随）"
+	fi
 	grep -qx 'fdtfile=rockchip/rk3568-nsy-g68-plus.dtb' "$ENVF" \
 		&& ok "env: fdtfile 指向板级 DTB（与飞牛 /dtb/ 路径一致）" \
 		|| bad "env fdtfile 不对"
@@ -87,7 +94,7 @@ if [ -s "$SYMF" ]; then
 	           CONFIG_CMD_BOOTFLOW=y CONFIG_CMD_BOOTFLOW_FULL=y CONFIG_USE_BOOTCOMMAND=y \
 	           CONFIG_NVME_PCI=y CONFIG_PCIE_DW_ROCKCHIP=y CONFIG_CMD_USB=y \
 	           CONFIG_ADC=y CONFIG_SPL_ADC=y CONFIG_SARADC_ROCKCHIP=y \
-	           CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200; do
+	           CONFIG_CMD_SLEEP=y CONFIG_ROCKCHIP_BOOT_MODE_REG=0xfdc20200; do
 		grep -Fqx "$sym" "$SYMF" && ok "符号清单: $sym" || bad "符号清单缺 $sym"
 	done
 	# CONFIG_BOOTCOMMAND 整行含兜底链 setenv（内含单引号/分号），不放入 for 列表以免破坏
@@ -101,12 +108,18 @@ if [ -s "$SYMF" ]; then
 	else
 		bad "符号清单: CONFIG_BOOTCOMMAND 与 defconfig 不一致或缺失"
 	fi
-	for kw in 'boot_targets usb mmc0 nvme dhcp' 'bootflow scan -lb || run fb_boot' \
-	          'try_bootscr_boot' 'SPI-FB' 'vmlinuz-6.18.18-trim'; do
+	for kw in 'boot_targets usb mmc0 nvme dhcp' 'run boot_scan3' 'boot_scan3' \
+	          'SPI-BOOT retry' 'sleep $n' 'pci enum' 'run fb_boot' \
+	          'scan_try' 'try_bootscr_boot' 'SPI-FB'; do
 		printf '%s\n' "$BC" | grep -qF "$kw" \
 			&& ok "符号清单 bootcmd 含: $kw" \
 			|| bad "符号清单 bootcmd 缺: $kw"
 	done
+	if printf '%s\n' "$BC" | grep -qF 'setenv kernelfile'; then
+		bad "符号清单 bootcmd 仍 setenv kernelfile（方案 B 要求不预置）"
+	else
+		ok "符号清单 bootcmd 不预置 kernelfile（方案 B）"
+	fi
 fi
 if [ -s "$PACK" ]; then
 	grep -q 'count=32' "$PACK" && ok "打包: 32MiB 铺底" || bad "打包未铺满 32MiB"
@@ -243,18 +256,23 @@ if [ "$MODE" = "built" ]; then
 				# 与产物二进制 has_str 相互印证：扫描顺序/kernelfile/兜底链任一退化即失败。
 				BC2=$(grep '^CONFIG_BOOTCOMMAND=' "$CFG2" 2>/dev/null | head -1 || true)
 				if [ -n "$BC2" ]; then
-					for kw in 'setenv boot_targets usb mmc0 nvme dhcp' \
-					          'setenv kernelfile vmlinuz-6.18.18-trim' \
-					          'bootflow scan -lb || run fb_boot' \
-					          'try_bootscr_boot' 'try_rockchip_fw' \
-					          'boot_one_dev' 'fb_boot' 'SPI-FB'; do
-						if printf '%s\n' "$BC2" | grep -qF "$kw"; then
-							ok ".config bootcmd 含: $kw"
-						else
-							bad ".config bootcmd 缺: $kw"
-							echo "      实际 .config bootcmd(前240字符): $(printf '%s' "$BC2" | cut -c1-240)"
-						fi
-					done
+				for kw in 'setenv boot_targets usb mmc0 nvme dhcp' \
+				          'boot_scan3' 'scan_try' 'bootflow scan -lb' \
+				          'SPI-BOOT retry' 'sleep $n' 'pci enum' \
+				          'run fb_boot' 'try_bootscr_boot' 'try_rockchip_fw' \
+				          'boot_one_dev' 'fb_boot' 'SPI-FB'; do
+					if printf '%s\n' "$BC2" | grep -qF "$kw"; then
+						ok ".config bootcmd 含: $kw"
+					else
+						bad ".config bootcmd 缺: $kw"
+						echo "      实际 .config bootcmd(前240字符): $(printf '%s' "$BC2" | cut -c1-240)"
+					fi
+				done
+				if printf '%s\n' "$BC2" | grep -qF 'setenv kernelfile'; then
+					bad ".config bootcmd 仍 setenv kernelfile（方案 B 要求不预置）"
+				else
+					ok ".config bootcmd 不预置 kernelfile（方案 B）"
+				fi
 				else
 					bad ".config 缺 CONFIG_BOOTCOMMAND 行"
 				fi
@@ -278,13 +296,20 @@ if [ "$MODE" = "built" ]; then
 		echo "== [uboot] 5b. 双系统引导能力（OpenWrt/iStoreOS + 飞牛 fnOS PE）=="
 		# 这些能力由 CMD_GPT / BOOT_DEFAULTS / 板级默认 select 产生，产物级字符串
 		# 强判比 .config 清单更可靠；缺任一即说明该镜像不能同时引导两类系统。
-		for s in 'kernelfile' 'vmlinuz-6.18.18-trim' 'load binary file from a filesystem' \
+		for s in 'kernelfile' 'load binary file from a filesystem' \
 		         'part uuid' 'ext4load' 'fdt apply' 'nvme_bootdev'; do
 			has_str "$s" "$BIN" \
 				&& ok "双系统产物能力: $s" \
 				|| bad "双系统产物能力缺失: $s"
 		done
-		# NVMe 兜底链（2026-12-15 新增）：bootflow 全失败才触发，主链顺序不变。
+		# 有限重扫（2026-12-16）：3 轮上限、成功即停、第 3 轮失败才兜底。
+		# 产物二进制层强判，确认新链真的进了 SPI.img。
+		for s in 'boot_scan3' 'scan_try' 'SPI-BOOT retry' 'bootflow scan -lb' 'sleep $n' 'pci enum'; do
+			has_str "$s" "$BIN" \
+				&& ok "有限重扫产物能力: $s" \
+				|| bad "有限重扫产物能力缺失: $s"
+		done
+		# NVMe 兜底链（2026-12-15 新增）：3 轮全失败才触发，主链顺序不变。
 		# 只在产物二进制层强判字符串；不把 CONFIG_EXTRA_ENV_SETTINGS 列入 .config
 		# 逐行清单，避免 kconfig 重写长字符串导致精确行匹配误报。
 		for s in 'fb_boot' 'try_bootscr_boot' 'SPI-FB'; do

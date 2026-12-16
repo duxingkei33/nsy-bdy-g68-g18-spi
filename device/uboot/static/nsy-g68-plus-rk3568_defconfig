@@ -101,22 +101,32 @@ CONFIG_CMD_BOOTFLOW_FULL=y
 CONFIG_USE_BOOTCOMMAND=y
 # 双系统兼容：同一版 SPI 镜像既引导 OpenWrt/iStoreOS 固件（MBR + 根目录 boot.scr +
 # kernel.img + bootm），也引导飞牛 fnOS PE（GPT + ext4 BOOT 分区 + 根目录 boot.scr +
-# vmlinuz-* + booti）。飞牛 boot.scr 的 vmlinuz 是 ext4 符号链接，U-Boot 通用 FS 层
-# 不解析 symlink，故预置 kernelfile 指向 PE 1.1.31 的真实内核名；飞牛可通过其
-# BOOT 分区的 fnEnv.txt（env import -t，优先级更高）覆盖为其它版本，不影响软路由固件。
+# vmlinuz-* + booti）。飞牛 BOOT 分区的 vmlinuz 是 ext4 符号链接，但 U-Boot 2024.10 的
+# ext4 驱动（ext4fs_open → ext4fs_find_file1）本身会跟随 symlink（上限 8 层），因此
+# 不再预置 kernelfile：让飞牛 boot.scr 回落默认 vmlinuz，由 U-Boot 自动解引用到当前
+# 真实内核（无论 6.18.18 还是后续升级版本）。飞牛其它版本仍可用 BOOT 分区 fnEnv.txt
+# （env import -t）覆盖 kernelfile，不影响软路由固件（四仓/OpenWrt 的 boot.scr 不读此变量）。
 # 兜底引导链（吸收开源 try_rockchip_fw / try_bootscr_boot，纯环境变量，无私有 SPL 补丁）：
 # bootflow scan 成功引导则不会返回；仅当 bootstd 全部失败（如 NVMe 上飞牛 boot.scr
 # 未被 script bootmeth 命中）时才执行 fb_boot，遍历 NVMe 全部分区 × /、/boot/ 找
 # boot.scr 并 source。boot_one_dev 顺序保留开源结构，try_rockchip_fw 供 Rockchip
 # 官方分区布局固件（kernel@5/rootfs@8）使用，对飞牛 GPT 布局自动跳过。
+#
+# 有限重扫（防 PCIe/NVMe 枚举慢于首次扫描）：保持原顺序 usb → mmc0 → nvme → dhcp 不变，
+# 最多扫 3 轮，成功即停（bootflow scan -b 启动成功不返回）；第 1 轮失败等 1 秒、第 2 轮
+# 失败等 2 秒，每次重试前 pci enum 触发 PCIe 重新枚举；第 3 轮仍失败才进 fb_boot。
+# 不引入无限循环：既覆盖冷启动 NVMe 慢的场景，也不让无系统机器永久卡死。
+# 命令可用性（v2024.10 已核实）：sleep=CONFIG_CMD_SLEEP 默认 y 无依赖；pci enum 已开；
+# bootflow reset 子命令不存在，但 bootflow scan 每次开头会 bootstd_clear_glob() 清重，不会累积。
 # 注入方式（2026-12-15 修正）：U-Boot 2024.10 的 env_default.h 只消费
 # CONFIG_BOOTCOMMAND / CFG_EXTRA_ENV_SETTINGS(板级头文件宏) / CONFIG_EXTRA_ENV_TEXT(.env)，
 # 并不存在 CONFIG_EXTRA_ENV_SETTINGS 这个 Kconfig 符号。写在 defconfig 里的
 # CONFIG_EXTRA_ENV_SETTINGS 会被 olddefconfig 静默丢弃，兜底链从未进产物。故改为把
 # 兜底链的 setenv 定义内联进 CONFIG_BOOTCOMMAND（唯一确认生效的 Kconfig 环境变量符号）：
-# 每次启动现场定义 fb_boot/boot_one_dev/try_bootscr_boot/try_rockchip_fw，主链失败时 run fb_boot。
-# 不变量：扫描顺序 usb mmc0 nvme dhcp、kernelfile、bootflow scan -lb、长按进 MaskROM
-# 寄存器全部逐字不变；兜底仅在失败后触发，不改变任何成功路径的启动顺序。
-CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv kernelfile vmlinuz-6.18.18-trim; setenv try_bootscr_boot 'for p in 1 2 3 4 8 5 6 7 9; do for d in / /boot/; do if test -e nvme 0:$p ${d}boot.scr; then load nvme 0:$p ${d}boot.scr $scriptaddr && source $scriptaddr; fi; done; done'; setenv try_rockchip_fw 'mw.l 0x01fffff8 0 1; mw.l 0x04fffff8 0 1; read nvme 0:5 0x01fffff8 0 0x14000; if itest.l *0x01fffff8 == 0x4c4e524b; then booti 0x02000000 0x05000000:0x2000000 0x07000800; fi'; setenv boot_one_dev 'run try_bootscr_boot; run try_rockchip_fw'; setenv fb_boot 'echo SPI-FB fallback; pci enum; run boot_one_dev'; bootflow scan -lb || run fb_boot"
+# 每次启动现场定义 scan_try/boot_scan3/fb_boot/boot_one_dev/try_bootscr_boot/try_rockchip_fw。
+# 不变量：扫描顺序 usb mmc0 nvme dhcp、bootflow scan -lb、长按进 MaskROM 寄存器全部逐字不变；
+# 3 轮上限、成功即停；兜底仅在 3 轮全失败后触发，不改变任何成功路径的启动顺序。
+# 注意：defconfig 值用双引号包裹，内部单引号需用 \" 转义，避免破坏 Kconfig 字符串。
+CONFIG_BOOTCOMMAND="setenv boot_targets usb mmc0 nvme dhcp; setenv try_bootscr_boot 'for p in 1 2 3 4 8 5 6 7 9; do for d in / /boot/; do if test -e nvme 0:$p ${d}boot.scr; then load nvme 0:$p ${d}boot.scr $scriptaddr && source $scriptaddr; fi; done; done'; setenv try_rockchip_fw 'mw.l 0x01fffff8 0 1; mw.l 0x04fffff8 0 1; read nvme 0:5 0x01fffff8 0 0x14000; if itest.l *0x01fffff8 == 0x4c4e524b; then booti 0x02000000 0x05000000:0x2000000 0x07000800; fi'; setenv boot_one_dev 'run try_bootscr_boot; run try_rockchip_fw'; setenv fb_boot 'echo SPI-FB fallback; pci enum; run boot_one_dev'; setenv scan_try 'bootflow scan -lb'; setenv boot_scan3 'for n in 1 2 3; do if run scan_try; then exit 0; fi; if test $n -lt 3; then echo SPI-BOOT retry $n; sleep $n; pci enum; fi; done; run fb_boot'; run boot_scan3"
 # 顺序：usb(U盘跳板) → mmc0(eMMC) → nvme → dhcp。
 # 插 U盘用于跳板刷机；拔 U盘后常态为 eMMC 优先，eMMC 无有效启动项再 NVMe。

@@ -661,3 +661,5 @@ jobs:
           exit 0
 
 # trigger: manual proxy push 2026-12-13T07:31:13Z — verify uboot-selftest-2026 CMD_BOOTFLOW fix
+
+# trigger: manual push 2026-12-16 — verify 3-round rescan + kernelfile scheme B

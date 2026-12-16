@@ -232,8 +232,32 @@ if [ "$MODE" = "built" ]; then
 			if [ -n "$CFG2" ]; then
 				while IFS= read -r line; do
 					case "$line" in ''|'#'*) continue ;; esac
+					# CONFIG_BOOTCOMMAND 含兜底链长串（内联 setenv + 单引号），Kconfig
+					# 生成 .config 时会规范化长字符串，精确整行匹配脆弱（2026-12-15 教训）；
+					# 跳过精确匹配，改用下方锚点逐项校验，守卫强度不降。
+					case "$line" in CONFIG_BOOTCOMMAND=*) continue ;; esac
 					grep -qx "$line" "$CFG2" && ok ".config: $line" || bad ".config 缺 $line"
 				done < "$SYMF"
+				# bootcmd 锚点检查：从编译产物 .config 读权威行，逐项校验主链+兜底链。
+				# 锚点只用纯文本短语（避开 ${var} 等可能被 Kconfig 改写的形式），
+				# 与产物二进制 has_str 相互印证：扫描顺序/kernelfile/兜底链任一退化即失败。
+				BC2=$(grep '^CONFIG_BOOTCOMMAND=' "$CFG2" 2>/dev/null | head -1 || true)
+				if [ -n "$BC2" ]; then
+					for kw in 'setenv boot_targets usb mmc0 nvme dhcp' \
+					          'setenv kernelfile vmlinuz-6.18.18-trim' \
+					          'bootflow scan -lb || run fb_boot' \
+					          'try_bootscr_boot' 'try_rockchip_fw' \
+					          'boot_one_dev' 'fb_boot' 'SPI-FB'; do
+						if printf '%s\n' "$BC2" | grep -qF "$kw"; then
+							ok ".config bootcmd 含: $kw"
+						else
+							bad ".config bootcmd 缺: $kw"
+							echo "      实际 .config bootcmd(前240字符): $(printf '%s' "$BC2" | cut -c1-240)"
+						fi
+					done
+				else
+					bad ".config 缺 CONFIG_BOOTCOMMAND 行"
+				fi
 				# 版本感知：CMD_BOOTFLOW 在 2024.10 是合法符号，2026.04 起才被移除。
 				# 不得用 2026.04 的事实去判当前基线产物（2026-12-13 CI run#1 误报根因）。
 				UBVER=$(grep -aoE 'U-Boot 20[0-9]{2}\.[0-9]{2}' "$BIN" 2>/dev/null | head -1 || true)

@@ -1,0 +1,40 @@
+setenv boot_targets usb mmc0 nvme dhcp;
+if env exists boot_script_dhcp; then true; else setenv boot_script_dhcp boot.scr.uimg; fi;
+while true; do
+    for n in 1 2 3; do
+        for target in usb mmc0 nvme dhcp; do
+            if test ${target} = dhcp && env exists spi_skip_dhcp; then
+                echo SPI-BOOT skip dhcp;
+            else
+                echo SPI-BOOT scan ${n} ${target};
+                bootflow scan -lbG ${target};
+            fi;
+        done;
+        if test ${n} -lt 3; then
+            sleep ${n};
+            pci enum;
+            nvme scan;
+        fi;
+    done;
+    echo SPI-FB NVMe fnOS fallback;
+    pci enum;
+    if nvme scan; then
+        for p in 1 2 3 4 5 6 7 8 9 a b c d e f 10; do
+            for d in / /boot/; do
+                if test -e nvme 0:${p} ${d}vmlinuz || test -e nvme 0:${p} ${d}fnEnv.txt; then
+                    if load nvme 0:${p} ${scriptaddr} ${d}boot.scr; then
+                        echo SPI-FB try NVMe 0:${p} ${d}boot.scr;
+                        setenv devtype nvme;
+                        setenv devnum 0;
+                        setenv distro_bootpart ${p};
+                        source ${scriptaddr};
+                    fi;
+                fi;
+            done;
+        done;
+    fi;
+    if env exists spi_once; then echo SPI-BOOT stopped after one cycle; exit 1; fi;
+    echo SPI-BOOT no bootable system, retry in 5s;
+    sleep 5;
+    usb reset;
+done

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Builds files only. Never operates on any disk device, router, or release.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $# == 5 ]] || { echo "Usage: $0 FULL_CHECKOUT CLEAN_UBOOT_SOURCE DDR_BLOB BL31_ELF NEW_OUTPUT_DIR" >&2; exit 2; }
+full=$(realpath -e "$1")
+up=$(realpath -e "$2")
+ddr=$(realpath -e "$3")
+bl31=$(realpath -e "$4")
+out=$(realpath -m "$5")
+test -f "$ddr" && test -s "$ddr" && test -f "$bl31" && test -s "$bl31"
+for x in bash make gcc bison flex fdtget python3 sha256sum readelf "${CROSS_COMPILE:-aarch64-linux-gnu-}gcc"; do
+    command -v "$x" >/dev/null || { echo "Missing build tool: $x" >&2; exit 2; }
+done
+git -C "$full" diff --quiet HEAD -- device/uboot ||
+    { echo "The U-Boot overlay differs from the checked-out commit" >&2; exit 2; }
+grep -Eq '^VERSION[[:space:]]*=[[:space:]]*2024$' "$up/Makefile"
+grep -Eq '^PATCHLEVEL[[:space:]]*=[[:space:]]*10$' "$up/Makefile"
+grep -q 'filename = "u-boot-rockchip-spi.bin"' "$up/arch/arm/dts/rockchip-u-boot.dtsi"
+grep -q 'offset = <0x8000>' "$up/arch/arm/dts/rk356x-u-boot.dtsi"
+[[ ! -e "$up/.config" && ! -e "$up/include/config/auto.conf" ]] ||
+    { echo "Provide a clean, complete (not sparse) source tree" >&2; exit 2; }
+readelf -h "$bl31" | grep -qi aarch64 || { echo "BL31 must be an AArch64 ELF" >&2; exit 2; }
+mkdir -- "$out"
+src="$out/src"
+obj="$out/obj"
+mkdir -- "$src" "$obj"
+(cd "$up"; tar --exclude=.git -cf - .) | (cd "$src"; tar -xf -)
+cp -a "$full/device/uboot/overlay/." "$src/"
+cp "$full/device/uboot/static/"*.dts* "$src/arch/arm/dts/"
+cp "$full/device/uboot/static/nsy-g68-plus-rk3568_defconfig" "$src/configs/"
+cat "$here/spi-v2.dtsi" >> "$src/arch/arm/dts/rk3568-nsy-g68-plus-u-boot.dtsi"
+export CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+export ROCKCHIP_TPL="$ddr" BL31="$bl31"
+make -C "$src" O="$obj" nsy-g68-plus-rk3568_defconfig
+symbols=(
+    ROCKCHIP_SPI_IMAGE ROCKCHIP_SFC SPI DM_SPI SPI_FLASH DM_SPI_FLASH
+    SPL_SPI SPL_DM_SPI SPL_DM_SPI_FLASH SPL_SPI_FLASH_SUPPORT SPL_SPI_LOAD
+    SPI_FLASH_SFDP_SUPPORT SPL_BOARD_INIT ROCKCHIP_EXTERNAL_TPL ADC SPL_ADC SARADC_ROCKCHIP
+    SPL_POWER DM_REGULATOR DM_REGULATOR_FIXED SPL_DM_REGULATOR SPL_DM_REGULATOR_FIXED
+    BOOTSTD BOOTSTD_FULL CMD_BOOTFLOW CMD_BOOTFLOW_FULL BOOTMETH_SCRIPT BOOTMETH_EXTLINUX
+    HUSH_PARSER USE_BOOTCOMMAND BOARD_LATE_INIT CMD_NVME CMD_PCI
+    CMD_SOURCE CMD_FS_GENERIC CMD_SLEEP CMD_PART CMD_BOOTI CMD_IMPORTENV
+    CMD_DHCP CMD_USB DOS_PARTITION EFI_PARTITION
+)
+for sym in "${symbols[@]}"; do "$src/scripts/config" --file "$obj/.config" -e "$sym"; done
+"$src/scripts/config" --file "$obj/.config" --set-val SF_DEFAULT_BUS 4
+"$src/scripts/config" --file "$obj/.config" --set-val SYS_SPI_U_BOOT_OFFS 0x60000
+command=$(tr '\n' ' ' < "$here/bootcmd.txt")
+"$src/scripts/config" --file "$obj/.config" --set-str BOOTCOMMAND "$command"
+make -C "$src" O="$obj" olddefconfig
+for sym in "${symbols[@]}"; do
+    grep -qx "CONFIG_${sym}=y" "$obj/.config" ||
+        { echo "Kconfig dropped CONFIG_${sym}; resolve dependencies, do not package" >&2; exit 1; }
+done
+grep -qx 'CONFIG_SF_DEFAULT_BUS=4' "$obj/.config"
+grep -Eiq '^CONFIG_SYS_SPI_U_BOOT_OFFS=0x0*60000$' "$obj/.config"
+grep -Eiq '^CONFIG_ROCKCHIP_BOOT_MODE_REG=0x0*fdc20200$' "$obj/.config"
+make -C "$src" O="$obj" -j"${JOBS:-4}" 2>&1 | tee "$out/build.log"
+test -s "$obj/u-boot-rockchip-spi.bin"
+dt="$obj/spl/u-boot-spl.dtb"
+test -s "$dt"
+test "$(fdtget -t s "$dt" /spi@fe300000 status)" = okay
+test "$(fdtget -t s "$dt" /spi@fe300000/flash@0 compatible)" = spi-nor
+test "$(fdtget -t s "$dt" /saradc@fe720000 status)" = okay
+test "$(fdtget -t s "$dt" /vcc1v8-adc regulator-name)" = vcc1v8_adc
+fdtget -t x "$dt" /saradc@fe720000 vref-supply > /dev/null
+fdtget -t x "$dt" /saradc@fe720000 clocks > /dev/null
+test "$(fdtget -t s "$dt" /chosen u-boot,spl-boot-order)" = 'same-as-spl /spi@fe300000/flash@0 /mmc@fe310000'
+python3 "$here/verify-spi.py" "$obj/u-boot-rockchip-spi.bin" "$out/SPI-v2-CANDIDATE.img"
+cp "$obj/.config" "$out/final.config"
+cp "$dt" "$out/spl.dtb"
+(
+    cd "$out"
+    sha256sum "$ddr" "$bl31" SPI-v2-CANDIDATE.img final.config spl.dtb > sha256sums
+    git -C "$full" rev-parse HEAD > full-commit.txt
+    sha256sum "$up/Makefile" "$up/arch/arm/dts/rk356x-u-boot.dtsi" > base-files.sha256
+)
+echo 'Static checks passed. Still NOT a hardware-validated release.'

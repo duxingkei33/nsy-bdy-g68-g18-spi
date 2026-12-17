@@ -1,0 +1,31 @@
+/* SPI-variant overlay only. The default eMMC build is intentionally untouched. */
+/ {
+	chosen {
+		u-boot,spl-boot-order = "same-as-spl", "/spi@fe300000/flash@0",
+				      &sdhci;
+	};
+};
+
+&sfc {
+	bootph-pre-ram;
+
+	flash@0 {
+		bootph-pre-ram;
+		/* Start at conservative single-data-line settings. */
+		spi-max-frequency = <20000000>;
+		spi-rx-bus-width = <1>;
+		spi-tx-bus-width = <1>;
+	};
+};
+
+&saradc {
+	bootph-pre-ram;
+};
+
+&vcc1v8_adc {
+	bootph-pre-ram;
+};
+
+&vcc3v3_sys {
+	bootph-pre-ram;
+};

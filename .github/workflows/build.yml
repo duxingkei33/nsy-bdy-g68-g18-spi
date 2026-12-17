@@ -17,9 +17,9 @@ on:
         options: [ uboot, full ]
         default: full
       publish:
-        description: "是否发布 Release"
+        description: "是否发布 eMMC Release（SPI 候选只存 Actions）"
         type: boolean
-        default: true
+        default: false
       commit_guard_result:
         description: "包清单去重结果是否自动回写 configs/（提交带 [skip ci]）"
         type: boolean
@@ -72,23 +72,28 @@ jobs:
   # ---------- 拉源码 + 应用设备层 + 静态自检 ----------
   prepare:
     needs: check-upstream
-    if: always() && (github.event_name == 'push' || needs.check-upstream.outputs.changed == 'true')
+    if: always() && needs.check-upstream.result == 'success' && (github.event_name == 'push' || needs.check-upstream.outputs.changed == 'true')
     runs-on: ubuntu-22.04
     outputs:
       commit: ${{ steps.c.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
       - name: 浅克隆 iStoreOS
+        env:
+          ISTOREOS_COMMIT: ${{ needs.check-upstream.outputs.commit }}
         run: |
           set -eu
+          [ "${#ISTOREOS_COMMIT}" = 40 ] || { echo "::error::Missing upstream commit"; exit 1; }
           for i in 1 2 3; do
             rm -rf istoreos
-            if git clone --depth 1 -b "$ISTOREOS_BRANCH" "$ISTOREOS_URL" istoreos > /tmp/clone.log 2>&1; then break; fi
+            if git init -q istoreos &&
+               git -C istoreos fetch --depth 1 "$ISTOREOS_URL" "$ISTOREOS_COMMIT" > /tmp/clone.log 2>&1 &&
+               git -C istoreos checkout -q --detach FETCH_HEAD; then break; fi
             echo "::warning::克隆 iStoreOS 失败（第 $i 次），输出如下："
             cat /tmp/clone.log || true
               sleep 20
           done
-          [ -d istoreos/.git ] || { echo "::error::iStoreOS 克隆失败（3 次）"; exit 1; }
+          [ "$(git -C istoreos rev-parse HEAD 2>/dev/null || true)" = "$ISTOREOS_COMMIT" ] || { echo "::error::iStoreOS 克隆失败（3 次）"; exit 1; }
           git -C istoreos rev-parse HEAD > upstream.commit
           echo "commit=$(cat upstream.commit)" >> "$GITHUB_OUTPUT"
         id: c
@@ -196,7 +201,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
       - name: 回写去重结果到 configs/（开 PR，main 受保护）
-        if: ${{ github.event_name != 'pull_request' && !contains(github.event.inputs.commit_guard_result, 'false') }}
+        if: ${{ github.ref_name == 'main' && github.event_name != 'pull_request' && !contains(github.event.inputs.commit_guard_result, 'false') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -246,22 +251,27 @@ jobs:
           if-no-files-found: warn
   # ---------- u-boot 单独构建 + 按键链路断言 ----------
   uboot-check:
-    needs: prepare
-    if: always() && needs.prepare.result == 'success'
+    needs: [check-upstream, prepare]
+    if: always() && needs.check-upstream.result == 'success' && needs.prepare.result == 'success'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - name: 拉源码并应用设备层
+        env:
+          ISTOREOS_COMMIT: ${{ needs.check-upstream.outputs.commit }}
         run: |
           set -eu
           for i in 1 2 3; do
             rm -rf istoreos
-            if git clone --depth 1 -b "$ISTOREOS_BRANCH" "$ISTOREOS_URL" istoreos > /tmp/clone.log 2>&1; then break; fi
+            [ "${#ISTOREOS_COMMIT}" = 40 ] || { echo "::error::Missing upstream commit"; exit 1; }
+            if git init -q istoreos &&
+               git -C istoreos fetch --depth 1 "$ISTOREOS_URL" "$ISTOREOS_COMMIT" > /tmp/clone.log 2>&1 &&
+               git -C istoreos checkout -q --detach FETCH_HEAD; then break; fi
             echo "::warning::克隆 iStoreOS 失败（第 $i 次），输出如下："
             cat /tmp/clone.log || true
               sleep 20
           done
-          [ -d istoreos/.git ] || { echo "::error::iStoreOS 克隆失败（3 次）"; exit 1; }
+          [ "$(git -C istoreos rev-parse HEAD 2>/dev/null || true)" = "$ISTOREOS_COMMIT" ] || { echo "::error::iStoreOS 克隆失败（3 次）"; exit 1; }
           sh scripts/apply-device.sh istoreos
           sh scripts/selftest.sh istoreos
       - name: 安装编译依赖（容错版）
@@ -319,58 +329,54 @@ jobs:
         run: |
           set -euo pipefail
           sh scripts/verify-uboot.sh istoreos --built 2>&1 | tee uboot-selftest.log
-      - name: 打包 SPI 引导镜像（32 MiB）
+      - name: 构建 SPI v2 候选（独立于 eMMC 产物，禁止自动发布）
         shell: bash
         run: |
           set -euo pipefail
-          BIN=$(find istoreos/build_dir -name 'u-boot-rockchip.bin' -path '*nsy-g68-plus*' 2>/dev/null | head -1 || true)
-          [ -n "$BIN" ] || { echo "::error::未找到 G68 的 u-boot-rockchip.bin，无法打包 SPI 镜像"; exit 1; }
-          sh device/uboot/spi/pack-spi.sh "$BIN" SPI.img hybrid-full \
-            | tee spi-pack.log
-          sh scripts/verify-spi-image.sh SPI.img hybrid-full \
-            | tee spi-image-check.log
-          sha256sum SPI.img > spi-sha256sums
-          echo "SPI_SHA=$(awk '{print $1}' spi-sha256sums)" >> "$GITHUB_ENV"
-      - name: 上传 SPI 校验日志（失败时）
-        if: failure()
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu device-tree-compiler
+          bash device/uboot/spi/v2/test-bootcmd.sh
+          bash device/uboot/spi/v2/build-from-ci.sh istoreos spi-v2-build
+      - name: 上传 SPI v2 候选及完整验证记录
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: uboot-check-log-${{ github.run_number }}
+          name: SPI-v2-candidate-${{ github.run_number }}
           path: |
             uboot-selftest.log
-            spi-pack.log
-            spi-image-check.log
-          if-no-files-found: ignore
-          retention-days: 14
-      - name: 上传 SPI 镜像 artifact
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: SPI-${{ github.run_number }}
-          path: |
-            SPI.img
-            spi-sha256sums
-            spi-pack.log
-            spi-image-check.log
-          if-no-files-found: error
+            spi-v2-build/SPI-v2-CANDIDATE.img
+            spi-v2-build/build.log
+            spi-v2-build/pipeline.log
+            spi-v2-build/sha256sums
+            spi-v2-build/full-commit.txt
+            spi-v2-build/base-files.sha256
+            spi-v2-build/istoreos-commit.txt
+            spi-v2-build/final.config
+            spi-v2-build/spl.dtb
+          if-no-files-found: warn
           retention-days: 30
   build:
-    needs: [ prepare, uboot-check ]
-    if: always() && needs.prepare.result == 'success' && needs.uboot-check.result == 'success' && (inputs.stage == 'full' || github.event_name != 'workflow_dispatch')
+    needs: [ check-upstream, prepare ]
+    if: always() && needs.prepare.result == 'success' && (inputs.stage == 'full' || github.event_name != 'workflow_dispatch')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - name: 拉源码并应用设备层
+        env:
+          ISTOREOS_COMMIT: ${{ needs.check-upstream.outputs.commit }}
         run: |
           set -eu
           for i in 1 2 3; do
             rm -rf istoreos
-            if git clone --depth 1 -b "$ISTOREOS_BRANCH" "$ISTOREOS_URL" istoreos > /tmp/clone.log 2>&1; then break; fi
+            [ "${#ISTOREOS_COMMIT}" = 40 ] || { echo "::error::Missing upstream commit"; exit 1; }
+            if git init -q istoreos &&
+               git -C istoreos fetch --depth 1 "$ISTOREOS_URL" "$ISTOREOS_COMMIT" > /tmp/clone.log 2>&1 &&
+               git -C istoreos checkout -q --detach FETCH_HEAD; then break; fi
             echo "::warning::克隆 iStoreOS 失败（第 $i 次），输出如下："
             cat /tmp/clone.log || true
               sleep 20
           done
-          [ -d istoreos/.git ] || { echo "::error::iStoreOS 克隆失败（3 次）"; exit 1; }
+          [ "$(git -C istoreos rev-parse HEAD 2>/dev/null || true)" = "$ISTOREOS_COMMIT" ] || { echo "::error::iStoreOS 克隆失败（3 次）"; exit 1; }
           sh scripts/apply-device.sh istoreos
           sh scripts/selftest.sh istoreos
           # 官方 feeds 之后再按名安装 iStoreOS 官方缺失的包
@@ -514,17 +520,6 @@ jobs:
           # 则禁止发布 Release（defconfig 后的守卫之外再加一道产物级兜底）。
           sh scripts/verify-critical.sh manifest packages.manifest
           sha256sum "$(basename "$IMG")" > sha256sums
-          # SPI 引导镜像：与固件同源的 binman 产物打包成 32 MiB，和 sysupgrade
-          # 一起发布。产物级校验强判 bootstd/bootflow、USB→eMMC→NVMe 顺序与按键字符串；
-          # 不满足目标态即阻断本仓 Release，避免误发不具备跳板/NVMe 能力的旧镜像。
-          UBIN=$(find istoreos/build_dir -name 'u-boot-rockchip.bin' -path '*nsy-g68-plus*' 2>/dev/null | head -1 || true)
-          [ -n "$UBIN" ] || { echo "::error::未找到 G68 的 u-boot-rockchip.bin，无法打包 SPI 镜像"; exit 1; }
-          sh device/uboot/spi/pack-spi.sh "$UBIN" SPI.img hybrid-full \
-            | tee spi-pack.log
-          sh scripts/verify-spi-image.sh SPI.img hybrid-full \
-            | tee spi-image-check.log
-          sha256sum SPI.img >> sha256sums
-          echo "SPI_SHA=$(awk '$2=="SPI.img"{print $1}' sha256sums)" >> "$GITHUB_ENV"
           echo "IMG=$(basename "$IMG")" >> "$GITHUB_ENV"
           echo "SHA=$SHA" >> "$GITHUB_ENV"
           echo "PKGCOUNT=$CNT" >> "$GITHUB_ENV"
@@ -545,12 +540,11 @@ jobs:
           name: g68-hybrid-image-${{ github.run_number }}
           path: |
             *.img.gz
-            SPI.img
             *.sha256
             *.sha256sums
           retention-days: 14
       - name: 发布 Release
-        if: github.event_name != 'workflow_dispatch' || inputs.publish != false
+        if: github.ref_name == 'main' && (github.event_name != 'workflow_dispatch' || inputs.publish == true)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -561,19 +555,14 @@ jobs:
           {
             echo "## NSY G68-PLUS (RK3568) · iStoreOS 24.10 杂交固件"
             echo ""
-            echo "- 设备树/env: 取自 NSY G68 immortalwrt（含长按 Reset 进 MaskROM）"
-            echo "- 基座: iStoreOS \`$ISTOREOS_BRANCH\` @ \`$(sed -n 's/^commit=//p' upstream.lock)\`"
+            echo "- 设备树/env: 取自 NSY G68 immortalwrt；按键救援见下列限制"
+            echo "- 基座: iStoreOS \`$ISTOREOS_BRANCH\` @ \`$(git -C istoreos rev-parse HEAD)\`"
             echo "- 包数: **${PKGCOUNT}** 个"
             echo "- 镜像 sha256: \`${SHA}\`"
             echo ""
-            echo "### SPI 引导镜像（与固件同源，一起发布）"
-            echo ""
-            echo "- 资产: \`SPI.img\`（32 MiB = 33554432 字节，尾部 0xff 擦除态）"
-            echo "- sha256: \`${SPI_SHA:-见 sha256sums}\`"
-            echo "- 刷法：RKDevTool「高级功能」Boot 选 \`rk356x_spl_loader_v1.21.113.bin\` 下载；「下载镜像」页「存储」选 **SPINOR**、只勾 \`Loader\` 行（地址 0）与 \`System\` 行（地址 0，选本文件）、勾「强制按地址写」→ 执行。刷 SPI 只换引导层，固件仍按刷机场景单独写入 eMMC / NVMe / U 盘。"
-            echo "- 引导能力：产物级校验报告见构建日志 \`spi-image-check.log\`。本次目标态为 bootstd/bootflow + \`boot_targets=usb mmc0 nvme dhcp\`：插着写好固件的 U盘时优先进 U盘临时系统（跳板刷 NVMe）；拔掉 U盘后 eMMC 有有效固件则启动 eMMC，无 eMMC 或无有效启动项时扫描 NVMe；长按 Reset 进 MaskROM 的字符串/源码守卫已强判，最终行为仍以真机 P3 验证为准。"
-            echo "- 双系统引导：同一版镜像同时支持 OpenWrt/iStoreOS 固件（MBR + 根目录 \`boot.scr\` + \`kernel.img\` + \`bootm\`）与飞牛 fnOS PE（GPT + ext4 BOOT 分区 + \`boot.scr\` + \`vmlinuz-*\` + \`booti\`）。方案 B：不预置 \`kernelfile\`，飞牛 \`boot.scr\` 回落默认 \`vmlinuz\`，由 U-Boot 2024.10 ext4 驱动自动跟随符号链接到当前真实内核，飞牛升级换内核名也无需改 \`fnEnv.txt\`（仍可用其覆盖）。产物级守卫强判 GPT/ext4/通用 load/part uuid/booti/fdt/NVMe bootdev 字符串。"
-            echo "- 有限重扫：bootflow scan 按 \`usb mmc0 nvme dhcp\` 顺序最多 3 轮、成功即停；第 1 轮失败 sleep 1、第 2 轮失败 sleep 2，每次重试前 \`pci enum\`；第 3 轮仍失败才进 NVMe 兜底（\`SPI-FB\`）。"
+            echo "### SPI 与恢复说明"
+            echo "- 本 Release 不附未经真机验收的 SPI 镜像。SPI v2 候选和验证日志只存于 GitHub Actions。"
+            echo "- Full eMMC 的 Reset → Maskrom 已出现实机回归，请先确认独立救援路径。不要为验证而擦除 SPI。"
             echo ""
             echo "### 内置独立仓库应用（本次构建实际版本）"
             echo ""
@@ -592,17 +581,17 @@ jobs:
             echo "### 刷机（与 immortalwrt 完全一致）"
             echo "1. USB 双公头线连接电脑与设备（OTG/靠网口 USB）"
             echo "2. RKDevTool v3.18 + 驱动 v5.12"
-            echo "3. 断电 → **按住 Reset** 上电 → 松开 → 显示 MaskROM 设备"
-            echo "4. 高级功能 → Boot 选 \`rk356x_spl_loader_v1.21.113.bin\` → 下载"
-            echo "5. 获取当前存储 / **擦除所有**"
+            echo "3. 断电 → **按住 Reset** 上电 → 松开 → 检查是否枚举 Maskrom（Full 未通过该测试）"
+            echo "4. 已有可用恢复通道时，高级功能 → Boot 选 \`rk356x_spl_loader_v1.21.113.bin\` → 下载"
+            echo "5. 确认目标为 EMMC，先备份；不要把“擦除所有”用于 SPI"
             echo "6. 下载镜像（解压后的 .img）→ **勾选「强制按地址写」** → 执行"
             echo ""
-            echo "> 若长按无效，可用短接触点法兜底（BROM 模式，loader 相同）"
+            echo "> 若长按无效，停止写入；应先按板号确认独立恢复路径，不照搬其他封装的短接图"
           } > notes.md
-          gh release create "$TAG" *.img.gz SPI.img sha256sums packages.manifest --title "G68 iStoreOS 杂交固件 $TAG" --notes-file notes.md || \
-            gh release upload "$TAG" *.img.gz SPI.img sha256sums packages.manifest --clobber
+          gh release create "$TAG" *.img.gz sha256sums packages.manifest --title "G68 iStoreOS 杂交固件 $TAG" --notes-file notes.md || \
+            gh release upload "$TAG" *.img.gz sha256sums packages.manifest --clobber
       - name: 回写 upstream.lock
-        if: success()
+        if: success() && github.ref_name == 'main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -623,7 +612,7 @@ jobs:
           git push --force origin HEAD:state || echo "::warning::upstream.lock 回写推送失败（state 分支）"
           echo "---- upstream.lock ----"; cat upstream.lock
       - name: 失败时自动开 issue（同类复用，不重复开）
-        if: failure()
+        if: failure() && github.ref_name == 'main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

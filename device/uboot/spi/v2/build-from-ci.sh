@@ -24,11 +24,12 @@ mkdir -p "$out"
         { echo 'Missing/ambiguous board DDR and BL31 inputs; stop rather than use other blobs' >&2; exit 1; }
     git -C "$os" rev-parse HEAD > "$out/istoreos-commit.txt"
     if bash "$here/build-candidate.sh" "$top" "$src" "${ddr[0]}" "${bl31[0]}" "$out/candidate"; then
-        for f in SPI-v2-CANDIDATE.img build.log sha256sums final.config spl.dtb full-commit.txt base-files.sha256; do
+        for f in SPI-v2-CANDIDATE.img build.log sha256sums final.config spl.dtb spl-symbols.txt full-commit.txt base-files.sha256; do
             mv -- "$out/candidate/$f" "$out/$f"
         done
     else
         if [[ -f "$out/candidate/build.log" ]]; then cp "$out/candidate/build.log" "$out/build.log"; fi
+        if [[ -f "$out/candidate/spl-symbols.txt" ]]; then cp "$out/candidate/spl-symbols.txt" "$out/spl-symbols.txt"; fi
         exit 1
     fi
 } 2>&1 | tee "$out/pipeline.log"

@@ -9,7 +9,7 @@ ddr=$(realpath -e "$3")
 bl31=$(realpath -e "$4")
 out=$(realpath -m "$5")
 test -f "$ddr" && test -s "$ddr" && test -f "$bl31" && test -s "$bl31"
-for x in bash make gcc bison flex fdtget python3 sha256sum readelf "${CROSS_COMPILE:-aarch64-linux-gnu-}gcc"; do
+for x in bash make gcc bison flex fdtget python3 sha256sum readelf "${CROSS_COMPILE:-aarch64-linux-gnu-}gcc" "${CROSS_COMPILE:-aarch64-linux-gnu-}nm"; do
     command -v "$x" >/dev/null || { echo "Missing build tool: $x" >&2; exit 2; }
 done
 git -C "$full" diff --quiet HEAD -- device/uboot ||
@@ -37,6 +37,7 @@ symbols=(
     ROCKCHIP_SPI_IMAGE ROCKCHIP_SFC SPI DM_SPI SPI_FLASH DM_SPI_FLASH
     SPL_SPI SPL_DM_SPI SPL_DM_SPI_FLASH SPL_SPI_FLASH_SUPPORT SPL_SPI_LOAD
     SPI_FLASH_SFDP_SUPPORT SPL_BOARD_INIT ROCKCHIP_EXTERNAL_TPL ADC SPL_ADC SARADC_ROCKCHIP
+    SYSRESET SYSRESET_CMD_RESET SPL_SYSRESET
     SPL_POWER DM_REGULATOR DM_REGULATOR_FIXED SPL_DM_REGULATOR SPL_DM_REGULATOR_FIXED
     BOOTSTD BOOTSTD_FULL CMD_BOOTFLOW CMD_BOOTFLOW_FULL BOOTMETH_SCRIPT BOOTMETH_EXTLINUX
     HUSH_PARSER USE_BOOTCOMMAND BOARD_LATE_INIT CMD_NVME CMD_PCI
@@ -58,6 +59,11 @@ grep -Eiq '^CONFIG_SYS_SPI_U_BOOT_OFFS=0x0*60000$' "$obj/.config"
 grep -Eiq '^CONFIG_ROCKCHIP_BOOT_MODE_REG=0x0*fdc20200$' "$obj/.config"
 make -C "$src" O="$obj" -j"${JOBS:-4}" 2>&1 | tee "$out/build.log"
 test -s "$obj/u-boot-rockchip-spi.bin"
+"${CROSS_COMPILE}nm" --defined-only "$obj/spl/u-boot-spl" > "$out/spl-symbols.txt"
+for sym in spl_board_init setup_boot_mode rockchip_dnl_key_pressed rockchip_sysreset_request; do
+    grep -Eq "[[:space:]]$sym$" "$out/spl-symbols.txt" ||
+        { echo "Required SPI SPL symbol not linked: $sym" >&2; exit 1; }
+done
 dt="$obj/spl/u-boot-spl.dtb"
 test -s "$dt"
 test "$(fdtget -t s "$dt" /spi@fe300000 status)" = okay

@@ -353,6 +353,7 @@ jobs:
             spi-v2-build/istoreos-commit.txt
             spi-v2-build/final.config
             spi-v2-build/spl.dtb
+            spi-v2-build/spl-symbols.txt
           if-no-files-found: warn
           retention-days: 30
   build:

@@ -358,8 +358,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
   build:
-    needs: [ check-upstream, prepare ]
-    if: always() && needs.prepare.result == 'success' && (inputs.stage == 'full' || github.event_name != 'workflow_dispatch')
+    needs: [ check-upstream, prepare, uboot-check ]
+    if: always() && needs.prepare.result == 'success' && needs.uboot-check.result == 'success' && (inputs.stage == 'full' || github.event_name != 'workflow_dispatch')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -545,6 +545,12 @@ jobs:
             *.sha256
             *.sha256sums
           retention-days: 14
+      - name: 下载 SPI v2 候选（供 Release 一并发布）
+        if: github.ref_name == 'main' && (github.event_name != 'workflow_dispatch' || inputs.publish == true)
+        uses: actions/download-artifact@v4
+        with:
+          name: SPI-v2-candidate-${{ github.run_number }}
+          path: spi-v2-artifact
       - name: 发布 Release
         if: github.ref_name == 'main' && (github.event_name != 'workflow_dispatch' || inputs.publish == true)
         env:
@@ -563,8 +569,9 @@ jobs:
             echo "- 镜像 sha256: \`${SHA}\`"
             echo ""
             echo "### SPI 与恢复说明"
-            echo "- 本 Release 不附未经真机验收的 SPI 镜像。SPI v2 候选和验证日志只存于 GitHub Actions。"
-            echo "- Full eMMC 的 Reset → Maskrom 已出现实机回归，请先确认独立救援路径。不要为验证而擦除 SPI。"
+            echo "- 本 Release 随附 \`SPI.img\`（SPI v2 候选），与固件同批构建；其 SHA256 见 sha256sums。"
+            echo "- \`SPI.img\` 已通过产物级校验（RKNS@0x8000 / FIT@0x60000 / SPL 按键链符号 / DTS 节点），但尚未经真机验收。"
+            echo "- 首刷请先在备用机上验证或保留独立恢复路径；短按重启/长按 Maskrom/poweroff 以真机实测为准。"
             echo ""
             echo "### 内置独立仓库应用（本次构建实际版本）"
             echo ""
@@ -590,8 +597,12 @@ jobs:
             echo ""
             echo "> 若长按无效，停止写入；应先按板号确认独立恢复路径，不照搬其他封装的短接图"
           } > notes.md
-          gh release create "$TAG" *.img.gz sha256sums packages.manifest --title "G68 iStoreOS 杂交固件 $TAG" --notes-file notes.md || \
-            gh release upload "$TAG" *.img.gz sha256sums packages.manifest --clobber
+          SPI_SRC=$(find spi-v2-artifact -name 'SPI-v2-CANDIDATE.img' -print -quit)
+          [ -n "$SPI_SRC" ] || { echo "::error::SPI v2 candidate missing from artifact"; exit 1; }
+          cp "$SPI_SRC" ./SPI.img
+          sha256sum SPI.img >> sha256sums
+          gh release create "$TAG" *.img.gz SPI.img sha256sums packages.manifest --title "G68 iStoreOS 杂交固件 $TAG" --notes-file notes.md || \
+            gh release upload "$TAG" *.img.gz SPI.img sha256sums packages.manifest --clobber
       - name: 回写 upstream.lock
         if: success() && github.ref_name == 'main'
         env:

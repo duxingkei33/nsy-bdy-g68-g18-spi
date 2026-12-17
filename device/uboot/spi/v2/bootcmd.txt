@@ -3,8 +3,13 @@ if env exists boot_script_dhcp; then true; else setenv boot_script_dhcp boot.scr
 while true; do
     for n in 1 2 3; do
         for target in usb mmc0 nvme dhcp; do
-            if test ${target} = dhcp && env exists spi_skip_dhcp; then
-                echo SPI-BOOT skip dhcp;
+            if test ${target} = dhcp; then
+                if env exists spi_skip_dhcp; then
+                    echo SPI-BOOT skip dhcp;
+                else
+                    echo SPI-BOOT scan ${n} ${target};
+                    bootflow scan -lbG ${target};
+                fi;
             else
                 echo SPI-BOOT scan ${n} ${target};
                 bootflow scan -lbG ${target};

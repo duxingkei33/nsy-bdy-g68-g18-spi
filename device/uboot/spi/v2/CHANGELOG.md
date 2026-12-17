@@ -2,6 +2,8 @@
 
 Base: Full `a4f388b7a798ced5331b13d9c2d98bd265d2f2c4`, public v1 asset `g68-hybrid-2026.12.16-r1`.
 
+CI follow-up: [run 49967096236](https://github.com/iiibeloved/iStoreOS-G68-Full/actions/runs/49967096236) exposed `scripts/config --set-str` inserting the previous value for each unescaped ampersand. Use nested DHCP checks and write the boot command without sed; require exact round-trip through olddefconfig. Keep failing configuration and DT (when built) in diagnostics. Add regression coverage for the DHCP opt-out and command serialization.
+
 | v1 finding | v2 change | Verification boundary |
 |---|---|---|
 | The published SPI prefix is byte-for-byte the eMMC boot area; the RK356x SPI format was never built. | Use the same prepared U-Boot sources but build an independent SPI target. Enforce RKNS at 0x8000, FIT at 0x60000, and verified component hashes. | v1 negative test verified locally; candidate cross-build and positive byte verification required. |

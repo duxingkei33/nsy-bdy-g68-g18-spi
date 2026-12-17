@@ -28,8 +28,9 @@ mkdir -p "$out"
             mv -- "$out/candidate/$f" "$out/$f"
         done
     else
-        if [[ -f "$out/candidate/build.log" ]]; then cp "$out/candidate/build.log" "$out/build.log"; fi
-        if [[ -f "$out/candidate/spl-symbols.txt" ]]; then cp "$out/candidate/spl-symbols.txt" "$out/spl-symbols.txt"; fi
+        for f in build.log final.config spl.dtb spl-symbols.txt; do
+            if [[ -f "$out/candidate/$f" ]]; then cp -- "$out/candidate/$f" "$out/$f"; fi
+        done
         exit 1
     fi
 } 2>&1 | tee "$out/pipeline.log"

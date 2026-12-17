@@ -6,14 +6,16 @@ run() (
     set +e
     local mode=$1
     local expected=(usb mmc0 nvme dhcp)
+    if [[ "$mode" == skip_dhcp ]]; then expected=(usb mmc0 nvme); fi
     local calls=0
     local complete=0
     local scriptaddr=mock
     local distro_bootpart=none
     env() {
         case "$2" in
-            spi_once) [[ "$mode" == nosystem || "$mode" == fnos ]] ;;
-            spi_skip_dhcp|boot_script_dhcp) return 1 ;;
+            spi_once) [[ "$mode" == nosystem || "$mode" == fnos || "$mode" == skip_dhcp ]] ;;
+            spi_skip_dhcp) [[ "$mode" == skip_dhcp ]] ;;
+            boot_script_dhcp) return 1 ;;
             *) return 99 ;;
         esac
     }
@@ -24,7 +26,7 @@ run() (
         printf -v "$key" '%s' "$*"
     }
     bootflow() {
-        [[ "$1" == scan && "$2" == -lbG && "$3" == "${expected[calls%4]}" ]] || exit 91
+        [[ "$1" == scan && "$2" == -lbG && "$3" == "${expected[calls%${#expected[@]}]}" ]] || exit 91
         calls=$((calls+1))
         printf 'FLOW %s\n' "$3"
         if [[ $mode == usb && $calls == 1 ]]; then exit 17; fi
@@ -55,9 +57,14 @@ check() {
     output=$(run "$1") || ret=$?
     [[ $ret == "$2" ]] || { printf '%s\n' "$output"; exit 1; }
     [[ $(grep -c '^FLOW ' <<< "$output") == "$3" ]] || { printf '%s\n' "$output"; exit 1; }
+    if [[ "$1" == skip_dhcp ]]; then
+        [[ $(grep -c '^SPI-BOOT skip dhcp$' <<< "$output") == 3 ]]
+        ! grep -q '^FLOW dhcp$' <<< "$output"
+    fi
 }
 check usb 17 1
 check nosystem 1 12
 check fnos 18 12
 check repeat 19 13
-echo 'PASS: strict order; handoff stops scanning; three failed rounds trigger fallback; retry cycles continue'
+check skip_dhcp 1 9
+echo 'PASS: strict order; handoff stops scanning; three failed rounds trigger fallback; retry cycles continue; DHCP opt-out'

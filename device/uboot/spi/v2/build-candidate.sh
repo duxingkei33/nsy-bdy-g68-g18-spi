@@ -47,9 +47,10 @@ symbols=(
 for sym in "${symbols[@]}"; do "$src/scripts/config" --file "$obj/.config" -e "$sym"; done
 "$src/scripts/config" --file "$obj/.config" --set-val SF_DEFAULT_BUS 4
 "$src/scripts/config" --file "$obj/.config" --set-val SYS_SPI_U_BOOT_OFFS 0x60000
-command=$(tr '\n' ' ' < "$here/bootcmd.txt")
-"$src/scripts/config" --file "$obj/.config" --set-str BOOTCOMMAND "$command"
+python3 "$here/set-bootcommand.py" write "$obj/.config" "$here/bootcmd.txt"
 make -C "$src" O="$obj" olddefconfig
+cp "$obj/.config" "$out/final.config"
+python3 "$here/set-bootcommand.py" check "$obj/.config" "$here/bootcmd.txt"
 for sym in "${symbols[@]}"; do
     grep -qx "CONFIG_${sym}=y" "$obj/.config" ||
         { echo "Kconfig dropped CONFIG_${sym}; resolve dependencies, do not package" >&2; exit 1; }
@@ -66,6 +67,7 @@ for sym in spl_board_init setup_boot_mode rockchip_dnl_key_pressed rockchip_sysr
 done
 dt="$obj/spl/u-boot-spl.dtb"
 test -s "$dt"
+cp "$dt" "$out/spl.dtb"
 test "$(fdtget -t s "$dt" /spi@fe300000 status)" = okay
 test "$(fdtget -t s "$dt" /spi@fe300000/flash@0 compatible)" = spi-nor
 test "$(fdtget -t s "$dt" /saradc@fe720000 status)" = okay
@@ -74,8 +76,6 @@ fdtget -t x "$dt" /saradc@fe720000 vref-supply > /dev/null
 fdtget -t x "$dt" /saradc@fe720000 clocks > /dev/null
 test "$(fdtget -t s "$dt" /chosen u-boot,spl-boot-order)" = 'same-as-spl /spi@fe300000/flash@0 /mmc@fe310000'
 python3 "$here/verify-spi.py" "$obj/u-boot-rockchip-spi.bin" "$out/SPI-v2-CANDIDATE.img"
-cp "$obj/.config" "$out/final.config"
-cp "$dt" "$out/spl.dtb"
 (
     cd "$out"
     sha256sum "$ddr" "$bl31" SPI-v2-CANDIDATE.img final.config spl.dtb > sha256sums

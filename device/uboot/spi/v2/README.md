@@ -1,6 +1,8 @@
-# NSY G68 Plus · SPI v2 源码候选
+# NSY G68 Plus · SPI 引导源码（SPI-FIT-first）
 
-**状态：源码与测试包，不是可刷的 SPI.img。** 目标是用单独的 SPI 构建修复 Full 12.16-r1；正常的 eMMC 固件与其启动段不被此脚本改动。未把候选自动发布到 GitHub，没对任何路由器写盘。只有交叉编译、结构检查及同板真机验收全部通过后，才能把候选改名为正式版 `SPI.img`。
+> 本文件是 v2 候选的原始技术说明。**本仓库相对它的关键升级**：冷启 SPL 已改为直接从 SPI FIT (`0x60000`) 加载 U-Boot proper（把 `spi-v2.dtsi` 的 `same-as-spl` 换成显式 `/spi@fe300000/flash@0`），因此无 eMMC 的 SPI+NVMe 机器也能开机。改动细节、取舍与守卫见 [仓库根 README 的「冷启启动源」章节](../../README.md#冷启启动源spi-fit-first) 和 [CHANGELOG](CHANGELOG.md) 的 v3 条目。下面的行为/构建/准入说明仍然适用。
+
+**状态：源码与测试包，最终产物以本仓库 Release 的 `SPI.img` 为准。** 目标是用单独的 SPI 构建修复 Full 12.16-r1；正常的 eMMC 固件与其启动段不被此脚本改动。未对任何路由器自动写盘。只有交叉编译、结构检查及同板真机验收全部通过后，才能把候选改名为正式版 `SPI.img`。
 
 ## 对应的行为
 

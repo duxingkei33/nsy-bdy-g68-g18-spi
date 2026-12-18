@@ -11,3 +11,32 @@ CI follow-up: [run 49967096236](https://github.com/iiibeloved/iStoreOS-G68-Full/
 | `bootflow scan -lb` returns 0 after an ordinary scan even when no OS boots. | Treat all returned scans as no handoff; explicitly scan USB/eMMC/NVMe/DHCP in order, repeat a group after the guarded fnOS fallback. | Mock tested; real U-Boot, slow media, DHCP and target board must pass. |
 | Raw NVMe fallback read only a kernel, passed uninitialised ramdisk/DTB addresses. | Use only a validated file-based boot script on the identified fnOS BOOT layout. | Test actual installed fnOS version on fixture; do not infer success from a mock script. |
 | SPI and eMMC could be rebuilt against different revisions or tagged with newer docs instead of the build commit. | Capture one iStoreOS SHA per workflow; candidate and firmware jobs can succeed/fail independently. Attach exact commits, hash and final DT/Kconfig to Actions. SPI candidate stays out of stable Releases. | Keep GitHub Actions run link and retain the log; no real board claim until report with hashes and board ID exists. |
+
+## v3 (nsy-bdy-g68-g18-spi): cold-boot SPI-FIT-first
+
+Repo forked from `iStoreOS-G68-Full@fix/g68-spi-v2` into standalone
+`iiibeloved/nsy-bdy-g68-g18-spi`. This change touches only **where SPL loads
+U-Boot proper from**; bootcmd scanning, eMMC/NVMe payloads and the MaskROM
+key path are unchanged.
+
+- **Root cause confirmed from U-Boot v2024.10 source**: Rockchip `spl_boot_device()`
+  hardcodes `BOOT_DEVICE_MMC1` for non-ChromeBook targets, and
+  `board_boot_order()` resolves the `same-as-spl` entry via
+  `board_spl_was_booted_from()` reading the BROM bootsource ID register. On real
+  hardware that register reports eMMC, so `same-as-spl` resolved to
+  `/mmc@fe310000` and the console showed `Trying to boot from MMC1` even though
+  SPL itself was loaded from SPI. Consequence: an eMMC-less SPI+NVMe machine
+  cannot find any SPL boot device.
+- **Fix**: `device/uboot/spi/v2/spi-v2.dtsi` sets
+  `u-boot,spl-boot-order = "/spi@fe300000/flash@0";` (explicit SPI flash node,
+  no `same-as-spl`). `spl_node_to_boot_device()` probes that node as
+  `UCLASS_SPI_FLASH` -> `BOOT_DEVICE_SPI`, so `boot_from_devices()` loads the
+  FIT at `0x60000` directly. eMMC fallback intentionally omitted per decision;
+  recovery is via long-press MaskROM + RKDevTool. Re-enable fallback by
+  appending `, &sdhci` to the same property and updating the assertion.
+- **Guards updated**: `build-candidate.sh` fdtget assertion now expects the
+  SPI-only string; `scripts/verify-uboot.sh` gained section 1b to reject any
+  regression to `same-as-spl`/MMC-first and to require the assertion sync.
+- **Verification boundary**: static/source + build-guard level only. Real
+  cold-boot TTL (expect `Trying to boot from SPI` and a Dec17 v2 U-Boot banner)
+  is still required before any hardware-validated claim.

@@ -1,10 +1,13 @@
-# 农商云NSY G68-PLUS / 彼度云G18 Pro（RK3568, 8+256）· iStoreOS 杂交固件
+# NSY / BDY G68-Plus · G18 Pro (RK3568) SPI 引导仓库
+
+> [!NOTE]
+> 本仓库由 [`iStoreOS-G68-Full`](https://github.com/iiibeloved/iStoreOS-G68-Full) 的 `fix/g68-spi-v2` 分支独立而来，专门维护 **SPI 引导镜像 `SPI.img`**。相对 v2 候选，本仓库的**关键升级**是：**冷启时 SPL 直接从 SPI FIT (`0x60000`) 加载 U-Boot proper，不再经 eMMC (`Trying to boot from MMC1`)**。这让 **无 eMMC 的 SPI + NVMe 机器**也能自行开机并引导 NVMe 上的系统（含飞牛 fnOS）。原 eMMC 杂交固件的构建与发布流程仍保留，作为固件产物附带产出。
 
 > [!WARNING]
-> 旧版 Full 的 `SPI.img`（含 12.16-r1）存在 SPI 自举布局错误与重扫提前退出问题，请勿用于首刷或救援。本分支的 [SPI v2](device/uboot/spi/v2/README.md) 只生成 Actions 候选，不作为稳定 Release。Full eMMC 能开机但冷启动 Reset → Maskrom 已报告实机失败；请勿为验证或排障清空 SPI，也不要在 USB 恢复不可用时远程覆盖 eMMC 引导。
+> 本仓库的 `SPI.img` 为 **SPI-FIT-first** 新构建，冷启链路已改为从 SPI 本身加载 U-Boot proper（详见 [冷启启动源](#冷启启动源spi-fit-first)）。**刷写 SPI 前务必先用 `dd if=/dev/mtd0` 备份现有 SPI，并保留可用的 eMMC 系统或 MaskROM 恢复手段**：本构建按已确认决定采用「仅 SPI、不回退」，若 SPI FIT 损坏，冷启不会自动落到 eMMC，需用长按 Reset 进 MaskROM 经 RKDevTool 重刷。首次上电前请接好 TTL 串口（`UART2 1500000 8-N-1`）以便判读启动链。
 
-[![构建状态](https://github.com/iiibeloved/iStoreOS-Hybrid-Full-G68/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/iStoreOS-Hybrid-Full-G68/actions/workflows/build.yml)
-[![最新 Release](https://img.shields.io/github/v/release/iiibeloved/iStoreOS-Hybrid-Full-G68)](https://github.com/iiibeloved/iStoreOS-Hybrid-Full-G68/releases/latest)
+[![构建状态](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/build.yml)
+[![最新 Release](https://img.shields.io/github/v/release/iiibeloved/nsy-bdy-g68-g18-spi)](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest)
 
 > 完整 iStoreOS 固件：官方应用生态全保留，Reset → Maskrom 的支持取决于引导版本；网络为真机验证的 **RTL8367S / swconfig（4 LAN + 1 WAN）** 方案。另随 Release 发布（**可选**）**SPI 引导镜像 `SPI.img`**，可引导 eMMC / NVMe / U 盘上的 iStoreOS 与飞牛 fnOS。
 
@@ -17,6 +20,7 @@
 - [下载与资产](#下载与资产)
 - [刷机前注意事项](#刷机前注意事项)
 - [刷机方法](#刷机方法)
+- [冷启启动源（SPI-FIT-first）](#冷启启动源spi-fit-first)
 - [SPI 引导镜像](#spi-引导镜像)
 - [刷机后注意事项](#刷机后注意事项)
 - [常见问题](#常见问题)
@@ -52,7 +56,7 @@
 
 ## 下载与资产
 
-最新版本见 <https://github.com/iiibeloved/iStoreOS-Hybrid-Full-G68/releases/latest>，版本号与哈希以 Release 页面为准。
+最新版本见 <https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest>，版本号与哈希以 Release 页面为准。
 
 ### 固件资产
 
@@ -91,6 +95,32 @@ LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置�
 ### 首次刷写 / 系统无法启动
 
 Full 的已知实机状态：只写 eMMC 可以启动，但按住 Reset 进 Maskrom 可能失败；不能把 eMMC 镜像当成救援引导的保证。首次写盘前请先备份 SPI 和 eMMC，确认板号及独立恢复路径。用 RKDevTool 时先确认**上传临时 Loader 之前**已经被识别为 Maskrom；若不识别，不要继续写入。写系统时明确目标是 **EMMC**，不默认清空原 SPI。WSON-8、1.8 V SPI 不按 SOIC-8 的图短接。
+
+## 冷启启动源（SPI-FIT-first）
+
+这是本仓库相对 `iStoreOS-G68-Full` 的**核心升级**，只影响「SPL 从哪里取 U-Boot proper」这一层，不改 bootcmd 轮询、不改 eMMC/NVMe 上的系统内容。
+
+**背景（为什么要改）**：U-Boot 2024.10 的 Rockchip `spl_boot_device()` 对非 ChromeBook 目标硬编码返回 `BOOT_DEVICE_MMC1`；而 `board_boot_order()` 解析 dtsi 的 `u-boot,spl-boot-order` 时，首项 `same-as-spl` 会调用 `board_spl_was_booted_from()` 读 BootROM 的 bootsource ID 寄存器。真机上该寄存器报告 eMMC，于是 `same-as-spl` 解析成 `/mmc@fe310000`，导致 SPL 打印 `Trying to boot from MMC1`——即便 SPL 本身来自 SPI。结果就是：有 eMMC 的机器冷启仍加载 eMMC 上的旧 U-Boot proper，而**无 eMMC 的机器会在 SPL 层找不到启动设备**。
+
+**改法**：把 `device/uboot/spi/v2/spi-v2.dtsi` 的 spl-boot-order 首项从 `same-as-spl` 改为显式 SPI flash 节点：
+
+```dts
+u-boot,spl-boot-order = "/spi@fe300000/flash@0";
+```
+
+`spl_node_to_boot_device()` 会把该节点 probe 成 `UCLASS_SPI_FLASH` 并映射为 `BOOT_DEVICE_SPI`，于是 SPL 的 `boot_from_devices()` 直接从 SPI `0x60000` 的 FIT 加载 v2 U-Boot proper。`build-candidate.sh` 的 `fdtget` 断言与 `scripts/verify-uboot.sh` 的守卫已同步，防止回退到 MMC 优先。
+
+**行为与取舍**：
+
+| 场景 | 结果 |
+| --- | --- |
+| 有 eMMC 的机器（本仓库开发机） | 冷启 proper 从 eMMC Oct15 旧版 → 变为 SPI FIT 内的 Dec17 v2；bootcmd 三轮轮询、长按进 MaskROM、飞牛 fallback 逻辑全部生效 |
+| 无 eMMC 的 SPI + NVMe 机器（群友机器） | SPL 不再依赖 eMMC，直接从 SPI FIT 起 proper，bootcmd 扫到 NVMe 上的系统/飞牛 → 可开机（内核与 rootfs 仍来自 NVMe） |
+| SPI FIT 损坏 / 刷写中断 | **不回退 eMMC**（已确认决定）；SPL 停住，靠长按 Reset 进 MaskROM 经 RKDevTool 重刷 |
+
+> 若希望恢复 eMMC 兜底：把上面 dtsi 一行改为 `u-boot,spl-boot-order = "/spi@fe300000/flash@0", &sdhci;` 并同步 `build-candidate.sh` 的 `fdtget` 断言即可。SPL 框架原生支持失败回退，无需额外代码。
+
+**验证边界**：以上为源码与构建守卫层面的改造；**真机冷启日志（应显示 `Trying to boot from SPI` 且 U-Boot 横幅变为 Dec17 v2）仍需刷入后由 TTL 确认**。在未取得该日志前，不宣称真机已通过。
 
 ## SPI 引导镜像
 
@@ -148,7 +178,7 @@ sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g
   libgnutls28-dev device-tree-compiler bc bzip2 patch perl cpio xsltproc
 
 # 克隆
-git clone https://github.com/iiibeloved/iStoreOS-Hybrid-Full-G68.git && cd iStoreOS-Hybrid-Full-G68
+git clone https://github.com/iiibeloved/nsy-bdy-g68-g18-spi.git && cd nsy-bdy-g68-g18-spi
 git clone --depth 1 -b istoreos-24.10 https://github.com/istoreos/istoreos.git
 sh scripts/apply-device.sh istoreos
 sh scripts/selftest.sh istoreos

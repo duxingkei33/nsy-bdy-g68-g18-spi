@@ -1,8 +1,19 @@
 /* SPI-variant overlay only. The default eMMC build is intentionally untouched. */
 / {
 	chosen {
-		u-boot,spl-boot-order = "same-as-spl", "/spi@fe300000/flash@0",
-				      &sdhci;
+		/* Cold-boot source pinning: load U-Boot proper from the SPI FIT at
+		 * 0x60000, regardless of what the BootROM bootsource register says.
+		 * The previous "same-as-spl" entry resolved to /mmc@fe310000 on real
+		 * hardware (BROM bootsource ID reported eMMC), which made SPL pick
+		 * MMC1 even though SPL itself came from SPI.  Naming the SPI flash
+		 * node explicitly forces BOOT_DEVICE_SPI first.
+		 *
+		 * NO eMMC FALLBACK (deliberate): if the SPI FIT fails to load, SPL
+		 * hangs and recovery is via long-press MaskROM.  To restore an eMMC
+		 * fallback, append the sdhci node on the next line, i.e.:
+		 *     u-boot,spl-boot-order = "/spi@fe300000/flash@0", &sdhci;
+		 */
+		u-boot,spl-boot-order = "/spi@fe300000/flash@0";
 	};
 };
 

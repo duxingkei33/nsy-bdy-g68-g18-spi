@@ -75,7 +75,9 @@ test "$(fdtget -t s "$dt" /saradc@fe720000 status)" = okay
 test "$(fdtget -t s "$dt" /vcc1v8-adc regulator-name)" = vcc1v8_adc
 fdtget -t x "$dt" /saradc@fe720000 vref-supply > /dev/null
 fdtget -t x "$dt" /saradc@fe720000 clocks > /dev/null
-test "$(fdtget -t s "$dt" /chosen u-boot,spl-boot-order)" = 'same-as-spl /spi@fe300000/flash@0 /mmc@fe310000'
+# SPL boot order must be pinned to SPI (no same-as-spl, no eMMC fallback):
+# the SPL FIT is loaded from the on-chip SPI NOR at 0x60000 on every cold boot.
+test "$(fdtget -t s "$dt" /chosen u-boot,spl-boot-order)" = '/spi@fe300000/flash@0'
 python3 "$here/verify-spi.py" "$obj/u-boot-rockchip-spi.bin" "$out/SPI-v2-CANDIDATE.img"
 (
     cd "$out"

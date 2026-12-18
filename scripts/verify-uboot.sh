@@ -88,6 +88,43 @@ if [ -s "$ENVF" ]; then
 		ok "env 不依赖 rockusb"
 	fi
 fi
+
+# --- 冷启 SPI 启动源钉死（SPI-FIT-first）守卫 -------------------------------
+# 背景：真机冷启 SPL 打印 "Trying to boot from MMC1"——U-Boot 2024.10 的
+# board_spl_was_booted_from() 读 BROM bootsource ID 报告 eMMC，使 dtsi 的
+# "same-as-spl" 解析成 /mmc@fe310000，导致 SPL 从 eMMC 而非 SPI 加载 proper。
+# 修复：dtsi 显式把 /spi@fe300000/flash@0 设为 spl-boot-order 首项，并同步
+# build-candidate.sh 的 fdtget 断言。这里双向检查二者，防止回退到 MMC 优先。
+echo "== [uboot] 1b. 冷启 SPI-FIT-first 启动源守卫 =="
+DTSEM="$DEV/uboot/spi/v2/spi-v2.dtsi"
+CANDSH="$DEV/uboot/spi/v2/build-candidate.sh"
+if [ -s "$DTSEM" ]; then
+	# 提取 u-boot,spl-boot-order 赋值行（含续行，取首个分号前的整句）
+	ORDER_LINE=$(tr '\n' ' ' < "$DTSEM" | sed -n 's/.*u-boot,spl-boot-order[[:space:]]*=*\([^;]*\);.*/\1/p')
+	case "$ORDER_LINE" in
+		*'"same-as-spl"'*)
+			bad "dtsi spl-boot-order 仍含 same-as-spl（真机会解析成 eMMC，冷启无法走 SPI FIT）" ;;
+	esac
+	printf '%s' "$ORDER_LINE" | grep -qF '/spi@fe300000/flash@0' \
+		&& ok "dtsi: spl-boot-order 首项为显式 SPI flash 节点" \
+		|| bad "dtsi: spl-boot-order 未显式指向 /spi@fe300000/flash@0"
+	# 本仓库策略：仅 SPI、不回退。若出现 &sdhci/mmc@fe310000 则视为偏离已确认的决定。
+	printf '%s' "$ORDER_LINE" | grep -qE 'sdhci|mmc@fe310000' \
+		&& info "dtsi: 检测到 eMMC 回退项（若非有意请移除；当前决定为仅 SPI）" \
+		|| ok "dtsi: 无 eMMC 回退项（仅 SPI，符合已确认决定）"
+else
+	bad "缺 $DTSEM"
+fi
+if [ -s "$CANDSH" ]; then
+	grep -qF "= '/spi@fe300000/flash@0'" "$CANDSH" \
+		&& ok "build-candidate.sh: fdtget 断言已同步为仅 SPI（不含 same-as-spl）" \
+		|| bad "build-candidate.sh: fdtget 断言未同步（仍是旧 same-as-spl 值，会导致构建期失败）"
+	grep -qF 'same-as-spl /spi@fe300000/flash@0' "$CANDSH" \
+		&& bad "build-candidate.sh: 仍残留旧 same-as-spl 断言字符串"
+else
+	bad "缺 $CANDSH"
+fi
+
 if [ -s "$SYMF" ]; then
 	for sym in CONFIG_BOOTSTD=y CONFIG_BOOTSTD_FULL=y CONFIG_BOOTSTD_DEFAULTS=y \
 	           CONFIG_BOOTMETH_SCRIPT=y CONFIG_BOOTMETH_EXTLINUX=y \

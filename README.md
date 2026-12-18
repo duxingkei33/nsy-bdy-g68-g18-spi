@@ -7,9 +7,10 @@
 > 本仓库的 `SPI.img` 为 **SPI-FIT-first** 新构建，冷启链路已改为从 SPI 本身加载 U-Boot proper（详见 [冷启启动源](#冷启启动源spi-fit-first)）。**刷写 SPI 前务必先用 `dd if=/dev/mtd0` 备份现有 SPI，并保留可用的 eMMC 系统或 MaskROM 恢复手段**：本构建按已确认决定采用「仅 SPI、不回退」，若 SPI FIT 损坏，冷启不会自动落到 eMMC，需用长按 Reset 进 MaskROM 经 RKDevTool 重刷。首次上电前请接好 TTL 串口（`UART2 1500000 8-N-1`）以便判读启动链。
 
 [![构建状态](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/build.yml)
+[![SPI 独立构建](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/spi-release.yml/badge.svg)](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/spi-release.yml)
 [![最新 Release](https://img.shields.io/github/v/release/iiibeloved/nsy-bdy-g68-g18-spi)](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest)
 
-> 完整 iStoreOS 固件：官方应用生态全保留，Reset → Maskrom 的支持取决于引导版本；网络为真机验证的 **RTL8367S / swconfig（4 LAN + 1 WAN）** 方案。另随 Release 发布（**可选**）**SPI 引导镜像 `SPI.img`**，可引导 eMMC / NVMe / U 盘上的 iStoreOS 与飞牛 fnOS。
+> 完整 iStoreOS 固件：官方应用生态全保留，Reset → Maskrom 的支持取决于引导版本；网络为真机验证的 **RTL8367S / swconfig（4 LAN + 1 WAN）** 方案。另发布 **SPI 引导镜像 `SPI.img`**，可引导 eMMC / NVMe / U 盘上的 iStoreOS 与飞牛 fnOS。`SPI.img` 现由**独立工作流单独构建与发布**（标签 `spi-*`），**无需再与 hybrid / full 全量固件同时构建**；详见 [SPI 引导镜像](#spi-引导镜像)。
 
 ---
 
@@ -22,6 +23,7 @@
 - [刷机方法](#刷机方法)
 - [冷启启动源（SPI-FIT-first）](#冷启启动源spi-fit-first)
 - [SPI 引导镜像](#spi-引导镜像)
+  - [独立构建与发布（推荐）](#独立构建与发布推荐)
 - [刷机后注意事项](#刷机后注意事项)
 - [常见问题](#常见问题)
 - [本地编译](#本地编译)
@@ -63,7 +65,7 @@
 | 资产 | 说明 |
 | --- | --- |
 | `istoreos-rockchip-armv8-nsy_g68-plus-squashfs-sysupgrade.img.gz` | 固件镜像（约 100 MiB，刷机前需解压成 `.img`） |
-| `SPI.img` | **SPI 引导镜像**（32 MiB，**可选**，仅无 eMMC / 跑 NVMe / 引导飞牛时需要，见下文） |
+| `SPI.img` | **SPI 引导镜像**（32 MiB，仅无 eMMC / 跑 NVMe / 引导飞牛时需要）。权威版本来自独立的 `spi-*` Release；全量固件 Release 附带的同名文件仅为兼容历史下载习惯（见下文） |
 | `sha256sums` | 上述镜像的 SHA-256 |
 | `packages.manifest` | 完整包清单（含依赖展开，权威清单） |
 
@@ -124,7 +126,22 @@ u-boot,spl-boot-order = "/spi@fe300000/flash@0";
 
 ## SPI 引导镜像
 
-旧版 `SPI.img` 不要刷。新的 [SPI v2 构建、功能与硬件验收](device/uboot/spi/v2/README.md) 在 Actions 提供候选，**不作为稳定 Release**。目标为独立 SPI 自举、按键进入 Maskrom、USB → eMMC → NVMe → DHCP 循环，以及 NVMe 飞牛脚本兜底；以同板号真机记录为准。
+旧版 `SPI.img` 不要刷。新的 [SPI v2 构建、功能与硬件验收](device/uboot/spi/v2/README.md) 目标为独立 SPI 自举、按键进入 Maskrom、USB → eMMC → NVMe → DHCP 循环，以及 NVMe 飞牛脚本兜底；以同板号真机记录为准。
+
+### 独立构建与发布（推荐）
+
+`SPI.img` 已拆出**专属工作流** [`.github/workflows/spi-release.yml`](.github/workflows/spi-release.yml)（workflow 名 `g68-spi-standalone`），**单独构建、单独发布 Release**，不再依赖 hybrid / full 全量固件构建：
+
+- **只编译 U-Boot + 打包 SPI FIT**（SPL@`0x8000` / FIT@`0x60000`），不跑 rootfs/内核全量编译——所以构建快、与固件发布解耦。
+- 完整执行产物级守卫：长按 Reset → MaskROM 符号链、按键链/引导链不退化、DTS 节点与 `spl-boot-order=仅 SPI` 断言、冷启链自检。
+- 手动触发：Actions → **g68-spi-standalone** → **Run workflow**
+  - `publish`（默认 `true`）：构建成功后发布独立 Release，标签 `spi-YYYY.MM.DD`（同日多次自动追加 `-r1/-r2`），附 `SPI.img` + `sha256sums` + 完整验证记录。
+  - `publish=false`：只构建并上传 Actions 产物（`SPI-standalone-<run>`），不发 Release。
+  - `upstream_commit`：可固定 iStoreOS 上游 40 位 commit；留空则取 `upstream.lock`（state→main），再退回分支最新。
+- 推送改动到 `device/uboot/spi/**` 等 SPI 相关路径时，会自动构建存档（**不发布** Release）。
+- 全量固件 Release 里附带的 `SPI.img` 仅为兼容历史下载习惯，可能与独立 Release 版本不同；**以 `spi-*` Release 为准**。
+
+> 边界：冷启从 SPI FIT 加载 proper 目前为源码/构建守卫层确认，真机 TTL 日志（应打印 `Trying to boot from SPI`）仍需刷入后验证。
 
 ## 刷机后注意事项
 

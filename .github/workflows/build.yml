@@ -17,7 +17,7 @@ on:
         options: [ uboot, full ]
         default: full
       publish:
-        description: "是否发布 eMMC Release（SPI 候选只存 Actions）"
+        description: "是否发布 eMMC Release（SPI.img 的权威构建/发布已改由独立 workflow spi-release.yml 负责，无需再与全量构建同时进行；此处附带 SPI.img 仅为兼容历史下载习惯）"
         type: boolean
         default: false
       commit_guard_result:
@@ -329,7 +329,7 @@ jobs:
         run: |
           set -euo pipefail
           sh scripts/verify-uboot.sh istoreos --built 2>&1 | tee uboot-selftest.log
-      - name: 构建 SPI v2 候选（独立于 eMMC 产物，禁止自动发布）
+      - name: 构建 SPI v2 候选（兼容产物；权威 SPI.img 由独立 workflow spi-release.yml 发布）
         shell: bash
         run: |
           set -euo pipefail
@@ -545,7 +545,7 @@ jobs:
             *.sha256
             *.sha256sums
           retention-days: 14
-      - name: 下载 SPI v2 候选（供 Release 一并发布）
+      - name: 下载 SPI v2 候选（兼容附带；权威 SPI Release 见 spi-release.yml）
         if: github.ref_name == 'main' && (github.event_name != 'workflow_dispatch' || inputs.publish == true)
         uses: actions/download-artifact@v4
         with:
@@ -569,7 +569,8 @@ jobs:
             echo "- 镜像 sha256: \`${SHA}\`"
             echo ""
             echo "### SPI 与恢复说明"
-            echo "- 本 Release 随附 \`SPI.img\`，与固件同批构建；其 SHA256 见 sha256sums。"
+            echo "- **权威 \`SPI.img\` 由独立工作流 \`g68-spi-standalone\` 单独构建并发布（标签 \`spi-*\`），无需再与本全量固件同时构建；请优先到仓库 Releases 页取最新 \`spi-*\` 版本。"
+            echo "- 本 Release 随附的 \`SPI.img\` 仅为兼容历史下载习惯而与固件同批产出，可能与独立发布版本不同；其 SHA256 见 sha256sums。"
             echo "- **SPI-FIT-first**：冷启时 SPL 直接从 SPI FIT (\`0x60000\`) 加载 v2 U-Boot proper，不再经 eMMC；无 eMMC 的 SPI+NVMe 机器也能开机。按已确认决定**不设 eMMC 回退**，SPI 损坏时长按 Reset 进 MaskROM 重刷。"
             echo "- \`SPI.img\` 已通过产物级校验（RKNS@0x8000 / FIT@0x60000 / SPL 按键链符号 / DTS 节点 / spl-boot-order=仅 SPI），但尚未经真机验收：首次冷启请用 TTL 确认出现 \`Trying to boot from SPI\` 且 U-Boot 横幅为 Dec17 v2。"
             echo "- 首刷请先在备用机上验证或保留独立恢复路径；短按重启/长按 Maskrom/poweroff 以真机实测为准。"

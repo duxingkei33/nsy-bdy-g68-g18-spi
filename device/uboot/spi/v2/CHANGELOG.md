@@ -107,7 +107,9 @@ markers from the final SPL DTB, so their absence there is expected):
 
 - SPL builds `spi-nor-tiny.o` (`CONFIG_SPL_SPI_FLASH_TINY=y`) plus
   `spi-nor-ids.o`. In `spi-nor-ids.c`, every Winbond entry (including
-  `w25q256fw` = JEDEC `0xef6019`, the board's W25Q256JW) is wrapped in
+  `w25q256fw` = JEDEC `0xef6019`; that is only U-Boot's ID-table template
+  name, while the board's physical chip is W25Q256JWEQ, W25Q256JW series)
+  is wrapped in
   `#ifdef CONFIG_SPI_FLASH_WINBOND`.
 - The candidate `.config` had **all** `CONFIG_SPI_FLASH_{WINBOND,MACRONIX,
   GIGADEVICE,...}` unset, so `spi_nor_ids[]` contained only the terminating

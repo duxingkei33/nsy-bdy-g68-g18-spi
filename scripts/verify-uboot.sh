@@ -160,13 +160,13 @@ grep -qE 'spi-max-frequency[[:space:]]*=[[:space:]]*<24000000>' "$DTSEM" \
 
 # 2026-12-20 round3：24MHz 生效后仍回落 MMC1。SPL_SPI_FLASH_TINY 的
 # spi_nor_read_id() 只匹配 spi_nor_ids[]；未开 SPI_FLASH_WINBOND 时该表为空，
-# 板载 W25Q256JW(0xef6019) 返回 -EMEDIUMTYPE（dev_dbg 静默），flash@0 probe
+# 板载 W25Q256JWEQ(W25Q256JW 系列, 0xef6019; U-Boot 表项 w25q256fw 只是模板名) 返回 -EMEDIUMTYPE（dev_dbg 静默），flash@0 probe
 # 失败 -> spl_node_to_boot_device() 映射失败 -> 仍是 MMC1。必须同时守 defconfig
 # 与构建脚本，确保品牌 ID 表编进来。
 DEFCFG="$DEV/uboot/static/nsy-g68-plus-rk3568_defconfig"
 if [ -s "$DEFCFG" ]; then
 	grep -qx 'CONFIG_SPI_FLASH_WINBOND=y' "$DEFCFG" \
-		&& ok "defconfig: CONFIG_SPI_FLASH_WINBOND=y（包含 W25Q256 0xef6019 ID 表）" \
+		&& ok "defconfig: CONFIG_SPI_FLASH_WINBOND=y（包含 W25Q256JWEQ 0xef6019 ID 表项）" \
 		|| bad "defconfig: 缺 CONFIG_SPI_FLASH_WINBOND=y（spi_nor_ids 为空，SPL 回落 MMC1）"
 else
 	bad "缺 $DEFCFG"

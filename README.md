@@ -115,7 +115,7 @@ u-boot,spl-boot-order = "/spi@fe300000/flash@0";
 **三个必须同时满足的条件（2026-12-20 真机逐轮定位）**：
 1. `flash@0` 含 `bootph-pre-ram` 且 `compatible` 含 `jedec,spi-nor`（否则 SPL DM 不绑定/不匹配，节点映射失败）；
 2. `spi-max-frequency` 至少 24MHz（`sclk_sfc` 无分频，20MHz 会让 `clk_set_rate` 返回 `-ENOENT`，SFC 探针失败）；
-3. 配置 `CONFIG_SPI_FLASH_WINBOND=y`，否则 SPL 的 `spi_nor_ids[]` 为空，板载 W25Q256JW（JEDEC `0xef6019`）读 ID 后匹配失败返回 `-EMEDIUMTYPE`（静默），`flash@0` probe 失败，同样回落 MMC1。
+3. 配置 `CONFIG_SPI_FLASH_WINBOND=y`，否则 SPL 的 `spi_nor_ids[]` 为空，板载 W25Q256JWEQ（W25Q256JW 系列，JEDEC `0xef6019`；U-Boot 表项 `w25q256fw` 只是同 ID 的模板名，并非实物型号）读 ID 后匹配失败返回 `-EMEDIUMTYPE`（静默），`flash@0` probe 失败，同样回落 MMC1。
 
 > 注：`spl.dtb` 是 `fdtgrep` 过滤后的产物，`bootph-pre-ram` 标记会被主动剥离，不能用“spl.dtb 里搜不到该属性”判断缺失；应看 `bootph-pre-ram` 是否写进板级 dtsi/u-boot.dtsi 及编译日志中的 fdtgrep 结果。
 

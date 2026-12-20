@@ -70,7 +70,9 @@ dt="$obj/spl/u-boot-spl.dtb"
 test -s "$dt"
 cp "$dt" "$out/spl.dtb"
 test "$(fdtget -t s "$dt" /spi@fe300000 status)" = okay
-# Board SPI NOR is Winbond W25Q256JW (JEDEC 0xef6019). With SPL_SPI_FLASH_TINY
+# Board SPI NOR is Winbond W25Q256JWEQ (W25Q256JW series, JEDEC 0xef6019;
+# U-Boot's ID-table template name w25q256fw is not the physical part number).
+# With SPL_SPI_FLASH_TINY
 # Y, spi_nor_ids[] is still compiled from spi-nor-ids.c and entries are gated
 # per vendor. Without SPI_FLASH_WINBOND the table is empty: spi_nor_read_id()
 # returns -EMEDIUMTYPE (dev_dbg, silent on TTL), flash probe fails and

@@ -140,8 +140,9 @@ U-Boot 2024.10-OpenWrt-r0-45f8da6 (Oct 15 2026 ...)
    `drivers/mtd/spi/spi-nor-ids.c` 里所有厂商条目都被
    `#ifdef CONFIG_SPI_FLASH_<VENDOR>` 包裹；候选 `.config` 中
    `CONFIG_SPI_FLASH_WINBOND` 等**一个都没开**，导致 SPL 里
-   `spi_nor_ids[]` 只剩终止项 `{ }`。板载 Winbond W25Q256JW 的 JEDEC ID
-   为 `0xef6019`（U-Boot 表内名为 `w25q256fw`），`spi_nor_read_id()`
+   `spi_nor_ids[]` 只剩终止项 `{ }`。板载芯片为 Winbond W25Q256JWEQ
+   （W25Q256JW 系列，JEDEC ID `0xef6019`；U-Boot 表项 `w25q256fw` 只是
+   同 ID 的模板名，不是实物型号），`spi_nor_read_id()`
    读到 ID 后在空表中匹配失败，返回 `-EMEDIUMTYPE`（仅 `dev_dbg`，
    TTL 不可见）→ `spi_flash_std_probe()` 失败 →
    `uclass_get_device_by_of_offset(UCLASS_SPI_FLASH, node)` 失败 →

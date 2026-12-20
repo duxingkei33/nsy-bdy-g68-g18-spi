@@ -81,7 +81,7 @@ printf '%s\n' "$flash_compat" | tr ' ' '\n' | grep -qx 'spi-nor' ||
 # RK3568 CRU sclk_sfc has no divider; reachable rates are 24/50/75/100/125/150
 # MHz. 20/25 MHz make clk_set_rate() return -EINVAL, SFC probe aborts and SPL
 # falls back to MMC1 (TTL round2: "set_freq=20000000Hz fail ... err=-2").
-sfc_hz=$(fdtget -t d "$dt" /spi@fe300000/flash@0 spi-max-frequency)
+sfc_hz=$(fdtget -t u "$dt" /spi@fe300000/flash@0 spi-max-frequency)
 case "$sfc_hz" in
     24000000|50000000|75000000|100000000|125000000|150000000) ;;
     *) echo "SPL DTB flash@0 spi-max-frequency=$sfc_hz is NOT CRU-reachable on RK3568" >&2; exit 1 ;;

@@ -968,9 +968,13 @@
 	status = "okay";
 
 	flash@0 {
-		compatible = "spi-nor";
+		/* DM-bindable in SPL: jedec_spi_nor only matches "jedec,spi-nor".
+		 * Keep legacy "spi-nor" for compatibility. 24MHz is the slowest
+		 * CRU-reachable sclk_sfc rate on RK3568 (no divider); 20/25MHz
+		 * make clk_set_rate() fail with -EINVAL. */
+		compatible = "jedec,spi-nor", "spi-nor";
 		reg = <0>;
-		spi-max-frequency = <25000000>;
+		spi-max-frequency = <24000000>;
 		spi-rx-bus-width = <4>;
 		spi-tx-bus-width = <1>;
 	};

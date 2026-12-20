@@ -84,13 +84,14 @@ def verified(raw):
             "SPL DTB flash@0 missing jedec,spi-nor (DM bind -> BOOT_DEVICE_SPI)")
     require(b"spi-nor" in compat, "SPL DTB flash@0 missing legacy spi-nor")
     # RK3568 CRU sclk_sfc has NO divider; mux parents are 24/50/75/100/125/150
-    # MHz. 20/25 MHz are unreachable: clk_set_rate returns -EINVAL, SFC probe
-    # aborts, SPL falls back to MMC1 (TTL: "set_freq=20000000Hz fail, err=-2").
+    # MHz. Requests below 24 MHz (e.g. 20 MHz) return -ENOENT and SFC probe
+    # aborts, so SPL falls back to MMC1 (TTL: "set_freq=20000000Hz fail, err=-2").
+    # 25 MHz is accepted but rounds down to 24 MHz; the DT pins 24 MHz explicitly.
     freq = spl.get("/spi@fe300000/flash@0", {}).get("spi-max-frequency", b"")
     require(len(freq) >= 4, "SPL DTB flash@0 missing spi-max-frequency")
     sfc_hz = u32(freq, 0)
     require(sfc_hz in (24000000, 50000000, 75000000, 100000000, 125000000, 150000000),
-            "SPL DTB spi-max-frequency %d Hz is not CRU-reachable on RK3568" % sfc_hz)
+            "SPL DTB spi-max-frequency %d Hz must be an explicit RK3568 SFC rate >=24MHz (25MHz rounds to 24MHz; <24MHz fails)" % sfc_hz)
 
     h = raw[IDB:IDB + 2048]
     require(h[:4] == b"RKNS", "no RK356x RKNS header at 0x8000")

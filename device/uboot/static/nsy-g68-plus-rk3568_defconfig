@@ -38,6 +38,13 @@ CONFIG_OF_LIVE=y
 CONFIG_OF_SPL_REMOVE_PROPS="clock-names interrupt-parent assigned-clocks assigned-clock-rates assigned-clock-parents"
 CONFIG_SPL_DM_SEQ_ALIAS=y
 CONFIG_SPL_REGMAP=y
+
+# SPI NOR 品牌 ID 表：板载 Winbond W25Q256JW（JEDEC 0xef6019）。
+# SPL 使用 SPI_FLASH_TINY，但 spi_nor_read_id() 仍只在编译进来的
+# spi_nor_ids[] 中按 JEDEC ID 匹配。若不启用 SPI_FLASH_WINBOND，该表只剩
+# 终止项；读 ID 后匹配失败返回 -EMEDIUMTYPE，flash@0 probe 失败，使
+# spl_node_to_boot_device() 无法映射 BOOT_DEVICE_SPI，最终回落 MMC1。
+CONFIG_SPI_FLASH_WINBOND=y
 CONFIG_SPL_SYSCON=y
 CONFIG_SPL_CLK=y
 CONFIG_ROCKCHIP_GPIO=y

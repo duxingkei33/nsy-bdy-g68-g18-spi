@@ -112,6 +112,13 @@ u-boot,spl-boot-order = "/spi@fe300000/flash@0";
 
 `spl_node_to_boot_device()` 会把该节点 probe 成 `UCLASS_SPI_FLASH` 并映射为 `BOOT_DEVICE_SPI`，于是 SPL 的 `boot_from_devices()` 直接从 SPI `0x60000` 的 FIT 加载 v2 U-Boot proper。`build-candidate.sh` 的 `fdtget` 断言与 `scripts/verify-uboot.sh` 的守卫已同步，防止回退到 MMC 优先。
 
+**三个必须同时满足的条件（2026-12-20 真机逐轮定位）**：
+1. `flash@0` 含 `bootph-pre-ram` 且 `compatible` 含 `jedec,spi-nor`（否则 SPL DM 不绑定/不匹配，节点映射失败）；
+2. `spi-max-frequency` 至少 24MHz（`sclk_sfc` 无分频，20MHz 会让 `clk_set_rate` 返回 `-ENOENT`，SFC 探针失败）；
+3. 配置 `CONFIG_SPI_FLASH_WINBOND=y`，否则 SPL 的 `spi_nor_ids[]` 为空，板载 W25Q256JW（JEDEC `0xef6019`）读 ID 后匹配失败返回 `-EMEDIUMTYPE`（静默），`flash@0` probe 失败，同样回落 MMC1。
+
+> 注：`spl.dtb` 是 `fdtgrep` 过滤后的产物，`bootph-pre-ram` 标记会被主动剥离，不能用“spl.dtb 里搜不到该属性”判断缺失；应看 `bootph-pre-ram` 是否写进板级 dtsi/u-boot.dtsi 及编译日志中的 fdtgrep 结果。
+
 **行为与取舍**：
 
 | 场景 | 结果 |

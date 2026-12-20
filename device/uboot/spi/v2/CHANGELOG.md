@@ -86,10 +86,45 @@ falls back to `BOOT_DEVICE_MMC1`.
 - `spi-v2.dtsi` / hybrid board DTS + u-boot.dtsi: set
   `spi-max-frequency = <24000000>` (xin24m, slowest CRU-reachable rate).
 - `build-candidate.sh`: assert the compiled SPL DTB flash frequency is one of
-  the six CRU-reachable values; reject 20/25 MHz.
+  the six explicit CRU rates (24000000 etc.). `<24 MHz` (e.g. 20 MHz) is
+  rejected because `clk_set_rate()` returns `-ENOENT`; a 25 MHz request is
+  actually accepted and rounded down to 24 MHz, but the DT/guard pin 24000000
+  explicitly so the declared rate equals the real clock.
 - `verify-spi.py`: parse frequency from the final image SPL DTB and reject
   non-reachable values.
 - `scripts/verify-uboot.sh`: cross-check the 24 MHz value in both repos.
 
 Expected evidence after v5: the `set_freq ... fail / Cannot set speed` lines
 disappear and `Trying to boot from SPI` appears. Hardware validation pending.
+
+## v6 (2026-12-20, round 3): empty SPI NOR ID table in SPL
+
+Third real-board TTL (2026-12-20 22:19/22:32, fix2 image) showed the v5 clock
+fix **did** take effect (no `set_freq=20000000Hz fail` / `Cannot set speed`),
+yet SPL still printed `Trying to boot from MMC1` and loaded the old Oct 15
+proper. Root cause is **not** DT/bootph (fdtgrep strips `bootph-pre-ram`
+markers from the final SPL DTB, so their absence there is expected):
+
+- SPL builds `spi-nor-tiny.o` (`CONFIG_SPL_SPI_FLASH_TINY=y`) plus
+  `spi-nor-ids.o`. In `spi-nor-ids.c`, every Winbond entry (including
+  `w25q256fw` = JEDEC `0xef6019`, the board's W25Q256JW) is wrapped in
+  `#ifdef CONFIG_SPI_FLASH_WINBOND`.
+- The candidate `.config` had **all** `CONFIG_SPI_FLASH_{WINBOND,MACRONIX,
+  GIGADEVICE,...}` unset, so `spi_nor_ids[]` contained only the terminating
+  `{ }` entry.
+- After `spi_claim_bus()` succeeded at 24 MHz, `spi_nor_read_id()` read the
+  real JEDEC ID but found no matching entry, returned `-EMEDIUMTYPE`
+  (`dev_dbg`, invisible on TTL); `spi_flash_std_probe()` failed;
+  `uclass_get_device_by_of_offset(UCLASS_SPI_FLASH, node)` failed inside
+  `spl_node_to_boot_device()`; `board_boot_order()` produced no valid entry and
+  fell back to `spl_boot_device()` = `BOOT_DEVICE_MMC1`.
+
+- `device/uboot/static/nsy-g68-plus-rk3568_defconfig`: add
+  `CONFIG_SPI_FLASH_WINBOND=y`.
+- `build-candidate.sh`: require `SPI_FLASH_WINBOND` in `symbols[]` and assert
+  `CONFIG_SPI_FLASH_WINBOND=y` after `olddefconfig`.
+- `scripts/verify-uboot.sh`: guard both the defconfig and build script so the
+  Winbond ID table cannot silently disappear again.
+
+Expected evidence after v6: no SFC/SPI error lines, and `Trying to boot from
+SPI` + `SPI-BOOT scan ...`. Hardware validation pending.

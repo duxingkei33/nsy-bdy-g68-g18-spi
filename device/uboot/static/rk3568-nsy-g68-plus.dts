@@ -970,8 +970,9 @@
 	flash@0 {
 		/* DM-bindable in SPL: jedec_spi_nor only matches "jedec,spi-nor".
 		 * Keep legacy "spi-nor" for compatibility. 24MHz is the slowest
-		 * CRU-reachable sclk_sfc rate on RK3568 (no divider); 20/25MHz
-		 * make clk_set_rate() fail with -EINVAL. */
+		 * CRU-reachable sclk_sfc rate on RK3568 (no divider); <24MHz
+		 * (e.g. 20MHz) makes clk_set_rate() fail, while 25MHz would be
+		 * rounded down to 24MHz anyway. */
 		compatible = "jedec,spi-nor", "spi-nor";
 		reg = <0>;
 		spi-max-frequency = <24000000>;

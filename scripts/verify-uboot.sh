@@ -142,20 +142,43 @@ if [ -s "$VPY" ]; then
 		&& ok "verify-spi.py: 已断言产物 SPL DTB 含 jedec,spi-nor" \
 		|| bad "verify-spi.py: 未断言产物 SPL DTB 含 jedec,spi-nor"
 	grep -qF 'sfc_hz in (24000000' "$VPY" \
-		&& ok "verify-spi.py: 已断言产物 SFC 频率为 CRU 可达值" \
-		|| bad "verify-spi.py: 未断言产物 SFC 频率（20/25MHz 会回落 MMC1）"
+		&& ok "verify-spi.py: 已断言产物 SFC 频率为显式 CRU 档位（24MHz 起）" \
+		|| bad "verify-spi.py: 未断言产物 SFC 频率（<24MHz 会回落 MMC1）"
 else
 	bad "缺 $VPY"
 fi
 # 2026-12-20 round2 真机：compatible 已生效（TTL 出现 rockchip_sfc set_freq），
-# 但 20MHz 不是 RK3568 sclk_sfc 可达频率，clk_set_rate 返回 -2，SFC probe 失败
-# 仍回落 MMC1。dtsi 频率必须为 24/50/75/100/125/150 MHz 之一。
+# 但 20MHz 低于 RK3568 sclk_sfc 的 24MHz 下限，clk_set_rate 返回 -ENOENT(-2)，
+# SFC probe 失败仍回落 MMC1。25MHz 会被驱动向下取整成 24MHz、实际可运行，
+# 但本仓统一显式写 24MHz，使 DT 声明值与实际时钟一致。
 if grep -qE 'spi-max-frequency[[:space:]]*=[[:space:]]*<20000000>' "$DTSEM"; then
 	bad "dtsi: spi-max-frequency=20000000 非法（RK3568 SFC 不可达，回落 MMC1）"
 fi
 grep -qE 'spi-max-frequency[[:space:]]*=[[:space:]]*<24000000>' "$DTSEM" \
 	&& ok "dtsi: spi-max-frequency=24000000（xin24m, CRU 可达）" \
 	|| bad "dtsi: 缺 spi-max-frequency=24000000"
+
+# 2026-12-20 round3：24MHz 生效后仍回落 MMC1。SPL_SPI_FLASH_TINY 的
+# spi_nor_read_id() 只匹配 spi_nor_ids[]；未开 SPI_FLASH_WINBOND 时该表为空，
+# 板载 W25Q256JW(0xef6019) 返回 -EMEDIUMTYPE（dev_dbg 静默），flash@0 probe
+# 失败 -> spl_node_to_boot_device() 映射失败 -> 仍是 MMC1。必须同时守 defconfig
+# 与构建脚本，确保品牌 ID 表编进来。
+DEFCFG="$DEV/uboot/static/nsy-g68-plus-rk3568_defconfig"
+if [ -s "$DEFCFG" ]; then
+	grep -qx 'CONFIG_SPI_FLASH_WINBOND=y' "$DEFCFG" \
+		&& ok "defconfig: CONFIG_SPI_FLASH_WINBOND=y（包含 W25Q256 0xef6019 ID 表）" \
+		|| bad "defconfig: 缺 CONFIG_SPI_FLASH_WINBOND=y（spi_nor_ids 为空，SPL 回落 MMC1）"
+else
+	bad "缺 $DEFCFG"
+fi
+if [ -s "$CANDSH" ]; then
+	grep -qF 'SPI_FLASH_WINBOND' "$CANDSH" \
+		&& grep -qF "CONFIG_SPI_FLASH_WINBOND=y" "$CANDSH" \
+		&& ok "build-candidate.sh: 强制要求 CONFIG_SPI_FLASH_WINBOND=y" \
+		|| bad "build-candidate.sh: 未强制要求 SPI_FLASH_WINBOND"
+else
+	bad "缺 $CANDSH"
+fi
 
 if [ -s "$SYMF" ]; then
 	for sym in CONFIG_BOOTSTD=y CONFIG_BOOTSTD_FULL=y CONFIG_BOOTSTD_DEFAULTS=y \

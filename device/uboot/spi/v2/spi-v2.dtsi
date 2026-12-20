@@ -32,12 +32,12 @@
 		compatible = "jedec,spi-nor", "spi-nor";
 		/* ROOT CAUSE FIX (2026-12-20, round 2): RK3568 CRU sclk_sfc has no
 		 * divider; its mux parents are 24/50/75/100/125/150 MHz only.
-		 * 20 MHz (the old "conservative" value) is NOT reachable, so
-		 * clk_set_rate() returns -EINVAL and rockchip_sfc_set_speed()
-		 * aborts SFC probe -> SPL cannot read FIT -> falls back to MMC1.
+		 * 20 MHz (the old "conservative" value) is below the 24 MHz floor,
+		 * so clk_set_rate() returns -ENOENT (-2), rockchip_sfc_set_speed()
+		 * aborts SFC probe and SPL cannot read FIT -> falls back to MMC1.
 		 * TTL evidence: "set_freq=20000000Hz fail ... Cannot set speed (err=-2)".
-		 * 24000000 = xin24m is the slowest CRU-reachable rate and is safe
-		 * in SPL. Do NOT use 20/25 MHz here. */
+		 * A 25 MHz request is accepted and rounded down to the same 24 MHz;
+		 * 24000000 is written explicitly so the DT states the real clock. */
 		spi-max-frequency = <24000000>;
 		spi-rx-bus-width = <1>;
 		spi-tx-bus-width = <1>;

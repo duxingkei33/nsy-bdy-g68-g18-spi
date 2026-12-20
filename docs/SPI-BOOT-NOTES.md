@@ -104,6 +104,24 @@
 
 `apply-device.sh` 只投递 `overlay/` 和 `static/`（dts/dtsi/defconfig），`device/uboot/spi/` 目录不进固件构建——SPI 引导改动不影响固件产物本身。
 
+### 4.4 2026-12-20 真机回归：SPL 仍从 MMC1 取 proper 的第二个坑
+
+即使 `/chosen/u-boot,spl-boot-order` 已显式写成 `/spi@fe300000/flash@0`，真机仍可能出现：
+
+```text
+U-Boot SPL 2024.10 (Dec 18 2026 - ...)
+Trying to boot from MMC1
+U-Boot 2024.10-OpenWrt-r0-45f8da6 (Oct 15 2026 ...)
+```
+
+根因在 U-Boot 2024.10 `spl-boot-order.c`：`board_boot_order()` 只有在
+`uclass_get_device_by_of_offset(UCLASS_SPI_FLASH, node, ...)` 成功时才会把节点
+映射成 `BOOT_DEVICE_SPI`。`jedec_spi_nor` DM 驱动只匹配 `jedec,spi-nor`，而
+板级 DTS 长期只有旧 `spi-nor`；映射失败后 SPL 回落到 Rockchip 默认的
+`BOOT_DEVICE_MMC1`。修复是让 SPL DTB 的 `flash@0` 同时具备
+`jedec,spi-nor` 与 `spi-nor`，并在 `build-candidate.sh` / `verify-spi.py` /
+`verify-uboot.sh` 三处强断言。
+
 ---
 
 ## 5. 仍需真机验证项（P3 Gate，未过）

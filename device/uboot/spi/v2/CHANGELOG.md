@@ -40,3 +40,56 @@ key path are unchanged.
 - **Verification boundary**: static/source + build-guard level only. Real
   cold-boot TTL (expect `Trying to boot from SPI` and a Dec17 v2 U-Boot banner)
   is still required before any hardware-validated claim.
+
+## v4 (2026-12-20): fix DM-compatible blind spot in SPI-first pinning
+
+Real-board TTL from 2026-12-20 showed the v3 pinning was still ineffective:
+the new SPL banner appeared, but the console printed `Trying to boot from MMC1`
+and the old eMMC U-Boot proper (`Oct 15 2026`) was loaded. Source-level
+re-check found the remaining gap in U-Boot 2024.10's `spl-boot-order.c`:
+`board_boot_order()` only maps a DT node to `BOOT_DEVICE_SPI` when
+`uclass_get_device_by_of_offset(UCLASS_SPI_FLASH, node, ...)` succeeds. The
+`jedec_spi_nor` DM driver matches `jedec,spi-nor`, but the board DTS only had
+legacy `spi-nor`; the mapping failed, so SPL fell back to
+`spl_boot_device()` = `BOOT_DEVICE_MMC1`.
+
+- `spi-v2.dtsi`: override `flash@0` compatible to
+  `"jedec,spi-nor", "spi-nor"` while keeping `bootph-pre-ram` and the
+  conservative 1-line SPI settings.
+- `build-candidate.sh`: after `olddefconfig`, assert the *compiled* SPL DTB
+  flash node contains both `jedec,spi-nor` and `spi-nor`; refuse to package
+  otherwise.
+- `verify-spi.py`: parse the SPL DTB from the final image and assert
+  `u-boot,spl-boot-order = /spi@fe300000/flash@0`, `sfc` status `okay`, and
+  the two flash compatibles.
+- `scripts/verify-uboot.sh`: section 1b now cross-checks all three assets so
+  a future drop of `jedec,spi-nor` fails at repo level.
+
+Expected cold-boot evidence after this fix: `Trying to boot from SPI`, followed
+by the Dec18 v2 U-Boot banner and `SPI-BOOT scan ...` lines.
+
+## v5 (2026-12-20, round 2): fix illegal SFC clock frequency
+
+Second real-board TTL (2026-12-20 22:02) showed the v4 compatible fix **did**
+take effect — the console now printed `rockchip_sfc spi@fe300000:
+set_freq=20000000Hz fail, check if it's the cru support level` and
+`Cannot set speed (err=-2)`, which only happens once SPL DM binds the SFC node.
+But `Trying to boot from MMC1` and the old `Oct 15 2026` proper remained.
+
+Root cause: RK3568 `sclk_sfc` is a `COMPOSITE_NODIV` mux whose parent list is
+`xin24m/cpll_50m/gpll_75m/gpll_100m/cpll_125m/gpll_150m` — i.e. only
+24/50/75/100/125/150 MHz. The DTS `spi-max-frequency = <20000000>` (20 MHz)
+is unreachable, so `clk_set_rate()` returns `-EINVAL` (-2),
+`rockchip_sfc_set_speed()` aborts SFC probe, SPL cannot read the FIT and again
+falls back to `BOOT_DEVICE_MMC1`.
+
+- `spi-v2.dtsi` / hybrid board DTS + u-boot.dtsi: set
+  `spi-max-frequency = <24000000>` (xin24m, slowest CRU-reachable rate).
+- `build-candidate.sh`: assert the compiled SPL DTB flash frequency is one of
+  the six CRU-reachable values; reject 20/25 MHz.
+- `verify-spi.py`: parse frequency from the final image SPL DTB and reject
+  non-reachable values.
+- `scripts/verify-uboot.sh`: cross-check the 24 MHz value in both repos.
+
+Expected evidence after v5: the `set_freq ... fail / Cannot set speed` lines
+disappear and `Trying to boot from SPI` appears. Hardware validation pending.

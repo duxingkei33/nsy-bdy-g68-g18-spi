@@ -22,8 +22,23 @@
 
 	flash@0 {
 		bootph-pre-ram;
-		/* Start at conservative single-data-line settings. */
-		spi-max-frequency = <20000000>;
+		/* ROOT CAUSE FIX (2026-12-20): U-Boot 2024.10's DM SPI-flash
+		 * driver (jedec_spi_nor) only matches "jedec,spi-nor". The board
+		 * DTS uses the legacy "spi-nor", so spl_node_to_boot_device()
+		 * cannot map /spi@fe300000/flash@0 to BOOT_DEVICE_SPI; SPL then
+		 * falls back to the Rockchip default BOOT_DEVICE_MMC1 and loads
+		 * the old U-Boot proper from eMMC. Keep both strings: the first
+		 * binds DM, the second preserves legacy compatibility. */
+		compatible = "jedec,spi-nor", "spi-nor";
+		/* ROOT CAUSE FIX (2026-12-20, round 2): RK3568 CRU sclk_sfc has no
+		 * divider; its mux parents are 24/50/75/100/125/150 MHz only.
+		 * 20 MHz (the old "conservative" value) is NOT reachable, so
+		 * clk_set_rate() returns -EINVAL and rockchip_sfc_set_speed()
+		 * aborts SFC probe -> SPL cannot read FIT -> falls back to MMC1.
+		 * TTL evidence: "set_freq=20000000Hz fail ... Cannot set speed (err=-2)".
+		 * 24000000 = xin24m is the slowest CRU-reachable rate and is safe
+		 * in SPL. Do NOT use 20/25 MHz here. */
+		spi-max-frequency = <24000000>;
 		spi-rx-bus-width = <1>;
 		spi-tx-bus-width = <1>;
 	};

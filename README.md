@@ -173,9 +173,9 @@ u-boot,spl-boot-order = "/spi@fe300000/flash@0";
 | 只能当交换机、拿不到 IP、无 WAN | 核对 manifest 是否含 `kmod-switch-rtl8367b`/`kmod-switch-rtl8366-smi`/`kmod-swconfig` + `swconfig`；本固件已含全部 |
 | 能进管理页但上不了外网 | 检查 WAN 是否接上级路由/光猫、WAN 是否 DHCP |
 | 管理页打不开 | 查默认网关；确认同网段；首启等 1~3 分钟 |
-| RKDevTool 找不到设备 | 查驱动、USB 线（须数据线）、OTG 口、长按时序或短接兜底 |
+| RKDevTool 找不到设备 | 查驱动、USB 线（须数据线）、OTG 口、长按时序或短接（4/6 首选、1/4 亦可）兜底 |
 | 刷机失败/校验失败 | 停止写入，核对目标存储、镜像 SHA-256、备份与恢复路径 |
-| 刷了第三方 SPI 进不了 MaskROM | 拆机短接 SPI 脚 1/4 进 MaskROM，写回原厂备份 |
+| 刷了第三方 SPI 进不了 MaskROM | 拆机短接 SPI 脚 4/6（GND-CLK，首选）或脚 1/4（CS#-GND）进 MaskROM，写回原厂备份 |
 | 能否把固件写 NVMe / 拆 eMMC 用 NVMe | 可走 SPI 方案（刷 `SPI.img` + 固件写 NVMe），但尚未真机验收，见上节 |
 | NVMe 上飞牛能引导吗 | `SPI.img` 已具备引导飞牛能力；方案 B 不预置 `kernelfile`，由 U-Boot ext4 驱动跟随 `vmlinuz` 符号链接到当前内核，升级换版本无需改 `fnEnv.txt`（仍可用其覆盖）；尚未真机验证 |
 | NVMe 冷启动偶尔进不去、重启才行 | 新版 SPI 已内置最多 3 轮有限重扫（失败 sleep 1/2 秒 + `pci enum` 后重扫），第 3 轮仍失败才进 NVMe 兜底；串口可见 `SPI-BOOT retry N` / `SPI-FB fallback` |

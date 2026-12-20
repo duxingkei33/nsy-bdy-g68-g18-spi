@@ -124,6 +124,38 @@ if [ -s "$CANDSH" ]; then
 else
 	bad "缺 $CANDSH"
 fi
+# 2026-12-20 真机回归：DT 写了 SPI boot-order 但 proper 仍从 eMMC 加载。
+# 根因是 flash@0 compatible 只有旧 spi-nor，U-Boot 2024.10 的 jedec_spi_nor
+# DM 驱动只匹配 jedec,spi-nor，导致 spl_node_to_boot_device() 映射失败并回落
+# BOOT_DEVICE_MMC1。三处资产必须同时保留 jedec,spi-nor 断言。
+grep -qF 'jedec,spi-nor' "$DTSEM" \
+	&& ok "dtsi: flash@0 含 jedec,spi-nor（SPL DM 可绑定）" \
+	|| bad "dtsi: flash@0 缺 jedec,spi-nor（SPL 会回落 MMC1）"
+if [ -s "$CANDSH" ]; then
+	grep -qF "grep -qx 'jedec,spi-nor'" "$CANDSH" \
+		&& ok "build-candidate.sh: 已断言 jedec,spi-nor" \
+		|| bad "build-candidate.sh: 未断言 jedec,spi-nor"
+fi
+VPY="$HERE/device/uboot/spi/v2/verify-spi.py"
+if [ -s "$VPY" ]; then
+	grep -qF 'b"jedec,spi-nor" in compat' "$VPY" \
+		&& ok "verify-spi.py: 已断言产物 SPL DTB 含 jedec,spi-nor" \
+		|| bad "verify-spi.py: 未断言产物 SPL DTB 含 jedec,spi-nor"
+	grep -qF 'sfc_hz in (24000000' "$VPY" \
+		&& ok "verify-spi.py: 已断言产物 SFC 频率为 CRU 可达值" \
+		|| bad "verify-spi.py: 未断言产物 SFC 频率（20/25MHz 会回落 MMC1）"
+else
+	bad "缺 $VPY"
+fi
+# 2026-12-20 round2 真机：compatible 已生效（TTL 出现 rockchip_sfc set_freq），
+# 但 20MHz 不是 RK3568 sclk_sfc 可达频率，clk_set_rate 返回 -2，SFC probe 失败
+# 仍回落 MMC1。dtsi 频率必须为 24/50/75/100/125/150 MHz 之一。
+if grep -qE 'spi-max-frequency[[:space:]]*=[[:space:]]*<20000000>' "$DTSEM"; then
+	bad "dtsi: spi-max-frequency=20000000 非法（RK3568 SFC 不可达，回落 MMC1）"
+fi
+grep -qE 'spi-max-frequency[[:space:]]*=[[:space:]]*<24000000>' "$DTSEM" \
+	&& ok "dtsi: spi-max-frequency=24000000（xin24m, CRU 可达）" \
+	|| bad "dtsi: 缺 spi-max-frequency=24000000"
 
 if [ -s "$SYMF" ]; then
 	for sym in CONFIG_BOOTSTD=y CONFIG_BOOTSTD_FULL=y CONFIG_BOOTSTD_DEFAULTS=y \

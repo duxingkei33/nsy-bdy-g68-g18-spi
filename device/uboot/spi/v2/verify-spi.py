@@ -52,9 +52,46 @@ def dt_nodes(blob, base, limit):
             raise ValueError("invalid FIT node")
     raise ValueError("missing FIT end token")
 
+def spl_dtb(raw):
+    """Find the SPL DTB embedded between the RKNS header and the FIT."""
+    for off in range(IDB, FIT, 4):
+        if raw[off:off + 4] != b"\xd0\x0d\xfe\xed":
+            continue
+        try:
+            nodes, _ = dt_nodes(raw, off, FIT)
+        except (ValueError, IndexError, KeyError, struct.error):
+            continue
+        if "/chosen" in nodes:
+            return nodes
+    raise ValueError("SPL DTB not found between 0x8000 and FIT")
+
 def verified(raw):
     require(FIT + 40 <= len(raw) <= CAP, "invalid SPI payload size")
     require(raw[:IDB] == b"\xff" * IDB, "RK356x leading gap must be erased; reject eMMC layout")
+
+    # SPL boot source: DT pinning is only honoured when the SPI flash node is
+    # DM-bindable.  U-Boot 2024.10's jedec_spi_nor driver matches
+    # "jedec,spi-nor"; a legacy-only "spi-nor" makes spl_node_to_boot_device()
+    # fail and SPL falls back to BOOT_DEVICE_MMC1 (loads old proper from eMMC).
+    spl = spl_dtb(raw)
+    chosen = spl.get("/chosen", {})
+    require(chosen.get("u-boot,spl-boot-order", b"").split(b"\0")[0] ==
+            b"/spi@fe300000/flash@0", "SPL boot order is not SPI-only")
+    require(spl.get("/spi@fe300000", {}).get("status", b"").split(b"\0")[0] ==
+            b"okay", "SPL DTB sfc node must be okay")
+    compat = spl.get("/spi@fe300000/flash@0", {}).get("compatible", b"").split(b"\0")
+    require(b"jedec,spi-nor" in compat,
+            "SPL DTB flash@0 missing jedec,spi-nor (DM bind -> BOOT_DEVICE_SPI)")
+    require(b"spi-nor" in compat, "SPL DTB flash@0 missing legacy spi-nor")
+    # RK3568 CRU sclk_sfc has NO divider; mux parents are 24/50/75/100/125/150
+    # MHz. 20/25 MHz are unreachable: clk_set_rate returns -EINVAL, SFC probe
+    # aborts, SPL falls back to MMC1 (TTL: "set_freq=20000000Hz fail, err=-2").
+    freq = spl.get("/spi@fe300000/flash@0", {}).get("spi-max-frequency", b"")
+    require(len(freq) >= 4, "SPL DTB flash@0 missing spi-max-frequency")
+    sfc_hz = u32(freq, 0)
+    require(sfc_hz in (24000000, 50000000, 75000000, 100000000, 125000000, 150000000),
+            "SPL DTB spi-max-frequency %d Hz is not CRU-reachable on RK3568" % sfc_hz)
+
     h = raw[IDB:IDB + 2048]
     require(h[:4] == b"RKNS", "no RK356x RKNS header at 0x8000")
     meta, flag = struct.unpack_from("<II", h, 8)

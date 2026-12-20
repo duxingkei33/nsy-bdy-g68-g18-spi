@@ -70,7 +70,22 @@ dt="$obj/spl/u-boot-spl.dtb"
 test -s "$dt"
 cp "$dt" "$out/spl.dtb"
 test "$(fdtget -t s "$dt" /spi@fe300000 status)" = okay
-test "$(fdtget -t s "$dt" /spi@fe300000/flash@0 compatible)" = spi-nor
+# SPL boot-order mapping requires a DM-bindable SPI flash node.  The board
+# DTS only has legacy "spi-nor", which U-Boot 2024.10's jedec_spi_nor driver
+# does not match; then board_boot_order() falls back to BOOT_DEVICE_MMC1.
+flash_compat=$(fdtget -t s "$dt" /spi@fe300000/flash@0 compatible)
+printf '%s\n' "$flash_compat" | tr ' ' '\n' | grep -qx 'jedec,spi-nor' ||
+    { echo "SPL DTB flash@0 must include jedec,spi-nor (got: $flash_compat)" >&2; exit 1; }
+printf '%s\n' "$flash_compat" | tr ' ' '\n' | grep -qx 'spi-nor' ||
+    { echo "SPL DTB flash@0 must keep legacy spi-nor compatibility" >&2; exit 1; }
+# RK3568 CRU sclk_sfc has no divider; reachable rates are 24/50/75/100/125/150
+# MHz. 20/25 MHz make clk_set_rate() return -EINVAL, SFC probe aborts and SPL
+# falls back to MMC1 (TTL round2: "set_freq=20000000Hz fail ... err=-2").
+sfc_hz=$(fdtget -t d "$dt" /spi@fe300000/flash@0 spi-max-frequency)
+case "$sfc_hz" in
+    24000000|50000000|75000000|100000000|125000000|150000000) ;;
+    *) echo "SPL DTB flash@0 spi-max-frequency=$sfc_hz is NOT CRU-reachable on RK3568" >&2; exit 1 ;;
+esac
 test "$(fdtget -t s "$dt" /saradc@fe720000 status)" = okay
 test "$(fdtget -t s "$dt" /vcc1v8-adc regulator-name)" = vcc1v8_adc
 fdtget -t x "$dt" /saradc@fe720000 vref-supply > /dev/null

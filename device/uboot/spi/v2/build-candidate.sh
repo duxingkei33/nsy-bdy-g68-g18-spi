@@ -47,6 +47,11 @@ symbols=(
 )
 for sym in "${symbols[@]}"; do "$src/scripts/config" --file "$obj/.config" -e "$sym"; done
 "$src/scripts/config" --file "$obj/.config" --set-val SF_DEFAULT_BUS 4
+# round4: spl_spi_load_image() passes CONFIG_SF_DEFAULT_SPEED to spi_flash_probe();
+# _spi_get_bus_and_cs() applies it over the DT spi-max-frequency. U-Boot default is
+# 1MHz, below RK3568 SFC's 24MHz floor -> clk_set_rate -2 -> "set_freq=1000000Hz
+# fail" -> SPI probe failed -> no boot device at all. Pin 24MHz explicitly.
+"$src/scripts/config" --file "$obj/.config" --set-val SF_DEFAULT_SPEED 24000000
 "$src/scripts/config" --file "$obj/.config" --set-val SYS_SPI_U_BOOT_OFFS 0x60000
 python3 "$here/set-bootcommand.py" write "$obj/.config" "$here/bootcmd.txt"
 make -C "$src" O="$obj" olddefconfig
@@ -57,6 +62,8 @@ for sym in "${symbols[@]}"; do
         { echo "Kconfig dropped CONFIG_${sym}; resolve dependencies, do not package" >&2; exit 1; }
 done
 grep -qx 'CONFIG_SF_DEFAULT_BUS=4' "$obj/.config"
+grep -qx 'CONFIG_SF_DEFAULT_SPEED=24000000' "$obj/.config" ||
+    { echo "SF_DEFAULT_SPEED is not 24MHz; SPL SPI probe would fail with 1MHz" >&2; exit 1; }
 grep -Eiq '^CONFIG_SYS_SPI_U_BOOT_OFFS=0x0*60000$' "$obj/.config"
 grep -Eiq '^CONFIG_ROCKCHIP_BOOT_MODE_REG=0x0*fdc20200$' "$obj/.config"
 make -C "$src" O="$obj" -j"${JOBS:-4}" 2>&1 | tee "$out/build.log"

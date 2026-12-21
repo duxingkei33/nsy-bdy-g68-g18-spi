@@ -159,6 +159,23 @@ U-Boot 2024.10-OpenWrt-r0-45f8da6 (Oct 15 2026 ...)
 （Oct 15），由旧 proper 的 bootflow 引导 U 盘 Armbian，并非 SPL 从 SPI
 成功读取 FIT。
 
+### round4：`CONFIG_SF_DEFAULT_SPEED` 1MHz 覆盖 DT 的 24MHz（2026-12-21 真机）
+
+刷入 v6 后 TTL 已出现 `Trying to boot from SPI`（前述修复生效），但随后：
+`set_freq=1000000Hz fail ... Cannot set speed (err=-2)` / `SPI probe failed` /
+`failed to boot from all boot devices`，USB/eMMC 全都不启动。
+
+原因：`spl_spi_load_image()` 调 `spi_flash_probe(bus, cs, CONFIG_SF_DEFAULT_SPEED,
+CONFIG_SF_DEFAULT_MODE)`；DM 路径里 `_spi_get_bus_and_cs()` 最后用这个 `speed`
+调 `spi_set_speed_mode()` 覆盖 DT 的 `spi-max-frequency`。构建默认
+`CONFIG_SF_DEFAULT_SPEED=1000000`（1MHz）低于 `sclk_sfc` 24MHz 下限，
+`clk_set_rate` 返回 -2，SFC probe 失败。注意：旧的 20/24MHz 报错来自 eMMC 上的
+旧 proper，这次的 1MHz 是 SPL 自己在 SPI 路径打印的，两者不同。
+
+**修复**：defconfig 与 `build-candidate.sh` 显式设 `CONFIG_SF_DEFAULT_SPEED=24000000`，
+`verify-uboot.sh` 守卫。判据：TTL 无 `set_freq` 报错，出现 `Trying to boot from SPI`
+后进入 `SPI-BOOT scan ...`。
+
 ---
 
 ## 5. 仍需真机验证项（P3 Gate，未过）

@@ -46,6 +46,12 @@ CONFIG_SPL_REGMAP=y
 # 终止项；读 ID 后匹配失败返回 -EMEDIUMTYPE，flash@0 probe 失败，使
 # spl_node_to_boot_device() 无法映射 BOOT_DEVICE_SPI，最终回落 MMC1。
 CONFIG_SPI_FLASH_WINBOND=y
+# 2026-12-21 round4：spl_spi_load_image() 调用 spi_flash_probe() 时传入
+# CONFIG_SF_DEFAULT_SPEED，_spi_get_bus_and_cs() 最终会用该值覆盖 DT 的
+# spi-max-frequency。默认 1MHz 低于 RK3568 sclk_sfc 的 24MHz 下限 -> clk_set_rate
+# 返回 -2 -> "set_freq=1000000Hz fail" -> SPI probe failed -> 所有介质都起不来。
+# 必须显式设为 24MHz，与 DTB 的 spi-max-frequency 一致。
+CONFIG_SF_DEFAULT_SPEED=24000000
 CONFIG_SPL_SYSCON=y
 CONFIG_SPL_CLK=y
 CONFIG_ROCKCHIP_GPIO=y

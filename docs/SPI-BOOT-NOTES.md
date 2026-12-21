@@ -178,7 +178,18 @@ CONFIG_SF_DEFAULT_MODE)`；DM 路径里 `_spi_get_bus_and_cs()` 最后用这个 
 
 ---
 
-## 5. 仍需真机验证项（P3 Gate，未过）
+## 5. 真机验证状态（P3 Gate）
 
-- 长按 Reset 进 MaskROM；三介质引导；飞牛 `bootflow` 命中 NVMe BOOT 分区并 `booti`；`poweroff` 真断电。
-- 未过 P3 前，一律只说"源码/产物级具备能力"，不宣称真机已支持 NVMe/USB/飞牛启动。
+### 已通过（2026-12-21，补丁镜像 SHA256 `bb80943b...887a05`）
+冷启 TTL 日志 `09:08` 会话完整连续，判据逐行命中，且 SPL 从 SPI FIT 加载 proper 不依赖 eMMC：
+
+- `U-Boot SPL 2024.10` → `Trying to boot from SPI` → `## Checking hash(es) ... OK`（config/atf/u-boot/fdt 全 OK，**无 `set_freq` / `Cannot set speed` / `SPI probe failed`**）→ `BL31` → `U-Boot 2024.10` proper → `SPI-BOOT scan 1 usb` → 从 U 盘 extlinux 进 Armbian 6.18.48-ophub。
+- 拔掉 U 盘后（同日志 `09:34` 会话）再次冷启，SPL 仍从 SPI 成功加载 proper → `SPI-BOOT scan 1 usb`（无设备跳过）→ `SPI-BOOT scan 1 mmc0` → 从 eMMC iStoreOS 6.6.144 进系统（`iStoreOS is ready!`）。证明 `usb→mmc0` 轮询顺序生效、SPI 冷启与引导介质无关。
+
+### 源码与产物对齐（同日）
+- 源码 HEAD / 远端 `main` = `ddd98d5`（`CONFIG_SF_DEFAULT_SPEED=24000000`、`CONFIG_SPI_FLASH_WINBOND=y`、DTS SPI-only + 24MHz + `bootph-pre-ram`，`verify-uboot.sh --repo` 全通过）。
+- 源码重编译正式产物 Release `spi-2026.12.21-r1`（`6a62c4b3...eb952f4`）与真机验证补丁版逐字节比对：SPL 频率指令对（0x929d0/0x95d74 的 24MHz）完全一致，仅 112 字节差异全部是 U-Boot 编译时间戳与 RKNS/FIT 分量 hash。即"源码 == 真机验证版"功能等价已落实。
+
+### 仍需真机验证
+- 长按 Reset 进 MaskROM；NVMe 上飞牛 `bootflow` 命中 NVMe BOOT 分区并 `booti`；`poweroff` 真断电；擦除 eMMC 后复现同样成功日志（无 eMMC 场景）。
+- 未过上述项前，NVMe/飞牛/MaskROM 一律只说"源码/产物级具备能力"，不宣称真机已支持；USB 与 eMMC 冷启经上述实测已确认。

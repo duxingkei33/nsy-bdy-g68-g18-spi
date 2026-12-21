@@ -1,33 +1,50 @@
 # NSY / BDY G68-Plus · G18 Pro (RK3568) SPI 引导仓库
 
 > [!NOTE]
-> 本仓库由 [`iStoreOS-G68-Full`](https://github.com/iiibeloved/iStoreOS-G68-Full) 的 `fix/g68-spi-v2` 分支独立而来，专门维护 **SPI 引导镜像 `SPI.img`**。相对 v2 候选，本仓库的**关键升级**是：**冷启时 SPL 直接从 SPI FIT (`0x60000`) 加载 U-Boot proper，不再经 eMMC (`Trying to boot from MMC1`)**。这让 **无 eMMC 的 SPI + NVMe 机器**也能自行开机并引导 NVMe 上的系统（含飞牛 fnOS）。原 eMMC 杂交固件的构建与发布流程仍保留，作为固件产物附带产出。
+> 本仓库**专门维护 SPI 引导镜像 `SPI.img`**（独立构建、独立发布，标签 `spi-*`）。核心能力：**冷启时 SPL 直接从 SPI NOR 的 FIT (`0x60000`) 加载 U-Boot proper，不再经 eMMC（`Trying to boot from MMC1`）**。这让**无 eMMC 的 SPI + NVMe 机器**也能自行开机，并按 `usb → mmc0 → nvme → dhcp` 轮询引导 U 盘 / eMMC / NVMe 上的系统（含飞牛 fnOS）。**该能力已于 2026-12-21 在本板真机 TTL 验证通过**（见 [真机验证状态](#真机验证状态)）。
+
+> [!IMPORTANT]
+> **最新版 SPI 镜像**：[`spi-2026.12.21-r1`](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest)（Release 页标注 Latest），`SPI.img` SHA-256 `6a62c4b351049322bb4a19ce0d8369f643663a6091d1d49bf28352117eb952f4`。该版本由源码 `ddd98d5` 重新编译产出，与真机验证通过的补丁镜像**功能逐字节等价**（差异仅为编译时间戳与 FIT 分量 hash）。**请始终以 `spi-*` Release 的 `SPI.img` 为准**，不要用全量固件 Release 附带的同名旧文件。
 
 > [!WARNING]
-> 本仓库的 `SPI.img` 为 **SPI-FIT-first** 新构建，冷启链路已改为从 SPI 本身加载 U-Boot proper（详见 [冷启启动源](#冷启启动源spi-fit-first)）。**刷写 SPI 前务必先用 `dd if=/dev/mtd0` 备份现有 SPI，并保留可用的 eMMC 系统或 MaskROM 恢复手段**：本构建按已确认决定采用「仅 SPI、不回退」，若 SPI FIT 损坏，冷启不会自动落到 eMMC，需用长按 Reset 进 MaskROM 经 RKDevTool 重刷。首次上电前请接好 TTL 串口（`UART2 1500000 8-N-1`）以便判读启动链。
+> 刷写 SPI 前务必先 `dd if=/dev/mtd0` 备份现有 SPI，并保留可启动的 eMMC 系统或 MaskROM 恢复手段。SPI 引导链按"仅 SPI、不回退"构建：SPL 冷启只从 SPI FIT 取 proper；若 SPI FIT 损坏，SPL 不会自动落到 eMMC，需长按 Reset 进 MaskROM 经 RKDevTool 重刷。首次上电前接好 TTL 串口（`UART2 1500000 8-N-1`）以便判读启动链。注意：SPL 层的"仅 SPI"与 proper 层 bootcmd 的"多介质轮询"是两件事——前者决定 proper 从哪加载，后者决定系统从哪个介质启动。
 
-[![构建状态](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/build.yml/badge.svg)](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/build.yml)
 [![SPI 独立构建](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/spi-release.yml/badge.svg)](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/spi-release.yml)
 [![最新 Release](https://img.shields.io/github/v/release/iiibeloved/nsy-bdy-g68-g18-spi)](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest)
-
-> 完整 iStoreOS 固件：官方应用生态全保留，Reset → Maskrom 的支持取决于引导版本；网络为真机验证的 **RTL8367S / swconfig（4 LAN + 1 WAN）** 方案。另发布 **SPI 引导镜像 `SPI.img`**，可引导 eMMC / NVMe / U 盘上的 iStoreOS 与飞牛 fnOS。`SPI.img` 现由**独立工作流单独构建与发布**（标签 `spi-*`），**无需再与 hybrid / full 全量固件同时构建**；详见 [SPI 引导镜像](#spi-引导镜像)。
 
 ---
 
 ## 目录
 
+- [真机验证状态](#真机验证状态)
 - [适用范围](#适用范围)
-- [固件特点](#固件特点)
-- [下载与资产](#下载与资产)
-- [刷机前注意事项](#刷机前注意事项)
-- [刷机方法](#刷机方法)
-- [冷启启动源（SPI-FIT-first）](#冷启启动源spi-fit-first)
-- [SPI 引导镜像](#spi-引导镜像)
-  - [独立构建与发布（推荐）](#独立构建与发布推荐)
-- [刷机后注意事项](#刷机后注意事项)
+- [SPI 引导镜像（主线）](#spi-引导镜像主线)
+  - [下载与版本](#下载与版本)
+  - [冷启启动源（SPI-FIT-first）](#冷启启动源spi-fit-first)
+  - [引导与轮询行为](#引导与轮询行为)
+- [刷写与恢复](#刷写与恢复)
+- [独立构建与发布](#独立构建与发布)
+- [本地编译 SPI.img](#本地编译-spiimg)
+- [完整固件（兼容说明）](#完整固件兼容说明)
 - [常见问题](#常见问题)
-- [本地编译](#本地编译)
 - [进阶文档](#进阶文档)
+
+---
+
+## 真机验证状态
+
+**2026-12-21 实机 TTL 验证通过**，镜像 SHA-256 `bb80943bd5e0d08f5708244a61c6ffa995831def2f4921a44c3b904410887a05`（热修复版；等价的源码重建版见上方 Latest Release `6a62c4b3...`）。
+
+| 场景 | 结果 |
+| --- | --- |
+| 插 U 盘冷启 | `U-Boot SPL` → `Trying to boot from SPI` → hash 全 OK（**无 `set_freq` / `SPI probe failed`**）→ `BL31` → `U-Boot 2024.10` proper → `SPI-BOOT scan 1 usb` → 从 U 盘 extlinux 进 Armbian 6.18.48 |
+| 拔 U 盘冷启 | SPL 仍从 SPI 成功加载 proper → `SPI-BOOT scan 1 usb`（无设备跳过）→ `SPI-BOOT scan 1 mmc0` → 从 eMMC iStoreOS 6.6.144 进系统（`iStoreOS is ready!`）|
+
+**证明**：① SPL 从 SPI FIT 加载 proper，不依赖 eMMC；② `usb → mmc0` 轮询顺序生效；③ 24MHz SFC 修复生效（旧版会在此报 `set_freq=1000000Hz fail` 并全介质启动失败）。
+
+**源码 / 产物对齐**：仓库 `main` HEAD 与远端一致；Latest Release `spi-2026.12.21-r1` 由源码重编译产出，与真机验证镜像逐字节比对仅 112 字节差异（全部为 U-Boot 编译时间戳与 RKNS/FIT 分量 hash），**SPL 频率指令、Winbond ID 表、bootcmd 锚点完全一致**——“源码 == 真机验证版”已落实。
+
+> 尚未真机验证（不要宣称已支持）：长按 Reset 进 MaskROM、NVMe 上飞牛 `bootflow` 命中并 `booti`、`poweroff` 真断电、**擦除 eMMC 后**的纯 SPI+NVMe 冷启。这些仍属源码/产物级具备能力。
 
 ---
 
@@ -35,141 +52,145 @@
 
 | 项 | 说明 |
 | --- | --- |
-| 硬件 | 农商云 **NSY G68-PLUS**、彼度云 **G18 Pro**（RK3568，8 GB DDR + 256 GB eMMC）等带 USB 口的板子 |
-| 系统基座 | [iStoreOS 24.10 官方](https://github.com/istoreos/istoreos)（内核 6.6） |
-| 网口 | RTL8367S + `swconfig`，**4 LAN + 1 WAN**，全千兆 |
-| 管理地址 | 默认 `192.168.100.1`（root，首次向导改密码） |
+| 硬件 | 农商云 **NSY G68-PLUS**、彼度云 **G18 Pro**（RK3568）等带 SPI NOR + USB 的板子 |
+| SPI 芯片 | Winbond **W25Q256JWEQ**（W25Q256JW 系列，WSON-8，1.8 V，256 Mbit / 32 MiB，JEDEC `0xef6019`）。U-Boot 表项 `w25q256fw` 只是同 ID 的模板名，不是实物型号 |
+| 系统基座 | U-Boot 2024.10（iStoreOS 24.10 上游）+ 设备层 SPI 补丁；可引导 eMMC / NVMe / U 盘上的 iStoreOS、Armbian、飞牛 fnOS |
+| 管理地址 | eMMC 上的 iStoreOS 默认 `192.168.100.1`（首启改密码；SSH 端口以机内 dropbear 配置为准，常见 1222） |
 
-> 需要 **DSA 网络栈**（`lan1`~`lan4` / `wan` 独立网口）用姊妹仓库 [istoreos-hybrid-g68-dsa](https://github.com/iiibeloved/istoreos-hybrid-g68-dsa)。
-
----
-
-## 固件特点
-
-- **复位键按时间分流 + 电源灯反馈**：短按/中按 → 电源灯慢闪 → 普通重启（保留配置）；按住满 5 秒 → 快闪 → 恢复出厂。
-- **真正关机断电（`poweroff`）**：修复 RK809 PMIC 探测失败导致关机只停机不断电的问题，执行 `poweroff` 后真正切断电源。
-- **按键恢复说明**：Full 12.16-r1 已报告冷启动 Reset 无法进入 Maskrom；详见本文警告。
-- **5 口全千兆**：4 LAN + 1 WAN，DHCP 开箱即用。
-- **完整 iStoreOS 生态**：商店、初始化向导、Docker、SMB（samba4/ksmbd）、WebDAV、NFS、网盘与下载工具等全部内置。
-- **中文界面齐全**，服务菜单可一键按序整理（`menusort`）。
-- **核心功能自动守卫**：网络生命线、复位键链路、关机能力在构建时逐项校验，上游更新不会静默退化。
+> 需要 DSA 网络栈（`lan1`~`lan4` / `wan` 独立网口）用姊妹仓库 [istoreos-hybrid-g68-dsa](https://github.com/iiibeloved/istoreos-hybrid-g68-dsa)。
 
 ---
 
-## 下载与资产
+## SPI 引导镜像（主线）
 
-最新版本见 <https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest>，版本号与哈希以 Release 页面为准。
+### 下载与版本
 
-### 固件资产
+- **权威版本**：<https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest> → `spi-*` 标签的 `SPI.img`（32 MiB）+ `sha256sums`。
+- 刷前校验：`sha256sum -c sha256sums`。整片 32 MiB 从地址 `0x0` 写入 RKDevTool 的 **System** 行。
+- 历史标签说明（避免误刷）：
+  - `spi-2026.12.21-r1`（**最新，推荐**）：源码重建，24MHz 修复，真机验证等价版。
+  - `spi-2026.12.21-hotfix`：二进制热修复版（即真机验证用镜像，`SPI-round4-hotfix.img`），仅作验证留档。
+  - `spi-2026.12.21`：Winbond 冷启修复版（尚为 1MHz SPL，会 `set_freq` 失败，勿刷）。
+  - 全量固件 `g68-hybrid-*` Release 附带的 `SPI.img`：仅为兼容历史下载习惯，可能落后，**不要优先使用**。
 
-| 资产 | 说明 |
-| --- | --- |
-| `istoreos-rockchip-armv8-nsy_g68-plus-squashfs-sysupgrade.img.gz` | 固件镜像（约 100 MiB，刷机前需解压成 `.img`） |
-| `SPI.img` | **SPI 引导镜像**（32 MiB，仅无 eMMC / 跑 NVMe / 引导飞牛时需要）。权威版本来自独立的 `spi-*` Release；全量固件 Release 附带的同名文件仅为兼容历史下载习惯（见下文） |
-| `sha256sums` | 上述镜像的 SHA-256 |
-| `packages.manifest` | 完整包清单（含依赖展开，权威清单） |
+### 冷启启动源（SPI-FIT-first）
 
-### 国内加速
+这是本仓库相对 `iStoreOS-G68-Full` 的核心改造，只改"SPL 从哪里取 U-Boot proper"这一层，不改 bootcmd 轮询、不改各介质上的系统内容。
 
-`https://` 后拼接：`gh-proxy.com/`、`ghfast.top/`、`ghproxy.net/` 任一前缀 + 原始 GitHub 下载链接。
+**背景**：U-Boot 2024.10 的 Rockchip `spl_boot_device()` 对非 ChromeBook 目标硬编码返回 `BOOT_DEVICE_MMC1`；`board_boot_order()` 解析 dtsi 的 `u-boot,spl-boot-order` 时，首项 `same-as-spl` 会读 BootROM bootsource ID，真机上它报告 eMMC，于是解析成 `/mmc@fe310000`，SPL 打印 `Trying to boot from MMC1`——即便 SPL 本身来自 SPI。结果是：有 eMMC 的机器冷启加载 eMMC 上的旧 proper，无 eMMC 的机器在 SPL 层找不到启动设备。
 
----
-
-## 刷机前注意事项
-
-1. **准备工具**：双公头 USB 数据线、`RKDevTool`（v3.18+）、驱动 `Rockchip_DriverAssitant_v5.12`、解压后的 `.img` 固件。
-2. **核对文件**：`sha256sum -c sha256sums` 校验后再刷。
-3. **备份配置**：旧系统能进时，先在 LuCI「系统 → 备份/升级」导出配置。
-4. **接对口**：用靠近网口的 **USB OTG 口**连电脑。
-5. **保证供电**：刷写与首次启动期间**不要断电**。
-6. **管理地址默认 `192.168.100.1`**：冲突时在向导里改网段。
-
----
-
-## 刷机方法
-
-### 系统还能进 → 在线升级
-
-```
-LuCI → 系统 → 备份/升级 → 上传 .img.gz → 勾选「保留配置」（清空则不勾）→ 执行
-```
-
-### 首次刷写 / 系统无法启动
-
-Full 的已知实机状态：只写 eMMC 可以启动，但按住 Reset 进 Maskrom 可能失败；不能把 eMMC 镜像当成救援引导的保证。首次写盘前请先备份 SPI 和 eMMC，确认板号及独立恢复路径。用 RKDevTool 时先确认**上传临时 Loader 之前**已经被识别为 Maskrom；若不识别，不要继续写入。写系统时明确目标是 **EMMC**，不默认清空原 SPI。WSON-8、1.8 V SPI 不按 SOIC-8 的图短接。
-
-## 冷启启动源（SPI-FIT-first）
-
-这是本仓库相对 `iStoreOS-G68-Full` 的**核心升级**，只影响「SPL 从哪里取 U-Boot proper」这一层，不改 bootcmd 轮询、不改 eMMC/NVMe 上的系统内容。
-
-**背景（为什么要改）**：U-Boot 2024.10 的 Rockchip `spl_boot_device()` 对非 ChromeBook 目标硬编码返回 `BOOT_DEVICE_MMC1`；而 `board_boot_order()` 解析 dtsi 的 `u-boot,spl-boot-order` 时，首项 `same-as-spl` 会调用 `board_spl_was_booted_from()` 读 BootROM 的 bootsource ID 寄存器。真机上该寄存器报告 eMMC，于是 `same-as-spl` 解析成 `/mmc@fe310000`，导致 SPL 打印 `Trying to boot from MMC1`——即便 SPL 本身来自 SPI。结果就是：有 eMMC 的机器冷启仍加载 eMMC 上的旧 U-Boot proper，而**无 eMMC 的机器会在 SPL 层找不到启动设备**。
-
-**改法**：把 `device/uboot/spi/v2/spi-v2.dtsi` 的 spl-boot-order 首项从 `same-as-spl` 改为显式 SPI flash 节点：
+**改法**：`device/uboot/spi/v2/spi-v2.dtsi` 的 spl-boot-order 首项改为显式 SPI 节点：
 
 ```dts
 u-boot,spl-boot-order = "/spi@fe300000/flash@0";
 ```
 
-`spl_node_to_boot_device()` 会把该节点 probe 成 `UCLASS_SPI_FLASH` 并映射为 `BOOT_DEVICE_SPI`，于是 SPL 的 `boot_from_devices()` 直接从 SPI `0x60000` 的 FIT 加载 v2 U-Boot proper。`build-candidate.sh` 的 `fdtget` 断言与 `scripts/verify-uboot.sh` 的守卫已同步，防止回退到 MMC 优先。
+`spl_node_to_boot_device()` 把该节点 probe 成 `UCLASS_SPI_FLASH` 映射为 `BOOT_DEVICE_SPI`，SPL 的 `boot_from_devices()` 直接从 SPI `0x60000` 的 FIT 加载 U-Boot proper。
 
-**三个必须同时满足的条件（2026-12-20 真机逐轮定位）**：
-1. `flash@0` 含 `bootph-pre-ram` 且 `compatible` 含 `jedec,spi-nor`（否则 SPL DM 不绑定/不匹配，节点映射失败）；
-2. `spi-max-frequency` 至少 24MHz（`sclk_sfc` 无分频，20MHz 会让 `clk_set_rate` 返回 `-ENOENT`，SFC 探针失败）；
-3. 配置 `CONFIG_SPI_FLASH_WINBOND=y`，否则 SPL 的 `spi_nor_ids[]` 为空，板载 W25Q256JWEQ（W25Q256JW 系列，JEDEC `0xef6019`；U-Boot 表项 `w25q256fw` 只是同 ID 的模板名，并非实物型号）读 ID 后匹配失败返回 `-EMEDIUMTYPE`（静默），`flash@0` probe 失败，同样回落 MMC1。
+**三个必须同时满足的条件**（真机逐轮定位，2026-12-20）：
 
-> 注：`spl.dtb` 是 `fdtgrep` 过滤后的产物，`bootph-pre-ram` 标记会被主动剥离，不能用“spl.dtb 里搜不到该属性”判断缺失；应看 `bootph-pre-ram` 是否写进板级 dtsi/u-boot.dtsi 及编译日志中的 fdtgrep 结果。
+1. `flash@0` 含 `bootph-pre-ram` 且 `compatible` 含 `jedec,spi-nor`（否则 SPL DM 不绑定 / 不匹配，节点映射失败回落 MMC1）。
+2. `spi-max-frequency` ≥ 24MHz：RK3568 CRU 的 `sclk_sfc` 无分频，可达速率 24/50/75/100/125/150 MHz；请求 <24MHz（如 20MHz）会让 `clk_set_rate` 返回 `-ENOENT`，SFC 探针失败回落 MMC1；25MHz 请求会被 round down 到 24MHz。本构建显式固定 **24MHz**。
+3. `CONFIG_SPI_FLASH_WINBOND=y`：否则 SPL（`CONFIG_SPL_SPI_FLASH_TINY`）的 `spi_nor_ids[]` 为空，板载 W25Q256JWEQ 读 ID 后匹配失败返回 `-EMEDIUMTYPE`（静默），`flash@0` probe 失败同样回落 MMC1。
 
-**行为与取舍**：
+**第四点（round4，2026-12-21）**：`spl_spi_load_image()` 把 `CONFIG_SF_DEFAULT_SPEED` 传给 `spi_flash_probe()`，`_spi_get_bus_and_cs()` 用该值覆盖 DT 的 24MHz；U-Boot 默认 **1MHz** 低于 SFC 24MHz 下限 → `clk_set_rate` `-ENOENT` → `set_freq=1000000Hz fail` → 全介质启动失败。修复：defconfig 与 `build-candidate.sh` 显式固定 `CONFIG_SF_DEFAULT_SPEED=24000000`，并由 `verify-uboot.sh` 守卫。
 
-| 场景 | 结果 |
-| --- | --- |
-| 有 eMMC 的机器（本仓库开发机） | 冷启 proper 从 eMMC Oct15 旧版 → 变为 SPI FIT 内的 Dec17 v2；bootcmd 三轮轮询、长按进 MaskROM、飞牛 fallback 逻辑全部生效 |
-| 无 eMMC 的 SPI + NVMe 机器（群友机器） | SPL 不再依赖 eMMC，直接从 SPI FIT 起 proper，bootcmd 扫到 NVMe 上的系统/飞牛 → 可开机（内核与 rootfs 仍来自 NVMe） |
-| SPI FIT 损坏 / 刷写中断 | **不回退 eMMC**（已确认决定）；SPL 停住，靠长按 Reset 进 MaskROM 经 RKDevTool 重刷 |
+> 注：`spl.dtb` 是 `fdtgrep` 过滤后的产物，`bootph-pre-ram` 会被主动剥离，不能用"spl.dtb 里搜不到该属性"判断缺失；应看板级 dtsi / u-boot.dtsi 及 fdtgrep 结果。
 
-> 若希望恢复 eMMC 兜底：把上面 dtsi 一行改为 `u-boot,spl-boot-order = "/spi@fe300000/flash@0", &sdhci;` 并同步 `build-candidate.sh` 的 `fdtget` 断言即可。SPL 框架原生支持失败回退，无需额外代码。
+### 引导与轮询行为
 
-**验证边界**：以上为源码与构建守卫层面的改造；**真机冷启日志（应显示 `Trying to boot from SPI` 且 U-Boot 横幅变为 Dec17 v2）仍需刷入后由 TTL 确认**。在未取得该日志前，不宣称真机已通过。
+proper 的 bootcmd（`device/uboot/spi/v2/bootcmd.txt`）按 `usb → mmc0 → nvme → dhcp` 顺序逐介质调用 bootflow：
 
-## SPI 引导镜像
+- 能启动即不再返回；尝试返回后（无论状态码）继续下一个目标。
+- 每 3 轮尝试飞牛 NVMe 兜底；第 1、2 轮后分别等 1、2 秒并重新枚举 PCIe/NVMe。
+- 兜底返回后等 5 秒、重探 USB，进入下一组轮询。串口可见 `SPI-BOOT scan N <介质>`、`SPI-BOOT retry N`、`SPI-FB fallback`。
+- 开机倒计时窗口可打断进 U-Boot 控制台；控制台可设 `spi_once` 只跑一组、`spi_skip_dhcp` 禁止 DHCP 启动。
+- 飞牛 NVMe 兜底扫描 NVMe 0 前 16 分区，跟随 `vmlinuz` 符号链接（不锁内核版本），成功载入同目录 `boot.scr` 后执行；不假设未读取内存中有 initrd/DTB。
 
-旧版 `SPI.img` 不要刷。新的 [SPI v2 构建、功能与硬件验收](device/uboot/spi/v2/README.md) 目标为独立 SPI 自举、按键进入 Maskrom、USB → eMMC → NVMe → DHCP 循环，以及 NVMe 飞牛脚本兜底；以同板号真机记录为准。
+> DHCP 网络引导需要可信的 DHCP/TFTP 服务器与 U-Boot 启动脚本（默认 `boot.scr.uimg`，可用 `boot_script_dhcp` 指定），不是自动装系统。
 
-### 独立构建与发布（推荐）
+---
 
-`SPI.img` 已拆出**专属工作流** [`.github/workflows/spi-release.yml`](.github/workflows/spi-release.yml)（workflow 名 `g68-spi-standalone`），**单独构建、单独发布 Release**，不再依赖 hybrid / full 全量固件构建：
+## 刷写与恢复
 
-- **只编译 U-Boot + 打包 SPI FIT**（SPL@`0x8000` / FIT@`0x60000`），不跑 rootfs/内核全量编译——所以构建快、与固件发布解耦。
-- 完整执行产物级守卫：长按 Reset → MaskROM 符号链、按键链/引导链不退化、DTS 节点与 `spl-boot-order=仅 SPI` 断言、冷启链自检。
-- 手动触发：Actions → **g68-spi-standalone** → **Run workflow**
-  - `publish`（默认 `true`）：构建成功后发布独立 Release，标签 `spi-YYYY.MM.DD`（同日多次自动追加 `-r1/-r2`），附 `SPI.img` + `sha256sums` + 完整验证记录。
-  - `publish=false`：只构建并上传 Actions 产物（`SPI-standalone-<run>`），不发 Release。
-  - `upstream_commit`：可固定 iStoreOS 上游 40 位 commit；留空则取 `upstream.lock`（state→main），再退回分支最新。
-- 推送改动到 `device/uboot/spi/**` 等 SPI 相关路径时，会自动构建存档（**不发布** Release）。
-- 全量固件 Release 里附带的 `SPI.img` 仅为兼容历史下载习惯，可能与独立 Release 版本不同；**以 `spi-*` Release 为准**。
+### 刷写前
 
-> 边界：冷启从 SPI FIT 加载 proper 目前为源码/构建守卫层确认，真机 TTL 日志（应打印 `Trying to boot from SPI`）仍需刷入后验证。
+1. 工具：双公头 USB 数据线、`RKDevTool`（v3.18+）、`Rockchip_DriverAssitant_v5.12`。
+2. **备份**：`dd if=/dev/mtd0` 备份现有 SPI（WSON-8、1.8V，勿用 3.3V 夹具）；保留可启动 eMMC 系统或 MaskROM 恢复手段。
+3. 校验 `sha256sum -c sha256sums`；用靠近网口的 **USB OTG 口**；刷写与首启期间勿断电。
 
-## 刷机后注意事项
+### 写入 SPI
 
-### 复位键用法（同一按键两阶段，勿混）
+RKDevTool 识别到 Maskrom 后，把 `SPI.img`（32 MiB）从地址 `0x0` 写入 **System** 行。首次冷启接 TTL 判读：期望 `Trying to boot from SPI` → hash OK（无 `set_freq`）→ `Trying to boot from SPI` 之后进入 proper → `SPI-BOOT scan ...`。若仍报 `set_freq=1000000Hz fail`，说明刷的不是 r1 / 真机等价版，请核对 SHA。
 
-| 场景 | 操作 | 结果 |
-| --- | --- | --- |
-| 上电瞬间 | 断电 → 按住 Reset → 通电 → 识别到设备松手 | 进 MaskROM |
-| 运行中短按/中按 | 点按或按住 1~4 秒 | 电源灯慢闪 → 普通重启，保留配置 |
-| 运行中长按 ≥5 秒 | 按住不松手 | 快闪 → 恢复出厂，清空配置后重启 |
+### 动态掩码故障恢复
 
-> 恢复出厂只清 `/overlay` 配置，不抹固件、不降版本。
+若按 Reset 无法进 Maskrom：拆机短接 SPI 脚 **4/6（GND-CLK，首选）** 或 **1/4（CS#-GND）** 强进 Maskrom，写回原厂 SPI 备份。WSON-8 封装不可按 SOIC-8 图夹接。
 
-### 首次启动清单
+---
 
-1. 等 **1~3 分钟**首启（创建 rootfs_data + 初始化），期间勿断电。
-2. 浏览器访问 `http://192.168.100.1`（或查默认网关）→ 完成向导 → **改 root 密码**。
-3. 先确认 LAN（应获 `192.168.100.x`），再接 WAN（默认 DHCP，可改 PPPoE）。
-4. 核对网口：哪个是 WAN、哪些是 LAN。
-5. `ping -c3 223.5.5.5 && opkg update` 验证外网与软件源。
-6. 配置完成后在「备份/升级」做一份备份。
+## 独立构建与发布
+
+`.github/workflows/spi-release.yml`（workflow 名 `g68-spi-standalone`）单独构建、单独发布 Release，**不依赖** hybrid / full 全量固件：
+
+- 只编译 U-Boot + 打包 SPI FIT（SPL@`0x8000` / FIT@`0x60000`），不跑 rootfs / 内核全量编译。
+- 完整执行产物级守卫：MaskROM 符号链、按键链/引导链不退化、DTS 节点与 `spl-boot-order=仅 SPI` 断言、`SF_DEFAULT_SPEED=24000000`、`SPI_FLASH_WINBOND=y`、冷启链自检。
+- **手动触发**：Actions → `g68-spi-standalone` → Run workflow
+  - `publish`（默认 `true`）：成功后发布 `spi-YYYY.MM.DD` Release（同日多次自动 `-r1/-r2`），附 `SPI.img` + `sha256sums`。
+  - `publish=false`：只构建上传 Actions 产物（`SPI-standalone-<run>`），不发 Release。
+  - `upstream_commit`：可固定 iStoreOS 上游 40 位 commit；留空取 `upstream.lock`。
+- 推送 SPI 相关路径（`device/uboot/spi/**` 等）会自动构建存档，**不发布** Release。
+
+---
+
+## 本地编译 SPI.img
+
+发布由 CI 完成，日常刷机无需编译。自行复现（Ubuntu 22.04，≥60 GB 磁盘）：
+
+```sh
+# 1. 依赖
+sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+  gettext git libelf-dev libncurses-dev libssl-dev python3 rsync swig unzip zlib1g-dev file wget \
+  curl ca-certificates ccache time python3-pyelftools python3-setuptools python3-dev \
+  libgnutls28-dev device-tree-compiler bc bzip2 patch perl cpio xsltproc \
+  gcc-aarch64-linux-gnu
+
+# 2. 克隆并应用设备层
+git clone https://github.com/iiibeloved/nsy-bdy-g68-g18-spi.git && cd nsy-bdy-g68-g18-spi
+git clone --depth 1 -b istoreos-24.10 https://github.com/istoreos/istoreos.git
+sh scripts/apply-device.sh istoreos
+sh scripts/selftest.sh istoreos
+
+# 3. feeds 与 U-Boot 工具链 / 交叉编译器（等价 CI 的"只编译 U-Boot"步骤）
+cd istoreos
+./scripts/feeds update -a && sh ../scripts/feed-pin.sh . ../configs/feeds.lock
+./scripts/feeds install -a
+cp ../configs/g68-hybrid.config .config && make defconfig
+make -j"$(nproc)" tools/install && make -j"$(nproc)" toolchain/install
+make -j"$(nproc)" package/boot/uboot-rockchip/compile V=s
+cd ..
+
+# 4. 守卫 + 构建 SPI.img
+sh scripts/verify-maskrom.sh istoreos --built
+sh scripts/verify-uboot.sh istoreos --built
+bash device/uboot/spi/v2/test-bootcmd.sh
+python3 device/uboot/spi/v2/test-config.py
+bash device/uboot/spi/v2/build-from-ci.sh istoreos spi-v2-build
+cp spi-v2-build/SPI-v2-CANDIDATE.img SPI.img
+sha256sum SPI.img
+```
+
+产物：`SPI.img`（32 MiB，从 `0x0` 写 System 行）。`build-candidate.sh` 需要已审计 Full 提交的干净检出、完整未编译的 U-Boot 2024.10 源码、以及**当前板型已验证**的 RK3568 DDR/TPL 与 AArch64 BL31 ELF（不要用其他板子的 blob 或 RKDevTool 临时 Loader 代替）。脚本会在新的输出路径复制构建，并断言 24MHz、Winbond ID 表、`jedec,spi-nor`、SPI-only boot-order 等；任一步守卫报错都不要刷机。
+
+> 守卫自检（不写盘、不联网）：`bash scripts/verify-uboot.sh --repo`、`bash scripts/verify-spi-image.sh <SPI.img>`。
+
+---
+
+## 完整固件（兼容说明）
+
+本仓库由 `iStoreOS-G68-Full` 的 SPI 开发线独立而来，仍保留完整 iStoreOS 固件的构建与发布流程（`g68-hybrid-*` Release），作为固件产物附带的兼容渠道，**不是本仓库主线**。完整固件特点：官方应用生态全保留、RTL8367S / swconfig（4 LAN + 1 WAN，真机验证）、复位键按时长分流（短按重启 / 长按 5s 恢复出厂）、`poweroff` 真断电、核心守卫。Reset → Maskrom 的支持取决于引导版本，Full 12.16-r1 曾报告冷启 Reset 无法进 Maskrom，不能把 eMMC 镜像当成救援引导的保证。
+
+刷写完整固件（在线升级）：`LuCI → 系统 → 备份/升级 → 上传 .img.gz（先解压成 .img）→ 勾选「保留配置」→ 执行`。首次写盘 / 无法启动时用 RKDevTool 写入 **EMMC**，先确认上传 Loader 前已识别为 Maskrom，不识别就不要继续。
 
 ---
 
@@ -177,61 +198,24 @@ u-boot,spl-boot-order = "/spi@fe300000/flash@0";
 
 | 现象 | 处理 |
 | --- | --- |
-| 只能当交换机、拿不到 IP、无 WAN | 核对 manifest 是否含 `kmod-switch-rtl8367b`/`kmod-switch-rtl8366-smi`/`kmod-swconfig` + `swconfig`；本固件已含全部 |
-| 能进管理页但上不了外网 | 检查 WAN 是否接上级路由/光猫、WAN 是否 DHCP |
-| 管理页打不开 | 查默认网关；确认同网段；首启等 1~3 分钟 |
-| RKDevTool 找不到设备 | 查驱动、USB 线（须数据线）、OTG 口、长按时序或短接（4/6 首选、1/4 亦可）兜底 |
-| 刷机失败/校验失败 | 停止写入，核对目标存储、镜像 SHA-256、备份与恢复路径 |
-| 刷了第三方 SPI 进不了 MaskROM | 拆机短接 SPI 脚 4/6（GND-CLK，首选）或脚 1/4（CS#-GND）进 MaskROM，写回原厂备份 |
-| 能否把固件写 NVMe / 拆 eMMC 用 NVMe | 可走 SPI 方案（刷 `SPI.img` + 固件写 NVMe），但尚未真机验收，见上节 |
-| NVMe 上飞牛能引导吗 | `SPI.img` 已具备引导飞牛能力；方案 B 不预置 `kernelfile`，由 U-Boot ext4 驱动跟随 `vmlinuz` 符号链接到当前内核，升级换版本无需改 `fnEnv.txt`（仍可用其覆盖）；尚未真机验证 |
-| NVMe 冷启动偶尔进不去、重启才行 | 新版 SPI 已内置最多 3 轮有限重扫（失败 sleep 1/2 秒 + `pci enum` 后重扫），第 3 轮仍失败才进 NVMe 兜底；串口可见 `SPI-BOOT retry N` / `SPI-FB fallback` |
-| 飞牛升级内核后要不要改 SPI / fnEnv | 不用。方案 B 下 `vmlinuz` 符号链接由 U-Boot ext4 驱动自动跟随；仍可用 `fnEnv.txt` 覆盖 `kernelfile` 强制指定 |
-
----
-
-## 本地编译
-
-发布由 CI 完成，日常刷机无需编译。自行复现（Ubuntu 22.04，≥60 GB 磁盘）在仓库根目录：
-
-```sh
-# 依赖
-sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
-  gettext git libelf-dev libncurses-dev libssl-dev python3 rsync swig unzip zlib1g-dev file wget \
-  curl ca-certificates ccache time python3-pyelftools python3-setuptools python3-dev \
-  libgnutls28-dev device-tree-compiler bc bzip2 patch perl cpio xsltproc
-
-# 克隆
-git clone https://github.com/iiibeloved/nsy-bdy-g68-g18-spi.git && cd nsy-bdy-g68-g18-spi
-git clone --depth 1 -b istoreos-24.10 https://github.com/istoreos/istoreos.git
-sh scripts/apply-device.sh istoreos
-sh scripts/selftest.sh istoreos
-sh scripts/hw-audit.sh
-
-# feeds + 锁定
-cd istoreos
-./scripts/feeds update -a
-sh ../scripts/feed-pin.sh . ../configs/feeds.lock
-./scripts/feeds install -a
-sh ../scripts/feed-sources.sh . ../configs/feed-precedence.txt
-
-# 配置 + 编译
-cp ../configs/g68-hybrid.config .config && make defconfig
-sed -i -E 's/^CONFIG_TARGET_ROOTFS_EXT4FS=y$/# CONFIG_TARGET_ROOTFS_EXT4FS is not set/' .config
-sh ../scripts/dep-guard.sh . ../configs/feed-precedence.txt
-sh ../scripts/verify-critical.sh config .config
-make -j"$(nproc)"
-```
-
-产物：`istoreos/bin/targets/rockchip/armv8/*nsy_g68-plus*squashfs-sysupgrade.img.gz`。任一步守卫报错都不要刷机。
+| 刷 SPI 后报 `set_freq=1000000Hz fail` / `SPI probe failed` | 刷的不是 r1 / 真机等价版（仍是旧 1MHz SPL）；核对 SHA 为 `6a62c4b3...` 或 `bb80943b...`，重刷 |
+| 冷启打印 `Trying to boot from MMC1` | SPL 未从 SPI FIT 加载 proper（dtsi/守卫被改退）；检查 spl-boot-order 是否仍为 `/spi@fe300000/flash@0` |
+| U 盘/ eMMC 都不启动 | 看 TTL 是否有 `SPI-BOOT scan`；无则说明 SPL 未成功加载 proper；先备份 SPI，再重刷 r1 |
+| RKDevTool 找不到设备 | 查驱动、USB 数据线、OTG 口、长按时序；或短接 SPI 4/6（首选）/ 1/4 强进 Maskrom |
+| 刷第三方 SPI 后进不了 Maskrom | 拆机短接 SPI 脚 4/6（GND-CLK）或 1/4（CS#-GND），写回原厂备份 |
+| 能否把固件写 NVMe / 拆 eMMC 用 NVMe | 可走 SPI 方案（刷 `SPI.img` + 固件写 NVMe），SPI 冷启已验证不依赖 eMMC；纯 NVMe 场景仍需真机验收 |
+| NVMe 上飞牛能引导吗 | 镜像已具备飞牛 bootflow + 兜底能力，不锁内核版本（跟随 `vmlinuz` 符号链接）；尚未真机验证 |
+| NVMe 冷启偶尔进不去 | 内置最多 3 轮有限重扫（失败 sleep 1/2s + `pci enum` 重扫），第 3 轮仍失败进飞牛兜底；串口见 `SPI-BOOT retry N` / `SPI-FB fallback` |
+| 飞牛升级内核后要改 SPI 吗 | 不用；方案 B 下 `vmlinuz` 符号链接由 U-Boot ext4 驱动自动跟随，仍可用 `fnEnv.txt` 覆盖 `kernelfile` |
 
 ---
 
 ## 进阶文档
 
-- [docs/TECHNICAL_NOTES.md](docs/TECHNICAL_NOTES.md) —— 复位键/电源灯/关机补丁的依赖链与实现。
-- [docs/SPI-BOOT-NOTES.md](docs/SPI-BOOT-NOTES.md) —— SPI 引导方案的**推理过程、求证结论与踩坑记录**（含 RKDevTool 逐字段、飞牛适配、官方教程差异等）。
-- [device/uboot/spi/SCHEME-B.md](device/uboot/spi/SCHEME-B.md) —— SPI 引导目标形态、约束、刷写回退与 P3 Gate。
+- [docs/SPI-BOOT-NOTES.md](docs/SPI-BOOT-NOTES.md) —— SPI 冷启方案推理、求证、踩坑记录与真机验证状态。
+- [device/uboot/spi/v2/README.md](device/uboot/spi/v2/README.md) —— v2 候选的技术说明、行为定义与硬件验收要点。
+- [device/uboot/spi/SCHEME-B.md](device/uboot/spi/SCHEME-B.md) —— SPI 引导目标形态、约束与回退方案。
+- [docs/TECHNICAL_NOTES.md](docs/TECHNICAL_NOTES.md) —— 复位键 / 电源灯 / 关机补丁的依赖链与实现。
 
 ---
 

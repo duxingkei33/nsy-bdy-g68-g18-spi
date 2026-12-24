@@ -20,10 +20,26 @@ mkdir -p "$out"
 # ---------- 1) 找内核产物 ----------
 KDIR=$(ls -d "$os"/build_dir/target-*/linux-rockchip_armv8 2>/dev/null | head -1 || true)
 [ -n "$KDIR" ] || die "找不到 linux-rockchip_armv8 构建目录（内核还没编？）"
-IMAGE="$KDIR/Image"
-DTB="$KDIR/image-rk3568-nsy-g68-plus.dtb"
-[ -s "$IMAGE" ] || { ls -l "$KDIR"/Image* "$KDIR"/*.dtb 2>/dev/null || true; die "缺少 $IMAGE"; }
-[ -s "$DTB" ] || { ls -l "$KDIR"/image-*.dtb 2>/dev/null || true; die "缺少 $DTB（内核 dts 未编进？）"; }
+
+# OpenWrt 的 target/linux/compile（KERNELNAME="Image dtbs"）把产物留在内核树里：
+#   <KDIR>/linux-6.6.*/arch/arm64/boot/Image
+#   <KDIR>/linux-6.6.*/arch/arm64/boot/dts/rockchip/rk3568-nsy-g68-plus.dtb
+# 顶层 $(KDIR)/Image 只有执行 target/linux/install 后才会出现，这里两种都兼容。
+IMAGE=""
+for c in "$KDIR/Image" "$KDIR"/linux-*/arch/arm64/boot/Image; do
+    [ -s "$c" ] && { IMAGE="$c"; break; }
+done
+DTB=""
+for c in "$KDIR/image-rk3568-nsy-g68-plus.dtb" \
+         "$KDIR"/linux-*/arch/arm64/boot/dts/rockchip/rk3568-nsy-g68-plus.dtb; do
+    [ -s "$c" ] && { DTB="$c"; break; }
+done
+if [ -z "$IMAGE" ] || [ -z "$DTB" ]; then
+    echo "[build-sys] 候选列表:" >&2
+    find "$KDIR" -maxdepth 4 \( -name Image -o -name 'Image.gz' -o -name 'image-*.dtb' \
+         -o -name 'rk3568-nsy-g68-plus.dtb' \) 2>/dev/null | head -20 >&2
+    die "缺少内核产物 (IMAGE=${IMAGE:-空} DTB=${DTB:-空})"
+fi
 say "kernel: $IMAGE ($(stat -c%s "$IMAGE") 字节)"
 say "dtb   : $DTB ($(stat -c%s "$DTB") 字节)"
 

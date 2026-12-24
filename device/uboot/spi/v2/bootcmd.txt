@@ -38,6 +38,12 @@ while true; do
             done;
         done;
     fi;
+    echo SPI-FB SPI system fallback;
+    if sf probe; then
+        if sf read 0x10000000 0x200000 0x1000000; then
+            bootm 0x10000000;
+        fi;
+    fi;
     if env exists spi_once; then echo SPI-BOOT stopped after one cycle; exit 1; fi;
     echo SPI-BOOT no bootable system, retry in 5s;
     sleep 5;

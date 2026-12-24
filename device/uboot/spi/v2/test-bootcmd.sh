@@ -45,6 +45,16 @@ run() (
         fi
     }
     load() { [[ $mode == fnos && $2 == 0:4 && $4 == /boot.scr ]]; }
+    # SPI system fallback mocks (only used after the scan chain and fnOS fallback fail)
+    sf() {
+        [[ $1 == probe || $1 == read ]] || return 1
+        echo "SF $*"
+        return 0
+    }
+    bootm() {
+        if [[ $mode == spi ]]; then echo "BOOTM $*"; exit 20; fi
+        return 1
+    }
     source() {
         [[ $1 == mock && "$devtype" == nvme && "$devnum" == 0 && $distro_bootpart == 4 ]] ||
             exit 93
@@ -61,10 +71,19 @@ check() {
         [[ $(grep -c '^SPI-BOOT skip dhcp$' <<< "$output") == 3 ]]
         ! grep -q '^FLOW dhcp$' <<< "$output"
     fi
+    if [[ "$1" == spi ]]; then
+        # SPI 系统兜底必须排在 12 次 bootflow 扫描与 fnOS 兜底之后
+        grep -qx 'SPI-FB SPI system fallback' <<< "$output" || exit 1
+        grep -qx 'SF probe' <<< "$output" || exit 1
+        grep -qx 'BOOTM 0x10000000' <<< "$output" || exit 1
+        [ "$(grep -n '^FLOW ' <<< "$output" | tail -1 | cut -d: -f1)" \
+          -lt "$(grep -n '^SPI-FB SPI system fallback$' <<< "$output" | head -1 | cut -d: -f1)" ] || exit 1
+    fi
 }
 check usb 17 1
 check nosystem 1 12
 check fnos 18 12
 check repeat 19 13
 check skip_dhcp 1 9
-echo 'PASS: strict order; handoff stops scanning; three failed rounds trigger fallback; retry cycles continue; DHCP opt-out'
+check spi 20 12
+echo 'PASS: strict order; handoff stops scanning; three failed rounds trigger fallback; retry cycles continue; DHCP opt-out; SPI system fallback last'

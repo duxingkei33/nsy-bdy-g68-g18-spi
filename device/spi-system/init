@@ -1,0 +1,57 @@
+#!/bin/sh
+# =============================================================================
+#  NSY G68-PLUS / RK3568 —— SPI 兜底最小系统 /init
+#
+#  这个 initramfs 只在 U-Boot 扫不到任何可启动系统（USB/eMMC/NVMe/DHCP 全部失败）
+#  时才会被引导，作用是：给一块裸板一个能用的 shell + 能挂 U 盘/NVMe 读文件，
+#  后续安装器 / 网页后台都构建在这一层之上。
+# =============================================================================
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+mkdir -p /proc /sys /dev /tmp /mnt /root 2>/dev/null
+
+mount -t proc   proc   /proc 2>/dev/null || true
+mount -t sysfs  sysfs  /sys  2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts 2>/dev/null
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+
+# devtmpfs 未生效时兜底创建关键节点
+[ -c /dev/console ] || mknod /dev/console c 5 1 2>/dev/null || true
+[ -c /dev/null ]    || mknod /dev/null    c 1 3 2>/dev/null || true
+
+echo
+echo "=========================================================="
+echo "  NSY G68-PLUS minimal initramfs  (SPI flash fallback)"
+echo "=========================================================="
+uname -srm
+echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+echo
+echo "--- 块设备 ---"
+ls -l /dev/nvme* /dev/sd* /dev/mmcblk* 2>/dev/null || echo "  (暂无；可试 usb reset / pci enum 后重挂)"
+echo "--- 分区 ---"
+cat /proc/partitions 2>/dev/null
+echo
+
+# 自动尝试挂载第一个能找到的分区到 /mnt（只读挂载失败时再尝试读写）
+for d in /dev/sda1 /dev/sda /dev/nvme0n1p1 /dev/mmcblk0p1; do
+    [ -b "$d" ] || continue
+    if mount "$d" /mnt 2>/dev/null; then
+        echo "已挂载 $d -> /mnt"
+        ls /mnt 2>/dev/null | head -20
+        break
+    fi
+done
+
+echo
+echo "提示:  mount /dev/sdX1 /mnt    挂 U 盘"
+echo "       mount /dev/nvme0n1p1 /mnt"
+echo "       cat /proc/partitions     看分区"
+echo "       poweroff -f              关机"
+echo
+
+# 交互 shell，控制台绑定在 /dev/console（UART2 1500000）
+if [ -c /dev/console ]; then
+    exec sh </dev/console >/dev/console 2>&1
+fi
+exec sh

@@ -1,13 +1,20 @@
 name: g68-spi-standalone
 
-# SPI.img 独立构建/发布通道：只编译 U-Boot + 打包 FIT，不跑 eMMC/rootfs 全量编译。
-# 与 build.yml（g68-hybrid-build）完全解耦；标签命名空间 spi-*，不与 g68-hybrid-* 冲突。
-# 手动 Run workflow 默认即发布独立 Release；push 到 SPI 相关路径只构建存档、不发布。
+# SPI 引导 + 兜底最小系统 构建/发布通道。
+#   1) uboot  job: 只编译 U-Boot + 打包 FIT → 32MiB 烧录镜像 SPI.img
+#   2) system job: 只编译内核 Image + 自建精简 initramfs → FIT 系统镜像 sys.itb（.itb == FIT）
+#   3) pack   job: 合并 0x200000 处的系统 ITB → SPI-full.img（整机 32MiB）
+# 两个编译 job 互相独立、可并行；pack 只做文件拼接与校验。
+#
+# 启动顺序（用户 2026-12-24 确认 A 方案）：
+#   SPL(SPI 0x8000) → U-Boot proper(SPI 0x60000) → bootflow 扫描 usb → mmc0 → nvme → dhcp
+#   → 飞牛 fnOS NVMe 兜底 → **SPI 内的最小系统(0x200000) 兜底** → 都没有才 5s 重试
 on:
   push:
     branches: [ main ]
     paths:
       - 'device/uboot/spi/**'
+      - 'device/spi-system/**'
       - 'scripts/verify-uboot.sh'
       - 'scripts/apply-device.sh'
       - 'configs/g68-hybrid.config'
@@ -37,8 +44,11 @@ env:
   ISTOREOS_URL: https://github.com/istoreos/istoreos.git
 
 jobs:
-  spi:
-    name: build + release SPI.img
+  # ==========================================================================
+  #  job 1：U-Boot 编译 → 32MiB SPI.img（0x8000 SPL + 0x60000 FIT）
+  # ==========================================================================
+  uboot:
+    name: build + upload SPI.img (U-Boot, 32MiB)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -90,7 +100,7 @@ jobs:
       - name: 安装编译依赖（容错版）
         run: |
           set -uo pipefail
-          PKGS="build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libelf-dev libncurses-dev libssl-dev python3 rsync swig unzip zlib1g-dev file wget curl ca-certificates ccache time python3-pyelftools python3-setuptools python3-dev libgnutls28-dev device-tree-compiler bc bzip2 patch perl cpio xsltproc"
+          PKGS="build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libelf-dev libncurses-dev libssl-dev python3 rsync swig unzip zlib1g-dev file wget curl ca-certificates ccache time python3-pyelftools python3-setuptools python3-dev libgnutls28-dev device-tree-compiler bc bzip2 patch perl cpio xsltproc fakeroot u-boot-tools"
           apt_ok=0
           for i in 1 2 3 4 5 6; do
             echo "== apt 尝试 $i/6 =="
@@ -156,7 +166,7 @@ jobs:
           cat sha256sums
           ls -lh SPI.img
 
-      - name: 上传 SPI 独立产物
+      - name: 上传 U-Boot SPI 产物
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -177,6 +187,186 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # ==========================================================================
+  #  job 2：最小系统（内核 Image + 精简 initramfs → sys.itb）
+  #    不编 rootfs / 不编任何包；内核只编 Image + dtbs
+  # ==========================================================================
+  system:
+    name: build minimal initramfs system (sys.itb)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解析 iStoreOS 上游 commit
+        id: up
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PINNED: ${{ inputs.upstream_commit }}
+        run: |
+          set -eu
+          C=""
+          if [ "${#PINNED}" = 40 ]; then
+            C="$PINNED"
+            echo "使用手动指定的上游 commit: $C"
+          else
+            for ref in state main; do
+              content=$(gh api "repos/$GITHUB_REPOSITORY/contents/upstream.lock?ref=$ref" --jq '.content' 2>/dev/null || true)
+              [ -n "$content" ] || continue
+              C=$(printf '%s' "$content" | base64 -d | sed -n 's/^commit=//p' | head -1)
+              [ -n "$C" ] && break
+            done
+            if [ -z "$C" ]; then
+              C=$(git ls-remote "$ISTOREOS_URL" "refs/heads/$ISTOREOS_BRANCH" | awk '{print $1}')
+            fi
+          fi
+          [ "${#C}" = 40 ] || { echo "::error::无法解析 iStoreOS 上游 commit"; exit 1; }
+          echo "commit=$C" >> "$GITHUB_OUTPUT"
+
+      - name: 拉源码并应用设备层
+        env:
+          ISTOREOS_COMMIT: ${{ steps.up.outputs.commit }}
+        run: |
+          set -eu
+          for i in 1 2 3; do
+            rm -rf istoreos
+            if git init -q istoreos &&
+               git -C istoreos fetch --depth 1 "$ISTOREOS_URL" "$ISTOREOS_COMMIT" > /tmp/clone.log 2>&1 &&
+               git -C istoreos checkout -q --detach FETCH_HEAD; then break; fi
+            echo "::warning::克隆 iStoreOS 失败（第 $i 次）"
+            cat /tmp/clone.log || true
+            sleep 20
+          done
+          [ "$(git -C istoreos rev-parse HEAD 2>/dev/null || true)" = "$ISTOREOS_COMMIT" ] || { echo "::error::iStoreOS 克隆失败（3 次）"; exit 1; }
+          git -C istoreos rev-parse HEAD > upstream.commit
+          sh scripts/apply-device.sh istoreos
+          sh scripts/selftest.sh istoreos
+
+      - name: 安装编译依赖（容错版）
+        run: |
+          set -uo pipefail
+          PKGS="build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libelf-dev libncurses-dev libssl-dev python3 rsync swig unzip zlib1g-dev file wget curl ca-certificates ccache time python3-pyelftools python3-setuptools python3-dev libgnutls28-dev device-tree-compiler bc bzip2 patch perl cpio xsltproc fakeroot u-boot-tools"
+          apt_ok=0
+          for i in 1 2 3 4 5 6; do
+            echo "== apt 尝试 $i/6 =="
+            if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update -qq 2>/dev/null; then
+              if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $PKGS 2>/dev/null; then apt_ok=1; break; fi
+            fi
+            sleep 20
+          done
+          if [ "$apt_ok" != "1" ]; then
+            echo "::warning::apt 源不可用，改为校验运行器已有工具"
+          fi
+          missing=""
+          for t in gcc make gawk gettext wget unzip python3 swig rsync bc cpio git file bzip2 perl mkimage; do
+            command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+          done
+          [ -z "$missing" ] || { echo "::error::缺少关键工具:$missing"; exit 1; }
+
+      - name: 更新 feeds
+        run: |
+          cd istoreos
+          ./scripts/feeds update -a >/dev/null
+          sh ../scripts/feed-pin.sh . ../configs/feeds.lock
+          ./scripts/feeds install -a >/dev/null
+          echo "feeds 安装完成"
+
+      - name: 生成最小 config（只选目标设备，不选任何包）
+        run: |
+          set -euo pipefail
+          cd istoreos
+          printf '%s\n' \
+            'CONFIG_TARGET_rockchip=y' \
+            'CONFIG_TARGET_rockchip_armv8=y' \
+            'CONFIG_TARGET_rockchip_armv8_DEVICE_nsy_g68-plus=y' > .config
+          make defconfig
+          grep -q "CONFIG_TARGET_rockchip_armv8_DEVICE_nsy_g68-plus=y" .config || { echo "::error::defconfig 未选中 G68 设备"; exit 1; }
+          echo "最小 config 有效行数: $(grep -c . .config)"
+
+      - name: 打开 initramfs 所需内核选项（INITRD/DEVTMPFS/VFAT/EXFAT）
+        run: |
+          set -euo pipefail
+          python3 device/spi-system/kernel-config-enable.py istoreos
+          grep -cE '^CONFIG_(BLK_DEV_INITRD|DEVTMPFS|VFAT_FS|EXFAT_FS|RD_GZIP)=y' istoreos/target/linux/rockchip/armv8/config-6.6
+
+      - name: 编译内核 Image + dtb（不编 rootfs/包）
+        run: |
+          set -euo pipefail
+          cd istoreos
+          make -j"$(nproc)" tools/install 2>&1 | tail -5
+          make -j"$(nproc)" toolchain/install 2>&1 | tail -10
+          make -j"$(nproc)" target/linux/compile V=s 2>&1 | tee ../kernel-build.log | tail -60
+
+      - name: 组装 initramfs + sys.itb
+        run: |
+          set -euo pipefail
+          bash device/spi-system/build-sys.sh istoreos spi-system
+          cat spi-system/meta.txt
+
+      - name: 校验 sys.itb
+        run: python3 device/spi-system/verify-sys.py spi-system/sys.itb
+
+      - name: 上传系统产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SPI-system-${{ github.run_number }}
+          path: |
+            spi-system/sys.itb
+            spi-system/meta.txt
+            spi-system/sys.its
+            spi-system/mkimage.log
+            kernel-build.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ==========================================================================
+  #  job 3：合并 → SPI-full.img（32MiB）+ 发布
+  # ==========================================================================
+  pack:
+    name: merge SPI-full.img (+release)
+    needs: [uboot, system]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载 U-Boot 产物
+        uses: actions/download-artifact@v4
+        with:
+          name: SPI-standalone-${{ github.run_number }}
+          path: uboot-art
+
+      - name: 下载系统产物
+        uses: actions/download-artifact@v4
+        with:
+          name: SPI-system-${{ github.run_number }}
+          path: sys-art
+
+      - name: 合并为整机 32MiB 镜像
+        run: |
+          set -euo pipefail
+          bash device/spi-system/pack-full.sh uboot-art/SPI.img sys-art/sys.itb SPI-full.img
+          {
+            echo "# SPI-full.img = U-Boot(0x8000/0x60000) + 最小系统 ITB(0x200000)"
+            echo "repo_commit=${GITHUB_SHA}"
+            echo "istoreos_commit=$(cat uboot-art/spi-v2-build/istoreos-commit.txt 2>/dev/null || echo unknown)"
+            sha256sum SPI-full.img sys-art/sys.itb
+          } > sha256sums
+          cat sha256sums
+          ls -lh SPI-full.img sys-art/sys.itb
+
+      - name: 上传整机产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SPI-full-${{ github.run_number }}
+          path: |
+            SPI-full.img
+            sha256sums
+            sys-art/sys.itb
+            sys-art/meta.txt
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: 发布独立 SPI Release
         id: release
         if: ${{ github.ref_name == 'main' && github.event_name == 'workflow_dispatch' && inputs.publish == true }}
@@ -184,37 +374,37 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
-          [ -s SPI.img ] || { echo "::error::SPI.img 缺失，禁止发布"; exit 1; }
+          [ -s SPI-full.img ] || { echo "::error::SPI-full.img 缺失，禁止发布"; exit 1; }
           BASE="spi-$(date +%Y.%m.%d)"
           TAG="$BASE"; n=1
           while gh release view "$TAG" >/dev/null 2>&1; do TAG="$BASE-r$n"; n=$((n+1)); done
-          SHA=$(sha256sum SPI.img | awk '{print $1}')
+          SHA=$(sha256sum SPI-full.img | awk '{print $1}')
           {
-            echo "## NSY / BDY G68-Plus · G18 Pro —— SPI 引导镜像 SPI.img（独立构建）"
+            echo "## NSY / BDY G68-Plus · G18 Pro —— SPI 引导 + 兜底最小系统 SPI-full.img"
             echo ""
-            echo "本 Release 由 g68-spi-standalone 独立产出，不依赖 hybrid / full 全量固件构建。"
+            echo "本 Release 由 g68-spi-standalone 产出：U-Boot 引导镜像 + 精简 initramfs 系统（FIT .itb）。"
             echo ""
             echo "- 仓库提交: ${GITHUB_SHA}"
-            echo "- iStoreOS 上游: $(cat upstream.commit)"
-            echo "- SPI.img SHA-256: ${SHA}"
-            echo "- 容量: 整片 32 MiB，从地址 0x0 写入 RKDevTool 的 System 行"
+            echo "- iStoreOS 上游: $(cat uboot-art/spi-v2-build/istoreos-commit.txt 2>/dev/null || echo unknown)"
+            echo "- SPI-full.img SHA-256: ${SHA}"
+            echo "- 布局: 0x8000 SPL / 0x60000 U-Boot FIT / 0x200000 系统 ITB / 其余 0xFF（32 MiB）"
             echo ""
-            echo "### 启动链与守卫"
+            echo "### 启动顺序（兜底策略）"
             echo ""
-            echo "- SPL 位于 0x8000（RKNS），U-Boot proper 的 FIT 位于 0x60000。"
-            echo "- 冷启 SPL 直接从 SPI FIT 加载 proper（spl-boot-order 仅 SPI），无 eMMC 的 SPI + NVMe 机器也能自行引导。"
-            echo "- 已通过产物级守卫：长按 Reset 进 MaskROM 符号链、按键链/引导链不退化、DTS 节点与 spl-boot-order 断言。"
+            echo "1. SPL 从 SPI 读 U-Boot proper（0x60000，唯一引导通道）"
+            echo "2. proper 扫描 usb → mmc0 → nvme → dhcp（3 轮）"
+            echo "3. 飞牛 fnOS NVMe 兜底（boot.scr / vmlinuz / fnEnv.txt）"
+            echo "4. **SPI 内的最小系统（0x200000）兜底** — 只有前面全部失败才触发"
+            echo "5. 都没有才 5s 重试"
             echo ""
-            echo "### 刷写与恢复"
+            echo "### 刷写"
             echo ""
-            echo "1. RKDevTool 的 Boot 框先载入 rk356x_spl_loader_v1.21.113.bin 并点下载，之后才能选存储/擦除。"
-            echo "2. 切到 SPINOR，先 dd if=/dev/mtd0 备份原 SPI，再擦除并写入 SPI.img（勾选强制按地址写，地址 0x0）。"
-            echo "3. 本构建按既定决定不设 eMMC 回退；SPI FIT 损坏时长按 Reset 进 MaskROM 重刷。"
-            echo "4. 首次冷启请接 TTL（UART2 1500000 8-N-1），确认打印 Trying to boot from SPI。"
-            echo ""
-            echo "> 边界：冷启从 SPI FIT 加载 proper 目前为源码/构建守卫层确认，真机 TTL 日志仍需刷入后验证。"
+            echo "1. RKDevTool 的 Boot 框先载入 rk356x_spl_loader_v1.21.113.bin 并下载。"
+            echo "2. 切到 SPINOR，先 dd if=/dev/mtd0 备份，再以地址 0x0 写入 SPI-full.img（整片 32MiB）。"
+            echo "3. 首次冷启接 TTL（UART2 1500000 8-N-1）：应看到 Trying to boot from SPI；"
+            echo "   无 U 盘/NVMe 系统时最终落到最小系统 shell。"
           } > notes.md
-          gh release create "$TAG" SPI.img sha256sums --title "SPI.img 独立构建 $TAG" --notes-file notes.md || \
-            gh release upload "$TAG" SPI.img sha256sums --clobber
+          gh release create "$TAG" SPI-full.img sha256sums sys-art/sys.itb --title "SPI-full.img 独立构建 $TAG" --notes-file notes.md || \
+            gh release upload "$TAG" SPI-full.img sha256sums sys-art/sys.itb --clobber
           echo "已发布 $TAG"
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"

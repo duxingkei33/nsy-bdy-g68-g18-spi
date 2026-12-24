@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""在 iStoreOS 的内核 config-6.6 里打开 initramfs 启动所需选项（幂等）。
+
+背景：
+  - iStoreOS 的 target/linux/rockchip/armv8/config-6.6 里写死了
+    `# CONFIG_BLK_DEV_INITRD is not set`（它本身不用 initramfs），必须打开；
+  - generic/config-6.6 里 `# CONFIG_DEVTMPFS is not set`（OpenWrt 用 mdev 的静态
+    /dev），initramfs 需要 devtmpfs 才有 /dev/console；
+  - VFAT/EXFAT/NLS 在 iStoreOS 配置里没有显式 =y，默认会编成模块（=m），
+    而最小系统里不带任何模块 → 必须强制 =y 才能挂 U 盘。
+
+用法: kernel-config-enable.py <istoreos 源码根目录>
+"""
+import re
+import sys
+from pathlib import Path
+
+ENABLE = [
+    "BLK_DEV_INITRD",
+    "RD_GZIP",
+    "RD_LZ4",
+    "DEVTMPFS",
+    "DEVTMPFS_MOUNT",
+    "FAT_FS",
+    "VFAT_FS",
+    "EXFAT_FS",
+    "NLS_CODEPAGE_437",
+    "NLS_UTF8",
+]
+# 这些 RD_* 在 BLK_DEV_INITRD 打开后会变成可见符号，显式关掉以免 oldconfig 交互卡住
+DISABLE = ["RD_BZIP2", "RD_LZMA", "RD_XZ", "RD_LZO", "RD_ZSTD"]
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("用法: kernel-config-enable.py <istoreos 源码根目录>")
+    root = Path(sys.argv[1])
+    generic = root / "target/linux/generic/config-6.6"
+    target = root / "target/linux/rockchip/armv8/config-6.6"
+    for p in (generic, target):
+        if not p.is_file():
+            sys.exit(f"找不到内核配置文件: {p}")
+
+    symbols = set(ENABLE) | set(DISABLE)
+    strip_re = re.compile(r"^(?:# )?(CONFIG_[A-Za-z0-9_]+)(?: is not set|=[ym]|=\".*\")?\s*$")
+
+    # 1) 两个文件里都清掉同名符号的既有定义（=y/=m/# is not set），避免合并冲突
+    for p in (generic, target):
+        out = []
+        removed = []
+        for line in p.read_text(encoding="utf-8").splitlines():
+            m = strip_re.match(line)
+            if m and m.group(1).startswith("CONFIG_"):
+                sym = m.group(1)[len("CONFIG_"):]
+                if sym in symbols:
+                    removed.append(line)
+                    continue
+            out.append(line)
+        p.write_text("\n".join(out) + "\n", encoding="utf-8")
+        if removed:
+            print(f"[kernel-config] {p.name}: 移除 {len(removed)} 条旧定义")
+
+    # 2) 在 target 级 config-6.6 末尾追加显式值（subtarget 配置覆盖 generic）
+    lines = ["", "# --- SPI 兜底最小系统（initramfs）所需内核选项 (device/spi-system) ---"]
+    for sym in ENABLE:
+        lines.append(f"CONFIG_{sym}=y")
+    for sym in DISABLE:
+        lines.append(f"# CONFIG_{sym} is not set")
+    with target.open("a", encoding="utf-8") as fd:
+        fd.write("\n".join(lines) + "\n")
+    print(f"[kernel-config] 已追加: {', '.join(ENABLE)}")
+    print(f"[kernel-config] 已关闭: {', '.join(DISABLE)}")
+
+
+if __name__ == "__main__":
+    main()

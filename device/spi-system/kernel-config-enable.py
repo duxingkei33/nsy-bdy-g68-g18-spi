@@ -22,11 +22,17 @@ ENABLE = [
     "DEVTMPFS",
     "DEVTMPFS_MOUNT",
     "FAT_FS",
+    "MSDOS_FS",
     "VFAT_FS",
+    "FAT_DEFAULT_UTF8",
     "EXFAT_FS",
     "NLS_CODEPAGE_437",
     "NLS_UTF8",
 ]
+# 字符串型符号：kconfig 里没有默认值，不开这一行会在 syncconfig 阶段弹 (NEW) 提示导致构建失败
+STRING_ENABLE = {
+    "EXFAT_DEFAULT_IOCHARSET": "utf8",
+}
 # 这些 RD_* 在 BLK_DEV_INITRD 打开后会变成可见符号，显式关掉以免 oldconfig 交互卡住
 DISABLE = ["RD_BZIP2", "RD_LZMA", "RD_XZ", "RD_LZO", "RD_ZSTD"]
 
@@ -41,7 +47,7 @@ def main():
         if not p.is_file():
             sys.exit(f"找不到内核配置文件: {p}")
 
-    symbols = set(ENABLE) | set(DISABLE)
+    symbols = set(ENABLE) | set(DISABLE) | set(STRING_ENABLE)
     strip_re = re.compile(r"^(?:# )?(CONFIG_[A-Za-z0-9_]+)(?: is not set|=[ym]|=\".*\")?\s*$")
 
     # 1) 两个文件里都清掉同名符号的既有定义（=y/=m/# is not set），避免合并冲突
@@ -64,11 +70,14 @@ def main():
     lines = ["", "# --- SPI 兜底最小系统（initramfs）所需内核选项 (device/spi-system) ---"]
     for sym in ENABLE:
         lines.append(f"CONFIG_{sym}=y")
+    for sym, val in STRING_ENABLE.items():
+        lines.append(f'CONFIG_{sym}="{val}"')
     for sym in DISABLE:
         lines.append(f"# CONFIG_{sym} is not set")
     with target.open("a", encoding="utf-8") as fd:
         fd.write("\n".join(lines) + "\n")
     print(f"[kernel-config] 已追加: {', '.join(ENABLE)}")
+    print(f"[kernel-config] 已追加字符串: {STRING_ENABLE}")
     print(f"[kernel-config] 已关闭: {', '.join(DISABLE)}")
 
 

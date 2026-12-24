@@ -31,10 +31,10 @@ def main():
         sys.exit(f"REJECTED: mkimage -l 失败: {out.stderr.strip()}")
     txt = out.stdout
     need = {
-        "kernel": "Kernel" in txt and "arm64" in txt,
+        "kernel": "Kernel Image" in txt and "Architecture: AArch64" in txt,
         "fdt": "Flat Device Tree" in txt,
-        "ramdisk": "RAMDisk" in txt,
-        "config": "Ramdisk:" in txt,
+        "ramdisk": "RAMDisk Image" in txt,
+        "config": ("Init Ramdisk:" in txt or "Ramdisk:" in txt) and "Kernel:" in txt,
     }
     missing = [k for k, ok in need.items() if not ok]
     if missing:

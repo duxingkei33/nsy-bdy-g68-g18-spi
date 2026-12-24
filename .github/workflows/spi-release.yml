@@ -344,15 +344,19 @@ jobs:
       - name: 合并为整机 32MiB 镜像
         run: |
           set -euo pipefail
-          bash device/spi-system/pack-full.sh uboot-art/SPI.img sys-art/sys.itb SPI-full.img
+          ITB=$(find sys-art -name 'sys.itb' | head -1)
+          [ -n "$ITB" ] || { echo "::error::artifact 里找不到 sys.itb"; find sys-art -maxdepth 4 -type f | head -20; exit 1; }
+          cp -f "$ITB" sys.itb
+          cp -f "$(find sys-art -name 'meta.txt' | head -1)" meta.txt 2>/dev/null || true
+          bash device/spi-system/pack-full.sh uboot-art/SPI.img sys.itb SPI-full.img
           {
             echo "# SPI-full.img = U-Boot(0x8000/0x60000) + 最小系统 ITB(0x200000)"
             echo "repo_commit=${GITHUB_SHA}"
             echo "istoreos_commit=$(cat uboot-art/spi-v2-build/istoreos-commit.txt 2>/dev/null || echo unknown)"
-            sha256sum SPI-full.img sys-art/sys.itb
+            sha256sum SPI-full.img sys.itb
           } > sha256sums
           cat sha256sums
-          ls -lh SPI-full.img sys-art/sys.itb
+          ls -lh SPI-full.img sys.itb
 
       - name: 上传整机产物
         if: always()
@@ -362,8 +366,8 @@ jobs:
           path: |
             SPI-full.img
             sha256sums
-            sys-art/sys.itb
-            sys-art/meta.txt
+            sys.itb
+            meta.txt
           if-no-files-found: warn
           retention-days: 30
 
@@ -404,7 +408,7 @@ jobs:
             echo "3. 首次冷启接 TTL（UART2 1500000 8-N-1）：应看到 Trying to boot from SPI；"
             echo "   无 U 盘/NVMe 系统时最终落到最小系统 shell。"
           } > notes.md
-          gh release create "$TAG" SPI-full.img sha256sums sys-art/sys.itb --title "SPI-full.img 独立构建 $TAG" --notes-file notes.md || \
-            gh release upload "$TAG" SPI-full.img sha256sums sys-art/sys.itb --clobber
+          gh release create "$TAG" SPI-full.img sha256sums sys.itb --title "SPI-full.img 独立构建 $TAG" --notes-file notes.md || \
+            gh release upload "$TAG" SPI-full.img sha256sums sys.itb --clobber
           echo "已发布 $TAG"
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"

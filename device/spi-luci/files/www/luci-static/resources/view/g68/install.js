@@ -12,23 +12,47 @@ function parseJSON(s, dflt) {
 
 return view.extend({
 	disks: [],
+	images: [],
 	status: {},
 	sel: null,
+	urlInput: null,
+	imgSelect: null,
+	diskBox: null,
+	statusBox: null,
 
 	load: function() {
 		return Promise.all([
-			fs.exec(EXEC, [ 'list' ]).then(function(r) { return parseJSON(r.stdout, []); }),
-			fs.exec(EXEC, [ 'status' ]).then(function(r) { return parseJSON(r.stdout, {}); })
+			fs.exec(EXEC, [ 'list' ]).then(function(r) { return parseJSON(r.stdout, []); }).catch(function() { return []; }),
+			fs.exec(EXEC, [ 'status' ]).then(function(r) { return parseJSON(r.stdout, {}); }).catch(function() { return {}; }),
+			fs.exec(EXEC, [ 'images' ]).then(function(r) { return parseJSON(r.stdout, []); }).catch(function() { return []; })
 		]);
 	},
 
 	render: function(data) {
 		this.disks = (data && data[0]) || [];
 		this.status = (data && data[1]) || {};
+		this.images = (data && data[2]) || [];
 		this.sel = null;
 
 		this.diskBox = E('div', {});
 		this.statusBox = E('div', {});
+
+		this.urlInput = E('input', {
+			'type': 'text', 'class': 'cbi-input-text',
+			'style': 'width:60%; min-width:22em',
+			'placeholder': 'http://192.168.1.10/openwrt-24.10-rockchip-armv8.img.gz'
+		});
+
+		this.imgSelect = E('select', { 'class': 'cbi-input-select' });
+		if (!this.images.length) {
+			this.imgSelect.appendChild(E('option', { 'value': '' }, '（没扫到本地镜像，见下方说明）'));
+		}
+		else {
+			this.imgSelect.appendChild(E('option', { 'value': '' }, '— 选一个 —'));
+			this.images.forEach(function(it) {
+				this.imgSelect.appendChild(E('option', { 'value': it.path }, it.path + '  (' + it.size_mb + ' MiB)'));
+			}.bind(this));
+		}
 
 		var out = E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, '系统安装 · G68 应急系统'),
@@ -36,7 +60,7 @@ return view.extend({
 				'把本应急系统装到 U 盘 / NVMe / eMMC，装完 U-Boot 会按 usb → mmc0 → nvme 自动从盘上引导；' +
 				'也可以把现成的 .img（OpenWrt / iStoreOS 类）整盘写进去。'),
 			E('div', { 'class': 'alert-message warning' },
-				'⚠ 安装会整盘擦除所选磁盘，数据不可恢复。必须点「确认擦除」才会真的动盘。'),
+				'⚠ 安装会整盘擦除所选磁盘，数据不可恢复。必须点「确认擦除…」才会真的动盘。'),
 
 			E('h3', {}, '第 1 步 · 选目标磁盘'),
 			this.diskBox,
@@ -45,15 +69,25 @@ return view.extend({
 				'click': ui.createHandlerFn(this, 'handleRefresh')
 			}, '重新扫描磁盘')),
 
-			E('h3', {}, '第 2 步 · 安装'),
+			E('h3', {}, '第 2 步 · 安装本应急系统'),
 			E('p', {},
-				'分区方案：GPT（p1 256MiB /boot + p2 剩余容量 /），ext4 格式化，' +
-				'内核与 dtb 从 SPI flash 的 FIT 里按偏移取（带 sha256 校验），写 fstab + extlinux.conf。' +
-				'SPI 里的系统不动，留作兜底。'),
+				'GPT 分区（p1 256 MiB /boot + p2 剩余容量 /），ext4，内核与 dtb 从 SPI flash 的 FIT 里按偏移取；' +
+				'写 fstab + extlinux.conf。SPI 里的系统不动，留作兜底。'),
 			E('p', {}, E('button', {
 				'class': 'cbi-button cbi-button-action important',
 				'click': ui.createHandlerFn(this, 'handleInstall')
 			}, '安装到选中磁盘…')),
+
+			E('h3', {}, '或者 · 写入现成系统镜像'),
+			E('div', { 'class': 'cbi-map-descr' },
+				'整盘 dd 写进去（不做分区/格式化/引导配置，镜像本身得自带引导）。' +
+				'可以用 URL 在线下（仅 http，板子没有 TLS 库），也可以先把镜像拷到 U 盘/本地再选。'),
+			E('p', {}, [ E('label', {}, '镜像 URL：'), this.urlInput ]),
+			E('p', {}, [ E('label', {}, '或本地文件：'), this.imgSelect ]),
+			E('p', {}, E('button', {
+				'class': 'cbi-button cbi-button-action',
+				'click': ui.createHandlerFn(this, 'handleImage')
+			}, '把镜像写到选中磁盘…')),
 
 			E('h3', {}, '进度 / 日志'),
 			this.statusBox
@@ -100,13 +134,33 @@ return view.extend({
 		while (box.firstChild)
 			box.removeChild(box.firstChild);
 
-		var line = st.running ? ('正在安装: ' + (st.progress || '…'))
-			: (st.exit && st.exit !== '0' && st.exit !== '-' ? ('上次失败，退出码 ' + st.exit) : (st.exit === '0' ? '完成' : '空闲'));
+		var pct = Math.max(0, Math.min(100, parseInt(st.percent || '0', 10) || 0));
+		var line = st.running ? ('正在执行: ' + (st.progress || '…') + '（' + pct + '%）')
+			: (st.exit && st.exit !== '0' && st.exit !== '-' ? ('上次失败，退出码 ' + st.exit)
+				: (st.exit === '0' ? '上次执行：完成' : '空闲'));
 
 		box.appendChild(E('p', {}, line));
+		box.appendChild(E('div', {
+			'style': 'height:14px; background:#ddd; border-radius:7px; overflow:hidden; margin:.4em 0'
+		}, [
+			E('div', {
+				'style': 'height:100%; width:' + pct + '%; background:' +
+					(st.running ? '#2f7ed8' : (st.exit === '0' ? '#3fa34d' : (st.exit && st.exit !== '-' ? '#c0392b' : '#999'))) +
+					'; transition:width .3s'
+			})
+		]));
 		box.appendChild(E('pre', {
 			'style': 'max-height:22em; overflow:auto; padding:.6em; background:#111; color:#ddd; font-size:12px'
 		}, st.log_tail || '(暂无日志)'));
+
+		if (!st.running && st.exit === '0') {
+			box.appendChild(E('p', {}, [
+				E('button', {
+					'class': 'cbi-button cbi-button-action important',
+					'click': ui.createHandlerFn(this, 'handleReboot')
+				}, '重启进入新系统')
+			]));
+		}
 	},
 
 	pollStatus: function() {
@@ -158,12 +212,75 @@ return view.extend({
 
 	startInstall: function(dev) {
 		var self = this;
-		ui.addNotification(null, E('p', {}, '已开始安装 /dev/' + dev + '，进度看下面日志'), 'info');
-		return fs.exec(EXEC, [ 'install', dev, '--bg' ]).then(function(r) {
+		ui.addNotification(null, E('p', {}, '已开始安装 /dev/' + dev + '，进度看下面'), 'info');
+		return fs.exec(EXEC, [ 'install', dev, '--bg' ]).then(function() {
 			return self.pollStatus();
 		}).catch(function(e) {
 			ui.addNotification(null, E('p', {}, '启动安装失败: ' + (e && e.message ? e.message : e)), 'error');
 		});
+	},
+
+	handleImage: function() {
+		var self = this, dev = this.sel;
+		if (!dev) {
+			ui.addNotification(null, E('p', {}, '先在第 1 步选一块目标磁盘'), 'warning');
+			return Promise.resolve();
+		}
+		var url = (this.urlInput && this.urlInput.value || '').trim();
+		var local = (this.imgSelect && this.imgSelect.value || '').trim();
+		var src = url || local;
+		if (!src) {
+			ui.addNotification(null, E('p', {}, '镜像来源没填：写个 http:// 地址，或选一个本地镜像文件'), 'warning');
+			return Promise.resolve();
+		}
+
+		return ui.showModal('确认整盘写入 /dev/' + dev, [
+			E('p', {}, '下面把镜像整盘 dd 到 /dev/' + dev + '，该盘所有数据/分区表都会被覆盖。'),
+			E('p', {}, [ E('strong', {}, '镜像来源：'), E('code', {}, src) ]),
+			E('p', { 'class': 'cbi-map-descr' },
+				'写入完成后按镜像自带的引导方式启动；若该镜像没有 U-Boot 可识别的引导配置，' +
+				'就要靠它自己的内核/引导（extlinux.conf / boot.scr）—— 写完后点「重启进入新系统」试。'),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, '返回（不做任何改动）'),
+				' ',
+				E('button', {
+					'class': 'btn cbi-button-negative',
+					'click': ui.createHandlerFn(self, function() {
+						ui.hideModal();
+						return self.startImage(src, dev);
+					})
+				}, '确认整盘写入')
+			])
+		]);
+	},
+
+	startImage: function(src, dev) {
+		var self = this;
+		ui.addNotification(null, E('p', {}, '已开始写镜像到 /dev/' + dev), 'info');
+		return fs.exec(EXEC, [ 'image', src, dev, '--bg' ]).then(function() {
+			return self.pollStatus();
+		}).catch(function(e) {
+			ui.addNotification(null, E('p', {}, '启动写镜像失败: ' + (e && e.message ? e.message : e)), 'error');
+		});
+	},
+
+	handleReboot: function() {
+		return ui.showModal('重启', [
+			E('p', {}, '确认重启？重启后 SPI 里的应急系统仍然在，U-Boot 会先试 U 盘 / eMMC / NVMe。'),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, '先不重启'),
+				' ',
+				E('button', {
+					'class': 'btn cbi-button-action important',
+					'click': ui.createHandlerFn(this, function() {
+						ui.hideModal();
+						return fs.exec('/sbin/reboot', []).catch(function(e) {
+							ui.addNotification(null, E('p', {}, '重启失败: ' + (e && e.message ? e.message : e)), 'error');
+						});
+					})
+				}, '确认重启')
+			])
+		]);
 	},
 
 	handleSaveApply: null,

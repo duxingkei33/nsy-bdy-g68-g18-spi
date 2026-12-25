@@ -7,12 +7,12 @@
 #     · 串口：  g68-installer.sh        TTL UART2 1500000 8-N-1
 #
 #  流程照 Armbian installer（detect → plan → confirm → install）：
-#     选盘 → 手输盘名确认擦除 → GPT(boot 256MiB + root 剩余) → mkfs.ext4
+#     点选磁盘 → 点选「确认擦除」(默认光标在返回) → GPT(boot 256MiB + root 剩余) → mke2fs
 #     → 从 SPI flash 里的 FIT 取内核/dtb（sha256 校验）→ 拷当前 rootfs
-#     → 写 /etc/fstab + /extlinux/extlinux.conf → sync → 重启
+#     → 写 /etc/fstab + /boot/extlinux/extlinux.conf → sync → 重启
 #  装完**不动 SPI、不写 bootloader**：U-Boot bootstd 扫 usb→mmc0→nvme 时自己引导。
 #
-#  ⚠ 安装会整盘擦除目标盘。只在应急系统里这样干，所以所有危险动作都要手输确认。
+#  ⚠ 安装会整盘擦除目标盘。所有危险动作都要点一次「确认擦除」才会执行，默认项是取消。
 # =============================================================================
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export TERM="${TERM:-xterm-256color}"
@@ -31,6 +31,16 @@ confirm() { $DLG --title "$1" --yesno "$2" 16 76; }
 input()   { $DLG --title "$1" --inputbox "$2" 14 76 "$3"; }
 busy()    { $DLG --title "安装中" --infobox "$1" 8 68; }
 
+# 点击式确认：菜单里两项「返回」/「确认擦除」，光标默认停在「返回」，
+# 必须用鼠标（或方向键+回车）点到确认那行才会真动盘 —— 不用手输盘名。
+confirm_wipe_click() {   # side effect: <盘名> <说明文本>
+    _pick="$1"; _note="$2"
+    _ch=$( $DLG --title "确认擦除 · /dev/$_pick" --menu "$_note" 0 0 0 \
+        "cancel" "返回（不做任何改动）" \
+        "wipe"   "❗ 确认擦除整个 /dev/$_pick 并按下述方案写入" ) || return 1
+    [ "$_ch" = "wipe" ]
+}
+
 # ---------------------------------------------------------------------------
 #  块设备枚举（只认 sd* / nvme*n* / mmcblk*，与 Armbian detect 口径一致）
 # ---------------------------------------------------------------------------
@@ -41,10 +51,17 @@ disk_desc() {
     model=$(tr -s ' \n' '  ' < "/sys/block/$n/device/model" 2>/dev/null)
     [ -n "$model" ] || model="未知型号"
     np=0
+    parts=""
     for p in /sys/block/"$n"/"$n"p* /sys/block/"$n"/"$n"[0-9]*; do
-        [ -d "$p" ] && np=$((np + 1))
+        [ -d "$p" ] || continue
+        np=$((np + 1))
+        pn=${p##*/}
+        psz=$(cat "$p/size" 2>/dev/null || echo 0)
+        pgb=$(awk -v s="$psz" 'BEGIN { if (s/2048 >= 1024) printf "%.0fG", s/2097152; else printf "%.0fM", s/2048 }')
+        pfst=$(blkid "/dev/$pn" 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')
+        parts="$parts ${pn}(${pgb},${pfst:-未知})"
     done
-    if [ "$np" = 0 ]; then tbl="空盘/无分区表"; else tbl="$np 个分区"; fi
+    if [ "$np" = 0 ]; then tbl="空盘/无分区表"; else tbl="$np 个分区:$parts"; fi
     echo "${gib} GiB · ${model} · ${tbl}"
 }
 
@@ -217,20 +234,19 @@ install_wizard() {
     [ -n "$pick" ] || return 0
     dev="/dev/$pick"
 
-    # ---- confirm（照 Armbian：必须手输盘名，防手滑）----
-    typed=$( $DLG --title "第 2 步 · 确认擦除" --inputbox \
-"⚠ \Z1以下操作会整盘擦除\Z0，数据不可恢复：
+    # ---- confirm（纯鼠标点击，不用手输盘名）----
+    if ! confirm_wipe_click "$pick" "\
+⚠ \\Z1以下操作会整盘擦除 /dev/$pick\\Z0，数据不可恢复。
 
     目标盘:  /dev/$pick
-    规格:    $(disk_desc "$pick")
+    扫描到:  $(disk_desc "$pick")
 
 分区方案（GPT）:
     p1  256 MiB   ext4   /boot   extlinux.conf + Image + dtb
     p2  剩余全部  ext4   /      应急系统 rootfs
 
-请手输磁盘名确认（比如 $pick ）：" 20 76 ) || return 0
-    if [ "$typed" != "$pick" ]; then
-        info "已取消" "磁盘名不一致，未做任何改动。"
+（默认光标停在「返回」，点上面那行才会真擦）"; then
+        info "已取消" "未做任何改动。"
         return 0
     fi
 
@@ -341,7 +357,20 @@ SPI 里的这套系统不动，留作兜底。" 22 78
 image_wizard() {
     pick=$( menu_disks "写入现成系统镜像 · 选择目标磁盘" "整盘会被镜像覆盖（包含镜像自带的分区表）" ) || return 0
     [ -n "$pick" ] || return 0
-    src=$( $DLG --title "镜像来源" --inputbox \
+    # 镜像来源：能扫描到本地镜像就点选（/mnt 下），否则再手输 URL
+    set --
+    for f in /mnt/*.img /mnt/*.img.gz /mnt/*.img.xz /mnt/*.gz; do
+        [ -f "$f" ] || continue
+        set -- "$@" "$f" "$(du -h "$f" 2>/dev/null | cut -f1)  $f"
+    done
+    if [ $# -gt 0 ]; then
+        set -- "$@" "url" "手动输入 http(s):// 地址"
+        src=$( $DLG --title "镜像来源" --menu "点选一个本地镜像（/mnt 里扫到的），或选手动输入" 0 0 0 "$@" ) || return 0
+        if [ "$src" = "url" ]; then
+            src=$( $DLG --title "镜像地址" --inputbox "输入 .img / .img.gz 的 http(s) 地址:" 10 78 "http://" ) || return 0
+        fi
+    else
+        src=$( $DLG --title "镜像来源" --inputbox \
 "输入 .img / .img.gz 的地址，两种都行：
 
     http(s)://.../iStoreOS-rk3568-xxx.img.gz
@@ -349,12 +378,19 @@ image_wizard() {
 
 注意：只适用于**自带 U-Boot extlinux 引导**的 Rockchip 镜像；
       写完若 U-Boot 扫不到 extlinux.conf，就得用厂商的烧写流程。" 18 78 \
-        "http://" ) || return 0
+            "http://" ) || return 0
+    fi
     [ -n "$src" ] || return 0
 
-    typed=$( $DLG --title "确认擦除" --inputbox \
-"⚠ \Z1/dev/$pick 会被镜像整盘覆盖\Z0。\n\n来源: $src\n\n请输入磁盘名确认：" 14 74 ) || return 0
-    [ "$typed" = "$pick" ] || { info "已取消" "磁盘名不一致，未做任何改动。"; return 0; }
+    if ! confirm_wipe_click "$pick" "\
+⚠ \\Z1/dev/$pick 会被镜像整盘覆盖\\Z0。
+
+来源:  $src
+扫描到: $(disk_desc "$pick")
+
+（默认光标停在「返回」，点下面那行才会开始写盘）"; then
+        info "已取消" "未做任何改动。"; return 0
+    fi
 
     dev="/dev/$pick"
     busy "正在写入 /dev/$pick（可能需要几分钟）..."

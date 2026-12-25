@@ -47,7 +47,7 @@ VFAT/EXFAT/DEVTMPFS/INITRD/USB_UAS 由 `kernel-config-enable.py` 在 CI 里补�
 安装向导（照 Armbian installer 的 detect → plan → confirm → install）：
 
 1. 列出 `/sys/block` 里的 NVMe / U 盘 / eMMC（型号+容量+现有分区数）
-2. 选盘 → **手输盘名确认擦除**（防手滑）
+2. 选盘（列出扫描到的磁盘 + 每个分区的大小/文件系统）→ **点选「确认擦除」**（默认光标停在「返回」，防手滑）
 3. GPT：p1 `256MiB` boot + p2 剩余 root，分区 UUID 随机生成（免得两块盘撞 PARTUUID）
 4. `mke2fs` 两个分区 → 挂 `/mnt/g68-target`
 5. 内核与 dtb **从 SPI flash 的 FIT 里按偏移切出来**（`/etc/g68-fit.env` 记录偏移+

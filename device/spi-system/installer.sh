@@ -219,6 +219,81 @@ step() {    # step <标题> <命令...>
 }
 
 # ---------------------------------------------------------------------------
+#  核心安装流程（无对话框；安装向导和 g68-install CLI 共用）
+#    install_core <盘名> <boot_uuid> <root_uuid>
+#    返回 0 成功；非 0：11 sfdisk / 12 分区节点 / 13 mkfs / 14 挂载
+#                  15 拷 rootfs / 20 写内核(install_kernel 的码) / 21-22 校验产物
+#    失败细节都写进 $LOG，进度写 "PROGRESS n/6 xxx" 供 CLI/LuCI 轮询
+# ---------------------------------------------------------------------------
+progress() { echo "PROGRESS $1" >> "$LOG"; }
+
+install_core() {
+    _pick="$1"; _buuid="$2"; _ruuid="$3"
+    _dev="/dev/$_pick"
+    _p1=$(part_dev "$_pick" 1); _p2=$(part_dev "$_pick" 2)
+    log "install_core target=$_dev p1=$_p1 p2=$_p2 boot_uuid=$_buuid root_uuid=$_ruuid"
+
+    progress "1/6 partition"
+    printf 'label: gpt\nsize=%s, type=linux, name=boot, uuid=%s\nsize=+, type=linux, name=root, uuid=%s\n' \
+        "$BOOTPARTSZ" "$_buuid" "$_ruuid" > /tmp/g68-sfdisk.plan
+    if ! sfdisk --wipe always --wipe-partitions always "$_dev" < /tmp/g68-sfdisk.plan >>"$LOG" 2>&1; then
+        log "sfdisk 失败"; return 11
+    fi
+    wait_block "$_p1" || { log "分区 $_p1 没出现"; return 12; }
+    wait_block "$_p2" || { log "分区 $_p2 没出现"; return 12; }
+
+    progress "2/6 mkfs"
+    mke2fs -F -q -L boot "$_p1" >>"$LOG" 2>&1 || { log "mke2fs $_p1 失败"; return 13; }
+    mke2fs -F -q -L g68root "$_p2" >>"$LOG" 2>&1 || { log "mke2fs $_p2 失败"; return 13; }
+
+    progress "3/6 mount"
+    mkdir -p "$TGT"
+    mount -t ext4 "$_p2" "$TGT" >>"$LOG" 2>&1 || { log "挂 $_p2 失败"; return 14; }
+    mkdir -p "$TGT/boot"
+    mount -t ext4 "$_p1" "$TGT/boot" >>"$LOG" 2>&1 || { log "挂 $_p1 失败"; return 14; }
+
+    progress "4/6 copy-rootfs"
+    for d in bin sbin usr lib etc root var home opt srv media init; do
+        [ -e "/$d" ] || continue
+        cp -a "/$d" "$TGT/" >>"$LOG" 2>&1 || { log "拷 /$d 失败"; return 15; }
+    done
+    mkdir -p "$TGT/proc" "$TGT/sys" "$TGT/dev" "$TGT/tmp" "$TGT/mnt" "$TGT/run"
+
+    progress "5/6 kernel"
+    install_kernel "$TGT/boot"; _krc=$?
+    [ "$_krc" = 0 ] || { log "install_kernel 失败 rc=$_krc"; return 20; }
+
+    progress "6/6 bootloader-config"
+    {
+        echo "PARTUUID=$_ruuid  /       ext4  defaults,noatime  0 1"
+        echo "PARTUUID=$_buuid  /boot   ext4  defaults,noatime  0 2"
+    } > "$TGT/etc/fstab"
+
+    mkdir -p "$TGT/boot/extlinux"
+    {
+        echo "# G68 应急系统 · 由安装向导生成"
+        echo "DEFAULT g68"
+        echo "TIMEOUT 30"
+        echo "PROMPT 0"
+        echo
+        echo "LABEL g68"
+        echo "    KERNEL /boot/Image"
+        echo "    FDT /boot/${FDT_NAME:-rk3568-nsy-g68-plus.dtb}"
+        echo "    APPEND root=PARTUUID=$_ruuid rootwait rw console=ttyS2,1500000n8 init=/init"
+    } > "$TGT/boot/extlinux/extlinux.conf"
+
+    [ -s "$TGT/boot/boot/Image" ] || { log "目标盘上没有写出 Image"; return 21; }
+    [ -s "$TGT/boot/extlinux/extlinux.conf" ] || { log "目标盘上没有写出 extlinux.conf"; return 22; }
+    IMG_SZ=$(wc -c < "$TGT/boot/boot/Image" 2>/dev/null || echo 0)
+
+    sync
+    umount "$TGT/boot" >>"$LOG" 2>&1 || true
+    umount "$TGT" >>"$LOG" 2>&1 || true
+    progress "done"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 #  主功能：把应急系统装到目标盘
 # ---------------------------------------------------------------------------
 install_wizard() {
@@ -259,77 +334,20 @@ install_wizard() {
     boot_uuid=$(newuuid)
     log "install target=$dev p1=$p1 p2=$p2 root_uuid=$root_uuid boot_uuid=$boot_uuid"
 
-    # ---- plan + partition（GPT：boot 256MiB + root 剩余）----
-    printf 'label: gpt\nsize=%s, type=linux, name=boot, uuid=%s\nsize=+, type=linux, name=root, uuid=%s\n' \
-        "$BOOTPARTSZ" "$boot_uuid" "$root_uuid" > /tmp/g68-sfdisk.plan
-    if ! sfdisk --wipe always --wipe-partitions always "$dev" < /tmp/g68-sfdisk.plan >>"$LOG" 2>&1; then
-        $DLG --title "失败 · 分区" --msgbox "sfdisk 分区失败：\n\n$(tail -n 12 "$LOG")" 24 78
+    # ---- plan + partition + mkfs + 拷 rootfs + 内核/dtb + fstab + extlinux ----
+    #      全在 install_core 里（和 g68-install CLI 共用同一套逻辑）
+    install_core "$pick" "$boot_uuid" "$root_uuid"
+    _rc=$?
+    if [ "$_rc" != 0 ]; then
+        umount "$TGT/boot" >>"$LOG" 2>&1 || true
+        umount "$TGT" >>"$LOG" 2>&1 || true
+        _why=""
+        [ "$_rc" = 20 ] && _why="\n\n$(kernel_err_text "$_rc")"
+        $DLG --title "失败（码 $_rc）" --msgbox "安装失败$_why\n\n日志尾部:\n$(tail -n 14 "$LOG" 2>/dev/null)" 24 80
         return 1
     fi
 
-    wait_block "$p1" || { info "失败" "分区 $p1 没出现（内核没认到新分区表）。"; return 1; }
-    wait_block "$p2" || { info "失败" "分区 $p2 没出现。"; return 1; }
-
-    # ---- 格式化 ----
-    busy "格式化 $p1 ($BOOTPARTSZ) ..."
-    step "格式化 boot" mke2fs -F -q -L boot "$p1" || return 1
-    busy "格式化 $p2 (root) ..."
-    step "格式化 root" mke2fs -F -q -L g68root "$p2" || return 1
-
-    # ---- 挂载 ----
-    mkdir -p "$TGT"
-    step "挂载 root" mount -t ext4 "$p2" "$TGT" || return 1
-    mkdir -p "$TGT/boot"
-    step "挂载 boot" mount -t ext4 "$p1" "$TGT/boot" || return 1
-
-    # ---- 拷 rootfs（当前 RAM 里的系统就是模板）----
-    for d in bin sbin usr lib etc root var home opt srv media init; do
-        [ -e "/$d" ] || continue
-        busy "拷贝 rootfs: /$d ..."
-        if ! cp -a "/$d" "$TGT/" >>"$LOG" 2>&1; then
-            $DLG --title "失败 · 拷贝 rootfs" --msgbox "拷贝 /$d 失败：\n\n$(tail -n 12 "$LOG")" 24 78
-            return 1
-        fi
-    done
-    mkdir -p "$TGT/proc" "$TGT/sys" "$TGT/dev" "$TGT/tmp" "$TGT/mnt" "$TGT/run"
-
-    # ---- 内核 + dtb（从 SPI FIT 里取）----
-    busy "从 SPI 取出内核与 dtb ..."
-    install_kernel "$TGT/boot"
-    krc=$?
-    if [ "$krc" != 0 ]; then
-        $DLG --title "失败 · 内核" --msgbox "内核写入失败：\n\n$(kernel_err_text "$krc")\n\n日志尾部:\n$(tail -n 8 "$LOG")" 24 78
-        return 1
-    fi
-
-    # ---- fstab ----
-    {
-        echo "PARTUUID=$root_uuid  /       ext4  defaults,noatime  0 1"
-        echo "PARTUUID=$boot_uuid  /boot   ext4  defaults,noatime  0 2"
-    } > "$TGT/etc/fstab"
-
-    # ---- extlinux.conf（U-Boot bootstd extlinux bootmeth 直接读它）----
-    mkdir -p "$TGT/boot/extlinux"
-    {
-        echo "# G68 应急系统 · 由安装向导生成"
-        echo "DEFAULT g68"
-        echo "TIMEOUT 30"
-        echo "PROMPT 0"
-        echo
-        echo "LABEL g68"
-        echo "    KERNEL /boot/Image"
-        echo "    FDT /boot/${FDT_NAME:-rk3568-nsy-g68-plus.dtb}"
-        echo "    APPEND root=PARTUUID=$root_uuid rootwait rw console=ttyS2,1500000n8 init=/init"
-    } > "$TGT/boot/extlinux/extlinux.conf"
-
-    [ -s "$TGT/boot/boot/Image" ] || { info "失败" "目标盘上没有写出 Image。"; return 1; }
-    [ -s "$TGT/boot/extlinux/extlinux.conf" ] || { info "失败" "目标盘上没有写出 extlinux.conf。"; return 1; }
-
-    sync
-    umount "$TGT/boot" >>"$LOG" 2>&1 || true
-    umount "$TGT" >>"$LOG" 2>&1 || true
-
-    img_sz=$(wc -c < "$TGT/boot/boot/Image" 2>/dev/null || echo 0)
+    img_sz="${IMG_SZ:-0}"
     $DLG --title "安装完成" --msgbox "\
 \Z2安装成功\Z0  ——  /dev/$pick 现在可以从 U-Boot 直接引导了。
 

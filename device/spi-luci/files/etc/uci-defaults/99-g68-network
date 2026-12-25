@@ -1,15 +1,21 @@
 #!/bin/sh
-# 首次启动：把网口名字自适应写进 /etc/config/network（rk3568 上一般就是 eth0）
-IF=""
-for n in /sys/class/net/*; do
-	n="${n##*/}"
-	[ "$n" = "lo" ] && continue
-	IF="$n"; break
+# 首次启动：把所有物理网口都写成 proto dhcp 的接口（eth0 → lan，eth1 → lan2，…）
+# 板子上 RTL8367S 交换芯片无驱动走默认 VLAN，两个 CPU 口 eth0/eth1 都要试 DHCP。
+i=0
+for d in /sys/class/net/*; do
+	n="${d##*/}"
+	case "$n" in lo|sit0|ip6tnl0) continue ;; esac
+	i=$((i + 1))
+	if [ "$i" = 1 ]; then
+		sec=lan
+	else
+		sec="lan$i"
+	fi
+	uci -q set network.$sec=interface
+	uci -q set network.$sec.device="$n"
+	uci -q set network.$sec.proto='dhcp'
+	uci -q set network.$sec.hostname='g68rescue'
 done
-[ -n "$IF" ] || exit 0
-uci -q set network.lan=interface
-uci -q set network.lan.device="$IF"
-uci -q set network.lan.proto='dhcp'
-uci -q set network.lan.hostname='g68rescue'
+[ "$i" -gt 0 ] || exit 0
 uci -q commit network
 exit 0

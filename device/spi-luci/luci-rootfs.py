@@ -31,6 +31,8 @@ SEEDS = [
     "luci-app-ttyd", "ttyd",
     # 分区/格式化工具（安装器用）
     "e2fsprogs", "sfdisk", "blkid", "lsblk", "fdisk",
+    # 网线直连笔记本时自己当 DHCP 服务器（g68-fallback 起它）
+    "dnsmasq",
 ]
 
 # 这些依赖由我们自己内核内建 / 不需要打包

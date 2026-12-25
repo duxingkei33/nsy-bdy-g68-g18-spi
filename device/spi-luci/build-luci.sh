@@ -41,6 +41,14 @@ ROOTFS="$out/luci-rootfs/rootfs"
 [ -x "$ROOTFS/usr/bin/ttyd" ] || die "rootfs 里没有 ttyd"
 [ -f "$ROOTFS/www/cgi-bin/luci" ] || die "rootfs 里没有 LuCI cgi"
 
+# ---------- 2b) 安装器：复用 A 方案同一份 installer.sh + g68-install CLI ----------
+mkdir -p "$ROOTFS/usr/local/bin" "$ROOTFS/usr/sbin" "$ROOTFS/mnt/g68-target"
+install -m 0755 "$here/../spi-system/installer.sh" "$ROOTFS/usr/local/bin/g68-installer.sh"
+ln -sf /usr/local/bin/g68-installer.sh "$ROOTFS/usr/local/bin/g68-installer"
+[ -f "$ROOTFS/usr/sbin/g68-install" ] || die "rootfs 里缺 /usr/sbin/g68-install"
+chmod 755 "$ROOTFS/usr/sbin/g68-install"
+[ -x "$ROOTFS/usr/sbin/dnsmasq" ] || die "rootfs 里缺 dnsmasq（luci-rootfs.py 的 SEEDS 要含 dnsmasq）"
+
 # 版本标记 + 口令提示（串口 banner / 登录提示都用它）
 {
     echo "build=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -50,12 +58,29 @@ ROOTFS="$out/luci-rootfs/rootfs"
 printf '%s\n' "${G68_ROOT_PASS:-g68rescue}" > "$ROOTFS/etc/g68-pass"
 chmod 600 "$ROOTFS/etc/g68-pass"
 
-# ---------- 3) 打 cpio.gz ----------
-( cd "$ROOTFS" && find . -print0 | sort -z | cpio --null -o -H newc --owner 0:0 2>/dev/null | gzip -9 ) \
-    > "$out/initramfs.cpio.gz"
-say "initramfs.cpio.gz: $(stat -c%s "$out/initramfs.cpio.gz") 字节"
+# ---------- 3) FIT 构建 + /etc/g68-fit.env 两遍收敛 ----------
+#  安装器要从 SPI flash 里的这份 FIT 按偏移切出内核/dtb 写到目标盘；偏移只有打完
+#  包才知道，而写回 env 又改变 FIT 大小 → 循环到不动点（一般 2~3 轮）。
+write_fit_env() {
+	cat > "$ROOTFS/etc/g68-fit.env" <<ENV
+# 由 device/spi-luci/build-luci.sh 生成，勿手改。
+# SPI flash 0x200000 处的 sys-luci.itb(FIT) 内部，各分量的字节偏移与校验值。
+FIT_FLASH_OFFSET=0x200000
+KERNEL_POS=$1
+KERNEL_SIZE=$2
+KERNEL_SHA256=$3
+FDT_POS=$4
+FDT_SIZE=$5
+FDT_SHA256=$6
+FDT_NAME=rk3568-nsy-g68-plus.dtb
+ENV
+}
 
-# ---------- 4) FIT ----------
+pack_cpio() {
+	( cd "$ROOTFS" && find . -print0 | sort -z | cpio --null -o -H newc --owner 0:0 2>/dev/null | gzip -9 ) \
+		> "$out/initramfs.cpio.gz"
+}
+
 cat > "$out/sys-luci.its" <<ITS
 /dts-v1/;
 
@@ -110,6 +135,40 @@ cat > "$out/sys-luci.its" <<ITS
 ITS
 
 command -v mkimage >/dev/null || die "缺 mkimage"
+
+build_fit() {
+	pack_cpio
+	mkimage -f "$out/sys-luci.its" "$out/sys-luci.itb" > "$out/mkimage.log" 2>&1 || { cat "$out/mkimage.log"; die "mkimage 失败"; }
+	python3 - "$out/sys-luci.itb" "$out/Image.gz" "$out/g68.dtb" <<'PY' > "$out/fitpos.txt"
+import sys
+itb = open(sys.argv[1], "rb").read()
+kern = open(sys.argv[2], "rb").read()
+dtb = open(sys.argv[3], "rb").read()
+kp, dp = itb.find(kern), itb.find(dtb)
+assert kp >= 0 and dp >= 0, "FIT 里定位不到内核或 dtb"
+print(kp, len(kern), dp, len(dtb))
+PY
+	read -r _kp _ks _dp _ds < "$out/fitpos.txt"
+}
+
+KP=0; KS=0; KSHA=""; DP=0; DS=0; DSHA=""
+FIT_OK=0
+for round in 1 2 3 4 5 6; do
+	write_fit_env "$KP" "$KS" "$KSHA" "$DP" "$DS" "$DSHA"
+	build_fit
+	[ -n "${_kp:-}" ] && [ -n "${_dp:-}" ] || die "解析 FIT 偏移失败"
+	if [ "$_kp" = "$KP" ] && [ "$_ks" = "$KS" ] && [ "$_dp" = "$DP" ] && [ "$_ds" = "$DS" ]; then
+		say "FIT 偏移收敛（第 $round 轮）: kernel@$_kp+$_ks  dtb@$_dp+$_ds"
+		FIT_OK=1
+		break
+	fi
+	KP="$_kp"; KS="$_ks"; KSHA=$(sha256sum "$out/Image.gz" | awk '{print $1}')
+	DP="$_dp"; DS="$_ds"; DSHA=$(sha256sum "$out/g68.dtb" | awk '{print $1}')
+done
+[ "$FIT_OK" = 1 ] || die "FIT 偏移 6 轮未收敛（initramfs 大小来回抖），检查 /etc/g68-fit.env"
+say "initramfs.cpio.gz: $(stat -c%s "$out/initramfs.cpio.gz") 字节"
+
+command -v mkimage >/dev/null || die "缺 mkimage"
 mkimage -f "$out/sys-luci.its" "$out/sys-luci.itb" > "$out/mkimage.log" 2>&1 || { cat "$out/mkimage.log"; die "mkimage 失败"; }
 
 # ---------- 5) 守卫：必须装进 U-Boot 的 16MiB 读取窗口 ----------
@@ -126,6 +185,11 @@ dtb_size=$(stat -c%s "$out/g68.dtb")
 initramfs_size=$(stat -c%s "$out/initramfs.cpio.gz")
 openwrt_release=${OPENWRT_RELEASE:-24.10.1}
 root_pass=${G68_ROOT_PASS:-g68rescue}
+fit_kernel_pos=$KP
+fit_kernel_size=$KS
+fit_dtb_pos=$DP
+fit_dtb_size=$DS
+installed_tools=ttyd uhttpd luci procd sfdisk e2fsprogs dnsmasq
 spi_offset=0x200000
 boot_read_len=0x1000000
 META

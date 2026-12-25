@@ -1,25 +1,81 @@
 #!/bin/sh /etc/rc.common
-# DHCP 拿不到地址时（例如网线直连电脑），给 eth0 兜底静态地址 192.168.99.99/24，
-# 并把访问方式打到串口，方便现场不用路由器也能打开 LuCI。
+# =============================================================================
+#  网线插上就能用：所有网口都试 DHCP，拿不到地址就兜底静态地址 + 自己当 DHCP 服务器
+#
+#  · 板子：RTL8367S 交换芯片（4 LAN + 1 WAN，无驱动走默认 VLAN）+ RK3568 两个 GMAC
+#    → eth0（CPU口6 SGMII 固定千兆）、eth1（CPU口7 RGMII）
+#  · /etc/config/network 里 lan=eth0、lan2=eth1 都是 proto dhcp，netifd 已经在要地址了；
+#    本脚本等 18 秒：
+#      ① 任一网口拿到 IPv4 → 直接打印地址，结束（插家里路由器/直连有 DHCP 的交换机都用这条）
+#      ② 一个都没拿到 → 给第一个有载波的网口配静态 192.168.99.99/24，
+#         并在该口起 dnsmasq 只做 DHCP（192.168.99.100-200，网关/DNS=192.168.99.99）
+#         → 笔记本/手机插网线自动拿到 IP，浏览器开 http://192.168.99.99/ 即可
+#  只会用第一个有载波的网口当兜底口；没有载波就用第一个非 lo 网口（插线后还能访问）
+# =============================================================================
 START=99
+
+netdevs() {
+	for d in /sys/class/net/*; do
+		n="${d##*/}"
+		case "$n" in lo|sit0|ip6tnl0|br-*|docker*) continue ;; esac
+		echo "$n"
+	done
+}
+
+has_ipv4() { ip addr show "$1" 2>/dev/null | grep -q 'inet '; }
+carrier_up() { [ "$(cat "/sys/class/net/$1/carrier" 2>/dev/null)" = 1 ]; }
 
 boot() {
 	(
-		sleep 18
-		IF=""
-		for n in /sys/class/net/*; do
-			n="${n##*/}"
-			[ "$n" = "lo" ] && continue
-			IF="$n"; break
+		# ① 等 netifd 的 DHCP 客户端（最多 18 秒）
+		i=0
+		while [ "$i" -lt 18 ]; do
+			for n in $(netdevs); do
+				has_ipv4 "$n" && break 2
+			done
+			sleep 1
+			i=$((i + 1))
 		done
-		[ -n "$IF" ] || exit 0
-		if ! ip -4 addr show "$IF" 2>/dev/null | grep -q "inet "; then
-			ip addr add 192.168.99.99/24 dev "$IF" 2>/dev/null
-			ip link set "$IF" up 2>/dev/null
-			echo "[g68] DHCP 未拿到地址 → 兜底静态 192.168.99.99/24 ($IF)"
+
+		got=0
+		for n in $(netdevs); do
+			has_ipv4 "$n" || continue
+			got=1
+			for a in $(ip addr show "$n" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p'); do
+				echo "[g68] $n: http://$a/   (LuCI · root / $(cat /etc/g68-pass 2>/dev/null))"
+				echo "[g68] $n: http://$a:7681/  (ttyd 命令行)"
+			done
+		done
+		[ "$got" = 1 ] && exit 0
+
+		# ② 没有任何地址 → 静态兜底 + dnsmasq DHCP 服务器
+		FB=""
+		for n in $(netdevs); do carrier_up "$n" && { FB="$n"; break; }; done
+		[ -n "$FB" ] || FB=$(netdevs | head -1)
+		[ -n "$FB" ] || exit 0
+
+		ip link set "$FB" up 2>/dev/null
+		ip addr add 192.168.99.99/24 dev "$FB" 2>/dev/null
+		echo "[g68] DHCP 未拿到地址 → $FB 兜底静态 192.168.99.99/24"
+
+		if [ -x /usr/sbin/dnsmasq ]; then
+			/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/dev/null --port=0 \
+				--interface="$FB" --bind-interfaces --no-resolv --no-hosts \
+				--dhcp-range=192.168.99.100,192.168.99.200,255.255.255.0,12h \
+				--dhcp-leasefile=/tmp/dnsmasq.leases \
+				--dhcp-option=3,192.168.99.99 --dhcp-option=6,192.168.99.99 \
+				--dhcp-authoritative --log-facility=/tmp/dnsmasq.log \
+				>/dev/null 2>&1 &
+			sleep 1
+			if pgrep -f 'dnsmasq .*192.168.99' >/dev/null 2>&1; then
+				echo "[g68] dnsmasq DHCP 已在 $FB 启动：192.168.99.100-200（网线直连的电脑会自动拿到 IP）"
+			else
+				echo "[g68] dnsmasq 没起来（看 /tmp/dnsmasq.log）；静态 192.168.99.99 仍可用"
+			fi
 		fi
-		IP=$(ip -4 addr show "$IF" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)
-		echo "[g68] LuCI: http://$IP/   (root / $(cat /etc/g68-pass 2>/dev/null))"
-		echo "[g68] ttyd: http://$IP:7681/"
+
+		echo "[g68] $FB: http://192.168.99.99/   (LuCI · root / $(cat /etc/g68-pass 2>/dev/null))"
+		echo "[g68] $FB: http://192.168.99.99:7681/  (ttyd 命令行)"
+		exit 0
 	) &
 }

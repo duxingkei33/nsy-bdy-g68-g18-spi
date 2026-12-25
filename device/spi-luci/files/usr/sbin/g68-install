@@ -1,0 +1,162 @@
+#!/bin/sh
+# =============================================================================
+#  g68-install —— 非交互安装 CLI（B 方案：LuCI 页面调用；串口也能直接跑）
+#
+#    g68-install list                    磁盘列表（JSON）
+#    g68-install install <盘名> [--bg]   把本应急系统装到该盘（GPT + ext4 + 内核/dtb + extlinux）
+#    g68-install image <url|路径> <盘名> [--bg]   整盘写入现成 .img / .img.gz
+#    g68-install status                  上次/当前操作进度（JSON，给网页轮询）
+#    g68-install log [行数]               日志尾部
+#
+#  安装逻辑全部复用 /usr/local/bin/g68-installer.sh 里的 install_core（和 A 方案
+#  的 dialog 向导同一套代码），这里只负责「不需要人点」的编排 + 状态输出。
+# =============================================================================
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+G68_INSTALLER_LIB=1
+export G68_INSTALLER_LIB
+. /usr/local/bin/g68-installer.sh || exit 1
+
+LOG=/tmp/g68-install.log
+PIDF=/tmp/g68-install.pid
+STAT=/tmp/g68-install.state
+export LOG
+
+jsq() { sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r'; }
+tail_log() { tail -n "${1:-40}" "$LOG" 2>/dev/null | jsq; }
+
+json_disks() {
+	sep=''
+	printf '['
+	for d in /sys/block/*; do
+		n=${d##*/}
+		case "$n" in
+			sd*|nvme[0-9]n[0-9]|mmcblk[0-9]) ;;
+			*) continue ;;
+		esac
+		[ -b "/dev/$n" ] || continue
+		sz=$(cat "/sys/block/$n/size" 2>/dev/null || echo 0)
+		gib=$(awk -v s="$sz" 'BEGIN { printf "%.1f", s / 2097152 }')
+		model=$(tr -s ' \n' '  ' < "/sys/block/$n/device/model" 2>/dev/null | sed 's/^ *//; s/ *$//')
+		[ -n "$model" ] || model="未知型号"
+		parts=''; psep=''
+		for p in "/sys/block/$n/${n}p"* "/sys/block/$n/${n}"'[0-9]*'; do
+			[ -d "$p" ] || continue
+			pn=${p##*/}
+			psz=$(cat "$p/size" 2>/dev/null || echo 0)
+			pgb=$(awk -v s="$psz" 'BEGIN { if (s/2048 >= 1024) printf "%.0fG", s/2097152; else printf "%.0fM", s/2048 }')
+			pfst=$(blkid "/dev/$pn" 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')
+			parts="${parts}${psep}{\"name\":\"${pn}\",\"size\":\"${pgb}\",\"fstype\":\"${pfst}\"}"
+			psep=','
+		done
+		printf '%s{"dev":"%s","model":"%s","size_gib":%s,"desc":"%s","parts":[%s]}' \
+			"$sep" "$n" "$(printf '%s' "$model" | jsq)" "$gib" \
+			"$(disk_desc "$n" | jsq)" "$parts"
+		sep=','
+	done
+	printf ']\n'
+}
+
+# 这次操作的进度：读 LOG 里最后一条 PROGRESS
+progress_line() {
+	grep '^PROGRESS ' "$LOG" 2>/dev/null | tail -1 | sed 's/^PROGRESS //'
+}
+
+is_running() {
+	[ -f "$PIDF" ] || return 1
+	p=$(cat "$PIDF" 2>/dev/null || echo)
+	[ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+
+status_json() {
+	run=false; is_running && run=true
+	rc=$(cat "$STAT" 2>/dev/null || echo -)
+	printf '{"running":%s,"progress":"%s","exit":"%s","log_tail":"%s"}\n' \
+		"$run" "$(progress_line | jsq)" "$rc" "$(tail_log 25)"
+}
+
+# ---- install / image 的实际动作（由 --bg 时在后台跑） ----
+run_install() {
+	pick="$1"
+	: > "$LOG"
+	if ! [ -b "/dev/$pick" ]; then
+		echo "没有 /dev/$pick" >> "$LOG"; echo 2 > "$STAT"; exit 2
+	fi
+	boot_uuid=$(newuuid)
+	root_uuid=$(newuuid)
+	log "g68-install: target=/dev/$pick boot_uuid=$boot_uuid root_uuid=$root_uuid"
+	install_core "$pick" "$boot_uuid" "$root_uuid"
+	rc=$?
+	echo "$rc" > "$STAT"
+	if [ "$rc" = 0 ]; then
+		log "OK: /dev/$pick 装好了（p1 /boot + p2 /，extlinux.conf 已写）"
+	else
+		log "FAIL: rc=$rc"
+	fi
+	return "$rc"
+}
+
+run_image() {
+	src="$1"; pick="$2"
+	: > "$LOG"
+	[ -b "/dev/$pick" ] || { echo "没有 /dev/$pick" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
+	dev="/dev/$pick"
+	case "$src" in
+		http://*|https://*)
+			case "$src" in
+				*.gz) wget -q -O - "$src" 2>>"$LOG" | gzip -dc | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+				*)    wget -q -O - "$src" 2>>"$LOG" | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+			esac
+			rc=$?
+			;;
+		*)
+			[ -f "$src" ] || { echo "找不到本地镜像 $src" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
+			case "$src" in
+				*.gz) gzip -dc "$src" | dd of="$dev" bs=1M >>"$LOG" 2>&1; rc=$? ;;
+				*)    dd if="$src" of="$dev" bs=1M >>"$LOG" 2>&1; rc=$? ;;
+			esac
+			;;
+	esac
+	sync
+	echo "$rc" > "$STAT"
+	return "$rc"
+}
+
+# 后台模式：自己再 invoke 一次，去掉 --bg
+#  用 setsid 脱离 rpcd 的进程组，免得 ubus/file.exec 会话结束后把子进程一起收走
+spawn_bg() {
+	if command -v setsid >/dev/null 2>&1; then
+		setsid "$0" "$@" </dev/null >/dev/null 2>&1 &
+	else
+		"$0" "$@" </dev/null >/dev/null 2>&1 &
+	fi
+	echo $! > "$PIDF"
+	sleep 1
+	printf '{"started":true,"pid":%s}\n' "$(cat "$PIDF" 2>/dev/null || echo 0)"
+}
+
+cmd="${1:-}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+	list|disks)   json_disks ;;
+	status)       status_json ;;
+	log)          tail -n "${1:-40}" "$LOG" 2>/dev/null ;;
+	install)
+		pick="${1:-}"; [ -n "$pick" ] || { echo '{"error":"用法: g68-install install <盘名> [--bg]"}'; exit 2; }
+		case "${2:-}" in
+			--bg) echo 0 > "$STAT"; spawn_bg install "$pick" ;;
+			*)    run_install "$pick" ;;
+		esac
+		;;
+	image)
+		src="${1:-}"; pick="${2:-}"
+		[ -n "$src" ] && [ -n "$pick" ] || { echo '{"error":"用法: g68-install image <url|路径> <盘名> [--bg]"}'; exit 2; }
+		case "${3:-}" in
+			--bg) echo 0 > "$STAT"; spawn_bg image "$src" "$pick" ;;
+			*)    run_image "$src" "$pick" ;;
+		esac
+		;;
+	*)
+		echo "用法: g68-install {list|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|status|log [n]}"
+		exit 2
+		;;
+esac

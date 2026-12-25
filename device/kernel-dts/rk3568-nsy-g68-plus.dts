@@ -985,11 +985,30 @@
 	status = "okay";
 
 	flash@0 {
-		compatible = "spi-nor";
+		compatible = "jedec,spi-nor";
 		reg = <0>;
 		spi-max-frequency = <25000000>;
 		spi-rx-bus-width = <4>;
 		spi-tx-bus-width = <1>;
+
+		/* 只读分区表：安装器靠 label=g68sys 找 SPI 里的 sys.itb，再从中切出内核/dtb */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "uboot";
+				reg = <0x0 0x200000>;
+				read-only;
+			};
+
+			partition@200000 {
+				label = "g68sys";
+				reg = <0x200000 0x1000000>;
+				read-only;
+			};
+		};
 	};
 };
 

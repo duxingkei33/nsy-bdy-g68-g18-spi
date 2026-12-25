@@ -28,6 +28,11 @@ ENABLE = [
     "EXFAT_FS",
     "NLS_CODEPAGE_437",
     "NLS_UTF8",
+    # NVMe-USB 硬盘盒 / UAS 读卡器：不开就只能回落 BOT，装系统慢一大截
+    "USB_UAS",
+    # SPI NOR 的 mtd 分区（安装器从 SPI 的 FIT 里取内核）已由 iStoreOS 的
+    # target/linux/rockchip/armv8/config-6.6 打开（MTD/MTD_BLOCK/MTD_OF_PARTS/
+    # MTD_SPI_NOR/SPI_ROCKCHIP_SFC 都是 =y），这里不重复声明，免得引入未知符号。
 ]
 # 字符串型符号：kconfig 里没有默认值，不开这一行会在 syncconfig 阶段弹 (NEW) 提示导致构建失败
 STRING_ENABLE = {

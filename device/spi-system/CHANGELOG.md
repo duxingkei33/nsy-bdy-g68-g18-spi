@@ -1,5 +1,49 @@
 # CHANGELOG —— SPI 兜底最小系统（g68 / g18）
 
+## v0.2（2026-12-25）网页/串口安装向导（A 方案）
+
+在 v0.1 的最小系统上加**能真正把系统装进 U 盘 / NVMe 的安装器**，浏览器里鼠标点几下就能装。
+
+### 新增
+
+- `device/spi-system/installer.sh` → initramfs 里的 `/usr/local/bin/g68-installer.sh`
+  （dialog TUI，`--colors` + `--mouse`）。菜单：
+  1. 安装应急系统到磁盘（选盘 → 手输盘名确认擦除 → GPT 256MiB boot + 剩余 root →
+     mke2fs → 从 SPI FIT 取内核/dtb → 拷 rootfs → fstab + `extlinux/extlinux.conf` → sync）
+  2. 写入现成 `.img`/`.img.gz` 到磁盘（HTTP 或本地文件，OpenWrt/iStoreOS 类）
+  3. 块设备/分区/mtd 信息　4. 挂载分区浏览　5. shell　6. 重启/关机
+  - `--detect` 调试开关、`G68_INSTALLER_LIB=1` 只加载函数（host 自测用）
+- `device/spi-system/udhcpc-default.sh` → `/usr/share/udhcpc/default.script`
+- `/init` 增加：网口 up + udhcpc（拿不到地址静态兜底 `192.168.99.99/24`）、
+  `ttyd` 双端口（`:7681` 安装向导 / `:7682` 命令行）、串口 shell 保留
+- `build-sys.sh`：用 `apk.static --root` 把 ttyd / dialog / e2fsprogs / sfdisk /
+  dosfstools 直接装进 rootfs；`cpio --owner 0:0` 修正 v0.1 文件属主是 1001 的隐患；
+  打完 FIT 用 python 定位内核/dtb 偏移 → 写 `/etc/g68-fit.env`（循环到不动点）
+- `verify-sys.py`：加 initramfs 条目校验（安装器/工具/env 是否齐全 + 可执行位）+
+  `g68-fit.env` 偏移必须真指到内核/dtb（sha256 + ARM64 magic 比对）
+- 设备树 `&sfc/flash@0`：`compatible` 改 `jedec,spi-nor`（原来写的 `spi-nor` 内核
+  驱动不会绑定）+ 只读 `fixed-partitions`：`uboot`(0x0,2MiB) / `g68sys`(0x200000,16MiB)
+- `kernel-config-enable.py`：补 `CONFIG_USB_UAS=y`（NVMe-USB 硬盘盒不再掉到 BOT）
+
+### 关键设计
+
+内核 gz 6.68MB 塞不进 initramfs（会顶穿 U-Boot 的 16MiB 读取窗口），
+所以安装器**从 SPI flash 里的 FIT 按 `/etc/g68-fit.env` 的偏移切内核**，
+sha256 不符就拒绝写盘。装完**不动 SPI、不写 bootloader**：
+U-Boot bootstd 扫 usb→mmc0→nvme 时会看到盘上的 `/extlinux/extlinux.conf` 自己起。
+
+### 体积
+
+`sys.itb` 10.69MB → **12.31MB**（11.74 MiB / 窗口 16 MiB，余 4.26 MiB）。
+host 侧实测（fake kernel + 真 alpine 包）：install 阶段 apk 13 MiB / 32 包，
+initramfs 未压缩 12.64 MiB / 623 条目。
+
+### 已知限制（留给后续）
+
+- 尚未上真机：`/proc/mtd` 是否出现 `g68sys`、ttyd 页面在浏览器里的实际观感、
+  装完从盘引导，都要实机跑一遍
+- B 方案（LuCI 后台）另开分支，安装逻辑与 A 共用
+
 ## v0.1（2026-12-25）初版存档
 
 第一个**能启动**的版本：SPI NOR 里 U-Boot 兜底拉起一个最小 Linux（kernel + initramfs）。

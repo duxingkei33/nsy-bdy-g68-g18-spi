@@ -1,5 +1,11 @@
 # CHANGELOG —— SPI 应急系统 B 方案（OpenWrt + LuCI）
 
+## v0.4（2026-12-25）端口统一：ttyd 7681 → 8081，与 A 方案一一对应
+
+- 端口表跟 A 对齐：**80 = LuCI**（不变）、**8081 = ttyd 命令行**（原 7681 取消）；
+  LuCI「命令行」页 iframe、`g68-fallback` 启动日志、`banner`、`/init` 注释、README 一并改
+- 完整端口表见 `device/PORTS.md`（A/B 两套平替方案共用一张表）
+
 ## v0.3（2026-12-25）网络秒级兜底 + 装盘向导补全
 
 - **网络：18s 盲等 → 主动探测**。netifd 自己的 `udhcpc` 是 `-t 0`（永不放弃），拿它当

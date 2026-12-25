@@ -1,5 +1,13 @@
 # CHANGELOG —— SPI 兜底最小系统（g68 / g18）
 
+## v0.4（2026-12-25）端口统一：命令行 81 → 8081（与 B 方案一一对应）
+
+- A/B 变成同一张端口表：**80 = Web 后台**（A 的 ttyd 安装向导 / B 的 LuCI），
+  **8081 = 命令行**（A `ttyd -p 8081`、B `etc/config/ttyd port '8081'`），串口不变
+- 顺手把 B 方案历史端口 7681 也并到 8081 → 两套平替方案端口完全一致，端口表见 `device/PORTS.md`
+- `verify-sys.py` 加锚点 `ttyd -p 8081`（CI 守卫，改端口退化会直接挂）
+- 同步改：`/init` 打印的 URL、安装向导标题、`installer.sh` 提示、B 的 `banner`/`shell.js` iframe/`g68-fallback` 日志
+
 ## v0.3（2026-12-25）80 端口 + 全网点 DHCP 探测 + 直连自动发地址（dnsmasq）
 
 按「插上网线就能点进去」的可用性要求改的：

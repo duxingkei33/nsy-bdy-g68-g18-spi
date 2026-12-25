@@ -9,7 +9,7 @@
 #     1. 挂 proc/sys/dev/devpts（devtmpfs）
 #     2. 网络：所有网口都拉起来各自试 DHCP；一个都拿不到就用静态兜底
 #        192.168.99.99/24 + dnsmasq DHCP 服务器（直连的电脑自动拿 IP）
-#     3. 网页终端（ttyd）：80 安装向导（dialog 鼠标可点） / 81 命令行
+#     3. 网页终端（ttyd）：80 安装向导（dialog 鼠标可点） / 8081 命令行
 #     4. 串口 console 上开交互 shell（TTL UART2 1500000）
 # =============================================================================
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -115,19 +115,19 @@ for n in $IFACES; do
 done
 
 # ---------------------------------------------------------------------------
-#  网页终端：80 = 安装向导（默认端口，浏览器直接开 http://板子IP/），81 = 命令行
+#  网页终端：80 = 安装向导（默认端口，浏览器直接开 http://板子IP/），8081 = 命令行
 # ---------------------------------------------------------------------------
 if command -v ttyd >/dev/null 2>&1; then
     ttyd -p 80 -W -t fontSize=14 -t titleFixed="G68 安装向导" \
         /usr/local/bin/g68-installer.sh >/dev/null 2>&1 &
-    ttyd -p 81 -W -t fontSize=14 -t titleFixed="G68 命令行" \
+    ttyd -p 8081 -W -t fontSize=14 -t titleFixed="G68 命令行" \
         /bin/sh -l >/dev/null 2>&1 &
     sleep 1
     for n in $IFACES; do
         have_ipv4 "$n" || continue
         for a in $(ip addr show "$n" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1); do
             echo "[web] http://$a/     (安装向导)"
-            echo "[web] http://$a:81/  (命令行)"
+            echo "[web] http://$a:8081/  (命令行)"
         done
     done
 else

@@ -1,4 +1,4 @@
 config ttyd
 	option interface '@lan'
-	option port '7681'
+	option port '8081'
 	option command '/bin/login'

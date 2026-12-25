@@ -4,7 +4,7 @@
 只把 **rootfs 换成 OpenWrt 24.10.1 官方 aarch64 包拼出来的最小系统**，因此自带：
 
 - **LuCI**（`http://<板子IP>/`，root / `g68rescue`，可在 `G68_ROOT_PASS` 改）
-- **ttyd** 浏览器终端（`http://<板子IP>:7681/`）
+- **ttyd** 浏览器终端（`http://<板子IP>:8081/`）
 - uci / ubus / procd / netifd / uhttpd 全在 → 后面加「安装到磁盘」的 LuCI 页面（B2）不用自己写后端框架
 
 ## 怎么拼出来的（不用编 OpenWrt，直接下官方 ipk）
@@ -34,7 +34,7 @@
 | `etc/config/uhttpd` | 只开 HTTP 80（没有 px5g，不做 https），显式给 `ubus_prefix /ubus` 给 LuCI 用 |
 | `etc/init.d/rcS` | OpenWrt 官方包集合里没有 `/etc/init.d/rcS`，按同样语义自己实现（跑 `/etc/rc.d/S*`） |
 | `etc/init.d/g68-fallback` | 18s 没拿到 DHCP 就给网口加静态 `192.168.99.99/24`，并把 LuCI 地址打到串口 |
-| `etc/config/ttyd` | `@lan` + 7681 + `/bin/login` |
+| `etc/config/ttyd` | `@lan` + 8081 + `/bin/login` |
 | `etc/init.d/g68-fallback` | v0.2 起：**所有网口都试 DHCP**（lan=eth0 / lan2=eth1），18s 一个都没拿到 → 第一个有载波的口配静态 `192.168.99.99/24` + **起 dnsmasq 只做 DHCP**（`192.168.99.100-200`）→ 网线直连的电脑自动拿 IP，浏览器开 `http://192.168.99.99/` |
 | `etc/uci-defaults/99-g68-network` | 首次启动把所有物理网口都写成 proto dhcp 的接口（lan / lan2 …） |
 | `usr/sbin/g68-install` | 非交互安装 CLI：`list`（磁盘 JSON）/ `install <盘> [--bg]` / `image <url\|路径> <盘> [--bg]` / `status`（进度 JSON）/ `log` |

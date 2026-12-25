@@ -490,7 +490,7 @@ main_menu() {
     while :; do
         ch=$( $DLG --title "G68 应急系统 · 安装向导" --menu \
 "NSY G68-PLUS (RK3568) — SPI 兜底系统里的磁盘安装器
-网页: http://<本机IP>/  (80)  ·  命令行: :81  ·  串口: TTY UART2
+网页: http://<本机IP>/  (80)  ·  命令行: :8081  ·  串口: TTY UART2
 
 选一项（Esc 退出向导，串口会回到 shell）：" 0 0 0 \
             "1" "安装应急系统到磁盘（U 盘 / NVMe / eMMC）" \

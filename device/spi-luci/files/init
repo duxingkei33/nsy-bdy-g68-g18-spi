@@ -7,7 +7,7 @@
 #    procd 读 /etc/inittab → /etc/init.d/rcS → 起 network/uhttpd/rpcd/ttyd…
 #
 #  LuCI:  http://<IP>/          口令 root / g68rescue（构建时可改）
-#  ttyd:  http://<IP>:7681/     浏览器终端（/bin/login）
+#  ttyd:  http://<IP>:8081/     浏览器终端（/bin/login）
 # =============================================================================
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 

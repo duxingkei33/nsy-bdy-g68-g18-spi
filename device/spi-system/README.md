@@ -38,7 +38,7 @@ VFAT/EXFAT/DEVTMPFS/INITRD/USB_UAS 由 `kernel-config-enable.py` 在 CI 里补�
 | 地址 | 内容 |
 |---|---|
 | `http://<板子IP>/` | **安装向导**（`g68-installer.sh`，dialog `--mouse`，鼠标可点）——80 默认端口，不用带后缀 |
-| `http://<板子IP>:81/` | 命令行（`/bin/sh -l`） |
+| `http://<板子IP>:8081/` | 命令行（`/bin/sh -l`） |
 | 串口 TTY UART2 1500000 | 也是 shell，`g68-installer` 可手动起 |
 
 网络（v0.3 起）：**所有网口都拉起来**（eth0/eth1，RTL8367S 交换芯片无驱动走默认 VLAN，

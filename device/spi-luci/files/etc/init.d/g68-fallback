@@ -55,7 +55,7 @@ print_urls() {
 		has_ipv4 "$n" || continue
 		for a in $(ip addr show "$n" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p'); do
 			echo "[g68] $n: http://$a/   (LuCI · root / $(cat /etc/g68-pass 2>/dev/null))"
-			echo "[g68] $n: http://$a:7681/  (ttyd 命令行)"
+			echo "[g68] $n: http://$a:8081/  (ttyd 命令行)"
 		done
 	done
 }
@@ -158,7 +158,7 @@ boot() {
 		fi
 
 		echo "[g68] $FB: http://$FBIP/   (LuCI · root / $(cat /etc/g68-pass 2>/dev/null))"
-		echo "[g68] $FB: http://$FBIP:7681/  (ttyd 命令行)"
+		echo "[g68] $FB: http://$FBIP:8081/  (ttyd 命令行)"
 
 		# ---- ④ 2 分钟内每 5 秒复探：发现外部服务器就收摊，别乱发地址 ----
 		[ -x /usr/sbin/dnsmasq ] && dnsmasq_running || exit 0

@@ -1,0 +1,25 @@
+#!/bin/sh /etc/rc.common
+# DHCP 拿不到地址时（例如网线直连电脑），给 eth0 兜底静态地址 192.168.99.99/24，
+# 并把访问方式打到串口，方便现场不用路由器也能打开 LuCI。
+START=99
+
+boot() {
+	(
+		sleep 18
+		IF=""
+		for n in /sys/class/net/*; do
+			n="${n##*/}"
+			[ "$n" = "lo" ] && continue
+			IF="$n"; break
+		done
+		[ -n "$IF" ] || exit 0
+		if ! ip -4 addr show "$IF" 2>/dev/null | grep -q "inet "; then
+			ip addr add 192.168.99.99/24 dev "$IF" 2>/dev/null
+			ip link set "$IF" up 2>/dev/null
+			echo "[g68] DHCP 未拿到地址 → 兜底静态 192.168.99.99/24 ($IF)"
+		fi
+		IP=$(ip -4 addr show "$IF" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)
+		echo "[g68] LuCI: http://$IP/   (root / $(cat /etc/g68-pass 2>/dev/null))"
+		echo "[g68] ttyd: http://$IP:7681/"
+	) &
+}

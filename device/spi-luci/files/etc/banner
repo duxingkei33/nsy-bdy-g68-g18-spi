@@ -1,0 +1,5 @@
+
+ NSY G68-PLUS SPI rescue (OpenWrt + LuCI)
+   LuCI : http://<IP>/        (root / g68rescue)
+   ttyd : http://<IP>:7681/
+   UART2: 1500000 8-N-1

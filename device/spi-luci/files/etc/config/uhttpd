@@ -1,0 +1,16 @@
+# G68 应急系统：只开 HTTP（没有 px5g，不生成证书），ubus 前缀显式给出给 LuCI 用
+config uhttpd main
+	list listen_http '0.0.0.0:80'
+	list listen_http '[::]:80'
+	option home '/www'
+	option rfc1918_filter '0'
+	option max_requests '6'
+	option max_connections '100'
+	option cgi_prefix '/cgi-bin'
+	list lua_prefix '/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua'
+	option ubus_prefix '/ubus'
+	option script_timeout '300'
+	option network_timeout '60'
+	option http_keepalive '20'
+	option tcp_keepalive '1'
+	option redirect_https '0'

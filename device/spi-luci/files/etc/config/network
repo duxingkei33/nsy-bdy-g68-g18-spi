@@ -1,0 +1,4 @@
+config interface 'lan'
+	option device 'eth0'
+	option proto 'dhcp'
+	option hostname 'g68rescue'

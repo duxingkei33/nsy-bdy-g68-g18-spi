@@ -1,0 +1,15 @@
+#!/bin/sh
+# 首次启动：把网口名字自适应写进 /etc/config/network（rk3568 上一般就是 eth0）
+IF=""
+for n in /sys/class/net/*; do
+	n="${n##*/}"
+	[ "$n" = "lo" ] && continue
+	IF="$n"; break
+done
+[ -n "$IF" ] || exit 0
+uci -q set network.lan=interface
+uci -q set network.lan.device="$IF"
+uci -q set network.lan.proto='dhcp'
+uci -q set network.lan.hostname='g68rescue'
+uci -q commit network
+exit 0

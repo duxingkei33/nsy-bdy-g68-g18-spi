@@ -1,0 +1,31 @@
+#!/bin/sh
+# =============================================================================
+#  NSY G68-PLUS / RK3568 —— SPI 兜底应急系统（B 方案：OpenWrt + LuCI）
+#
+#  这个 /init 只做最小挂载然后把控制权交给 OpenWrt 的 procd：
+#    kernel → /init → 挂 proc/sys/dev/tmpfs → exec /sbin/init (procd)
+#    procd 读 /etc/inittab → /etc/init.d/rcS → 起 network/uhttpd/rpcd/ttyd…
+#
+#  LuCI:  http://<IP>/          口令 root / g68rescue（构建时可改）
+#  ttyd:  http://<IP>:7681/     浏览器终端（/bin/login）
+# =============================================================================
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc   proc   /proc 2>/dev/null
+mount -t sysfs  sysfs  /sys  2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm /tmp /run
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs  tmpfs  /tmp -o mode=1777 2>/dev/null
+
+[ -c /dev/console ] || mknod /dev/console c 5 1 2>/dev/null
+[ -c /dev/null ]    || mknod /dev/null    c 1 3 2>/dev/null
+
+echo
+echo "=========================================================="
+echo "  NSY G68-PLUS SPI rescue system  (OpenWrt + LuCI, B)"
+echo "=========================================================="
+[ -f /etc/g68-release ] && cat /etc/g68-release
+
+# OpenWrt 原生流程：procd 作为 /sbin/init
+exec /sbin/init

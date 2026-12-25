@@ -1,0 +1,20 @@
+#!/bin/sh
+# OpenWrt 的 /etc/init.d/rcS 不在我们拉取的包集合里，这里按同样语义自己实现：
+#   rcS S boot      → 依次跑 /etc/rc.d/S* 的 start
+#   rcS K shutdown  → 逆序跑 /etc/rc.d/K* 的 stop
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+action="${1:-S}"
+case "$action" in
+    S|start)
+        for s in /etc/rc.d/S*; do
+            [ -x "$s" ] || continue
+            "$s" start
+        done
+        ;;
+    K|stop)
+        for s in $(ls -d /etc/rc.d/K* 2>/dev/null | sort -r); do
+            [ -x "$s" ] || continue
+            "$s" stop
+        done
+        ;;
+esac

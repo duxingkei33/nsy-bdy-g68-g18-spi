@@ -37,12 +37,22 @@ VFAT/EXFAT/DEVTMPFS/INITRD/USB_UAS 由 `kernel-config-enable.py` 在 CI 里补�
 
 | 地址 | 内容 |
 |---|---|
-| `http://<板子IP>:7681` | **安装向导**（`g68-installer.sh`，dialog `--mouse`，鼠标可点） |
-| `http://<板子IP>:7682` | 命令行（`/bin/sh -l`） |
+| `http://<板子IP>/` | **安装向导**（`g68-installer.sh`，dialog `--mouse`，鼠标可点）——80 默认端口，不用带后缀 |
+| `http://<板子IP>:81/` | 命令行（`/bin/sh -l`） |
 | 串口 TTY UART2 1500000 | 也是 shell，`g68-installer` 可手动起 |
 
-网络：`udhcpc` 拿地址（`/usr/share/udhcpc/default.script`）；拿不到就静态兜底
-`192.168.99.99/24`（网线直连电脑访问）。
+网络（v0.3 起）：**所有网口都拉起来**（eth0/eth1，RTL8367S 交换芯片无驱动走默认 VLAN，
+4 个 LAN 口 + WAN 口都通到 CPU 口），各自 `udhcpc` 试 DHCP；插家里路由器 LAN 口就拿到
+路由器地址（可直接 `wget` 下网络镜像）。
+
+一个口都没拿到地址时（例如网线**直连**笔记本）：静态兜底 `192.168.99.99/24` +
+**dnsmasq DHCP 服务器**（`192.168.99.100-200`，网关/DNS 都给 192.168.99.99）——
+笔记本插上网线自动拿 IP，浏览器直接开 `http://192.168.99.99/`，不用手工改电脑网卡。
+
+⚠️ **没有 WiFi**：这块板的 SDIO WiFi 模块在 DTS 里是 `disabled`，内核配置里
+**连 `CONFIG_CFG80211` 都没有**（target config 只有 switch/USB/storage 类），
+而且 Alpine minirootfs 里没有 `wpa_supplicant/hostapd/iw`（装齐约 6 MB，超出 16 MiB 窗口）。
+所以手机连 AP 传固件 / WiFi 桥接外网都做不到，只能用网线。
 
 安装向导（照 Armbian installer 的 detect → plan → confirm → install）：
 
@@ -113,7 +123,7 @@ U-Boot 侧用**固定长度**读取（`sf read 0x10000000 0x200000 0x1000000`）
 
 ## 待办（v2 后续）
 
-- **实机验证**：TTL 串口看 `g68sys` 的 mtd 是否出现、ttyd 7681 能否在浏览器点
+- **实机验证**：TTL 串口看 `g68sys` 的 mtd 是否出现、`http://板子IP/` 能否在浏览器点
 - 装到盘后**从盘启动**的实机验证（U-Boot bootstd 扫 extlinux.conf）
 - B 方案（LuCI 后台）分支：rootfs 换最小 OpenWrt + luci-app-diskman 式页面
 - 内核 config 裁剪（去掉无关驱动）进一步压体积

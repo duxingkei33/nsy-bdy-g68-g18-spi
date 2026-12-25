@@ -1,5 +1,32 @@
 # CHANGELOG —— SPI 兜底最小系统（g68 / g18）
 
+## v0.3（2026-12-25）80 端口 + 全网点 DHCP 探测 + 直连自动发地址（dnsmasq）
+
+按「插上网线就能点进去」的可用性要求改的：
+
+- **网页端口改默认 80**：`ttyd -p 80` = 安装向导，`:81` = 命令行；7681/7682 取消
+  （安装向导菜单/README 里的地址同步改掉）
+- **所有网口都配**：不再只取 `/sys/class/net` 里第一个口。eth0（CPU口6 SGMII 固定千兆）
+  与 eth1（CPU口7 RGMII）都 up，有载波（`carrier=1`）的口各自跑 `udhcpc`
+  （3 次×3 秒）；交换芯片 RTL8367S 在本系统里无驱动，走默认 VLAN，所以 4 个 LAN 口
+  与 WAN 口都通到 CPU 口，插哪个都能拿到路由器地址
+- **直连笔记本自动拿 IP**：一个口都没拿到 DHCP 时，除静态 `192.168.99.99/24` 之外，
+  额外用 **dnsmasq** 在该口起 DHCP 服务器（`192.168.99.100-200`，网关/DNS=192.168.99.99，
+  `--dhcp-authoritative`）→ 网线直连电脑/手机 USB 网卡会自动分配地址，
+  浏览器直接开 `http://192.168.99.99/`，不用手工改网卡 IP
+- 新增 APK 依赖 `dnsmasq`（apk 169 KB / 装后 ~356 KB，仍在 16 MiB 窗口内）
+- 启动日志打印每个拿到地址的网口的 `http://IP/` 与 `:81/`
+
+### 评估结论：WiFi 做不了（已实测配置）
+
+- 板级 DTS 里 SDIO WiFi 节点 `&sdmmc2` 是 `status = "disabled"`（无驱动引用、无芯片型号）
+- iStoreOS `rockchip/armv8` 内核 config **没有 `CONFIG_CFG80211` / `CONFIG_MAC80211` /
+  任何 WiFi 驱动**（只有 `CONFIG_NET_DSA=y` + `MT7530`）→ 内核层面就没有 nl80211
+- Alpine minirootfs 里没有 `wpa_supplicant`(1.8 MB apk / 4.0 MB 装后) / `hostapd`(0.59 MB) /
+  `iw`(0.11 MB)，加上 openssl/libnl/dbus 依赖 ≈ 6 MB，现在只剩 3.7 MB 窗口，塞不进
+- 同理 **USB 网卡也不行**：内核 config 里没有 `CONFIG_USB_NET_*` / `USB_USBNET`
+  → 只能走板载 RJ45
+
 ## v0.2.1（2026-12-25）安装向导全鼠标点选
 
 按用户要求把「手输盘名确认」改成**点选**：

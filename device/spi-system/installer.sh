@@ -3,7 +3,7 @@
 #  NSY G68-PLUS (RK3568) —— SPI 应急系统 · 磁盘安装向导
 #
 #  跑在 SPI 里的 Alpine 最小系统（initramfs）中，也可以装好后在磁盘系统里再跑：
-#     · 网页：  http://<板子IP>:7681   ttyd + dialog --mouse，浏览器里可鼠标点选
+#     · 网页：  http://<板子IP>/      ttyd + dialog --mouse，浏览器里可鼠标点选（80 端口，不用带后缀）
 #     · 串口：  g68-installer.sh        TTL UART2 1500000 8-N-1
 #
 #  流程照 Armbian installer（detect → plan → confirm → install）：
@@ -472,7 +472,7 @@ main_menu() {
     while :; do
         ch=$( $DLG --title "G68 应急系统 · 安装向导" --menu \
 "NSY G68-PLUS (RK3568) — SPI 兜底系统里的磁盘安装器
-网页: http://<本机IP>:7681  ·  命令行: :7682  ·  串口: TTY UART2
+网页: http://<本机IP>/  (80)  ·  命令行: :81  ·  串口: TTY UART2
 
 选一项（Esc 退出向导，串口会回到 shell）：" 0 0 0 \
             "1" "安装应急系统到磁盘（U 盘 / NVMe / eMMC）" \

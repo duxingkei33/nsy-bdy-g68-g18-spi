@@ -80,8 +80,9 @@ tar -xzf "$tarball" -C "$rootfs"
 #      dosfstools  mkfs.vfat（可选，做 FAT 引导分区/给 U 盘用）
 #      dialog      whiptail 系 TUI 菜单，--mouse 下 ttyd 浏览器里能鼠标点
 #      ttyd        网页终端（xterm.js），把安装向导/命令行暴露成 http
+#      dnsmasq     网线直连笔记本时给它发 DHCP（192.168.99.100-200），免手工设 IP
 #  直接 apk 装进 rootfs（不需要 chroot，用 apk-tools-static 的 x86_64 版本）。
-ADD_PKGS="${ADD_PKGS:-ttyd dialog e2fsprogs sfdisk dosfstools}"
+ADD_PKGS="${ADD_PKGS:-ttyd dialog e2fsprogs sfdisk dosfstools dnsmasq}"
 APK_TOOLS_API="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/main/x86_64"
 
 install_user_tools() {
@@ -108,10 +109,10 @@ install_user_tools() {
             tail -30 "$out/apk.log"; die "apk add 失败"; }
 
     # 用户在装到盘的系统里还能继续 apk add（联网后），所以保留 /lib/apk/db
-    for b in usr/bin/ttyd usr/bin/dialog sbin/sfdisk sbin/mke2fs; do
+    for b in usr/bin/ttyd usr/bin/dialog usr/sbin/dnsmasq sbin/sfdisk sbin/mke2fs; do
         [ -x "$rootfs/$b" ] || die "apk 装完缺少 $b（见 $out/apk.log）"
     done
-    say "用户态工具就位: ttyd/dialog/sfdisk/e2fsprogs/dosfstools"
+    say "用户态工具就位: ttyd/dialog/sfdisk/e2fsprogs/dosfstools/dnsmasq"
 }
 install_user_tools
 

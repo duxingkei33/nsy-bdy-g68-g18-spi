@@ -27,6 +27,7 @@ NEED_ENTRIES = [
     "sbin/sfdisk",
     "sbin/mke2fs",
     "sbin/mkfs.ext4",
+    "usr/sbin/dnsmasq",
 ]
 
 
@@ -122,6 +123,12 @@ def main():
     miss = [n for n in NEED_ENTRIES if n not in entries]
     if miss:
         sys.exit("REJECTED: initramfs 缺条目: " + ", ".join(miss))
+
+    # /init 里的关键行为锚点（网页端口 80 + 直连时 dnsmasq 发地址）
+    init_txt = entries["init"][1].decode("utf-8", "replace")
+    for anchor in ("ttyd -p 80", "dnsmasq --keep-in-foreground", "192.168.99.100,192.168.99.200"):
+        if anchor not in init_txt:
+            sys.exit(f"REJECTED: /init 里缺少锚点 {anchor!r}")
 
     # /init 与安装器要可执行
     for n in ("init", "usr/local/bin/g68-installer.sh"):

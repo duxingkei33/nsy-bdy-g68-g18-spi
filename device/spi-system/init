@@ -7,8 +7,9 @@
 #
 #  起来之后干四件事：
 #     1. 挂 proc/sys/dev/devpts（devtmpfs）
-#     2. 网络：udhcpc 拿地址，拿不到就用静态兜底 192.168.99.99/24
-#     3. 网页终端（ttyd）：:7681 安装向导（dialog 鼠标可点） / :7682 命令行
+#     2. 网络：所有网口都拉起来各自试 DHCP；一个都拿不到就用静态兜底
+#        192.168.99.99/24 + dnsmasq DHCP 服务器（直连的电脑自动拿 IP）
+#     3. 网页终端（ttyd）：80 安装向导（dialog 鼠标可点） / 81 命令行
 #     4. 串口 console 上开交互 shell（TTL UART2 1500000）
 # =============================================================================
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -36,48 +37,99 @@ echo
 
 # ---------------------------------------------------------------------------
 #  网络（网页安装向导/联网装系统靠它）
+#
+#  这块板是 RTL8367S 交换芯片 + RK3568 两个 GMAC（eth0=CPU口6 SGMII 固定千兆，
+#  eth1=CPU口7 RGMII）。交换芯片在本最小系统里没有驱动，走的是芯片默认 VLAN
+#  （4 个 LAN 口 + 1 个 WAN 口都通到 CPU 口），所以 **全部网口都拉起来**、
+#  各自试 DHCP；哪个口拿到地址就用哪个口的地址当网页入口。
+#
+#  一个都没拿到（比如网线直连笔记本电脑）→ 给第一个有载波的口配静态
+#  192.168.99.99/24，并且 **用 dnsmasq 起一个 DHCP 服务器**（192.168.99.100-200），
+#  笔记本电脑插上网线就会自动拿到 IP，浏览器直接开 http://192.168.99.99/ 即可，
+#  不用手工改电脑网卡地址。
 # ---------------------------------------------------------------------------
-IFACE=""
+IFACES=""
 for i in /sys/class/net/*; do
     n=${i##*/}
-    [ "$n" = "lo" ] && continue
-    IFACE="$n"
-    break
+    case "$n" in lo|sit0|ip6tnl0|docker*|br-*) continue ;; esac
+    IFACES="$IFACES $n"
 done
+echo "[net] 检测到网口: ${IFACES:-无}"
 
 have_ipv4() { ip addr show "$1" 2>/dev/null | grep -q "inet "; }
+carrier_up() { [ "$(cat "/sys/class/net/$1/carrier" 2>/dev/null)" = "1" ]; }
 
-net_up() {
-    [ -n "${IFACE:-}" ] || return 0
-    ip link set "$IFACE" up 2>/dev/null || return 0
-    if command -v udhcpc >/dev/null 2>&1; then
-        udhcpc -i "$IFACE" -q -n -t 3 -T 3 -s /usr/share/udhcpc/default.script >/dev/null 2>&1 &
-        i=0
-        while [ "$i" -lt 20 ]; do
-            have_ipv4 "$IFACE" && break
-            sleep 1
-            i=$((i + 1))
-        done
+# 1) 所有网口 up，然后最多等 6 秒看有没有口插上线
+for n in $IFACES; do ip link set "$n" up 2>/dev/null || true; done
+i=0
+while [ "$i" -lt 6 ]; do
+    for n in $IFACES; do carrier_up "$n" && break 2; done
+    sleep 1
+    i=$((i + 1))
+done
+
+# 2) 有载波的口各自试 DHCP（3 次 × 3 秒）
+LINKED=""
+for n in $IFACES; do
+    carrier_up "$n" || continue
+    LINKED="$LINKED $n"
+    command -v udhcpc >/dev/null 2>&1 || continue
+    udhcpc -i "$n" -q -n -t 3 -T 3 -s /usr/share/udhcpc/default.script >/dev/null 2>&1 || true
+done
+[ -n "$LINKED" ] || echo "[net] 6 秒内没有任何网口检测到载波（网线没插？插到 LAN 口 0-3 任意一个）"
+
+# 3) 一个都没拿到地址 → 静态兜底 + dnsmasq 给直连的电脑发地址
+got=0
+for n in $IFACES; do have_ipv4 "$n" && got=1; done
+if [ "$got" = "0" ] && [ -n "$IFACES" ]; then
+    FB=""
+    for n in $LINKED; do FB="$n"; break; done
+    [ -n "$FB" ] || { for n in $IFACES; do FB="$n"; break; done; }
+    echo "[net] DHCP 没拿到地址 → 静态兜底 $FB = 192.168.99.99/24"
+    ip addr add 192.168.99.99/24 dev "$FB" 2>/dev/null || true
+    if command -v dnsmasq >/dev/null 2>&1; then
+        mkdir -p /var/lib/misc 2>/dev/null || true
+        dnsmasq --keep-in-foreground --conf-file=/dev/null --port=0 \
+                --interface="$FB" --bind-interfaces \
+                --no-resolv --no-hosts \
+                --dhcp-range=192.168.99.100,192.168.99.200,255.255.255.0,12h \
+                --dhcp-leasefile=/tmp/dnsmasq.leases \
+                --dhcp-option=3,192.168.99.99 --dhcp-option=6,192.168.99.99 \
+                --dhcp-authoritative --log-facility=/tmp/dnsmasq.log \
+                >>/tmp/dnsmasq.log 2>&1 &
+        sleep 1
+        if pgrep -f "dnsmasq .*192.168.99" >/dev/null 2>&1; then
+            echo "[net] dnsmasq DHCP 服务器已在 $FB 上启动：192.168.99.100-200（网线直连的电脑会自动拿到 IP）"
+        else
+            echo "[net] dnsmasq 没起来（看 /tmp/dnsmasq.log）；静态地址 192.168.99.99 仍可用"
+        fi
+    else
+        echo "[net] 没有 dnsmasq —— 直连电脑需要手工设 IP 192.168.99.100/24"
     fi
-    if ! have_ipv4 "$IFACE"; then
-        echo "[net] DHCP 没拿到地址，启用静态兜底 192.168.99.99/24（网线直连电脑后用这个地址访问）"
-        ip addr add 192.168.99.99/24 dev "$IFACE" 2>/dev/null || true
-    fi
-    echo "[net] $IFACE: $(ip addr show "$IFACE" 2>/dev/null | awk '/inet /{print $2}')"
-}
-net_up
+fi
+
+# 4) 打印每个有地址的网口
+for n in $IFACES; do
+    have_ipv4 "$n" || continue
+    echo "[net] $n: $(ip addr show "$n" 2>/dev/null | awk '/inet /{print $2}' | tr '\n' ' ')"
+done
 
 # ---------------------------------------------------------------------------
-#  网页终端：7681 = 安装向导，7682 = 命令行
+#  网页终端：80 = 安装向导（默认端口，浏览器直接开 http://板子IP/），81 = 命令行
 # ---------------------------------------------------------------------------
 if command -v ttyd >/dev/null 2>&1; then
-    ttyd -p 7681 -W -t fontSize=14 -t titleFixed="G68 安装向导" \
+    ttyd -p 80 -W -t fontSize=14 -t titleFixed="G68 安装向导" \
         /usr/local/bin/g68-installer.sh >/dev/null 2>&1 &
-    ttyd -p 7682 -W -t fontSize=14 -t titleFixed="G68 命令行" \
+    ttyd -p 81 -W -t fontSize=14 -t titleFixed="G68 命令行" \
         /bin/sh -l >/dev/null 2>&1 &
     sleep 1
-    echo "[web] http://$(ip addr show "${IFACE:-lo}" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1):7681  (安装向导)"
-    echo "[web] http://$(ip addr show "${IFACE:-lo}" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1):7682  (命令行)"
+    for n in $IFACES; do
+        have_ipv4 "$n" || continue
+        for a in $(ip addr show "$n" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1); do
+            echo "[web] http://$a/     (安装向导)"
+            echo "[web] http://$a:81/  (命令行)"
+        done
+    done
 else
     echo "[web] 没有 ttyd —— 只能用串口 shell"
 fi

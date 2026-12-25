@@ -1,0 +1,13 @@
+{
+	"admin/g68": {
+		"title": "系统安装",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "g68/install"
+		},
+		"depends": {
+			"acl": [ "luci-app-g68-installer" ]
+		}
+	}
+}

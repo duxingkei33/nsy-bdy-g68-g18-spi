@@ -2,3 +2,8 @@ config interface 'lan'
 	option device 'eth0'
 	option proto 'dhcp'
 	option hostname 'g68rescue'
+
+config interface 'lan2'
+	option device 'eth1'
+	option proto 'dhcp'
+	option hostname 'g68rescue'

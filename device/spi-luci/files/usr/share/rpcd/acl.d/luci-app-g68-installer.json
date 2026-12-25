@@ -1,0 +1,19 @@
+{
+	"luci-app-g68-installer": {
+		"description": "G68 磁盘安装（g68-install CLI + 进度日志 + 重启）",
+		"read": {
+			"file": {
+				"/usr/sbin/g68-install": [ "exec" ],
+				"/tmp/g68-install.log": [ "read" ],
+				"/tmp/g68-install.state": [ "read" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/g68-install": [ "exec" ],
+				"/sbin/reboot": [ "exec" ],
+				"/usr/bin/reboot": [ "exec" ]
+			}
+		}
+	}
+}

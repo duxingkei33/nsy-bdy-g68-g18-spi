@@ -5,6 +5,7 @@
 #    g68-install list                    磁盘列表（JSON）
 #    g68-install install <盘名> [--bg]   把本应急系统装到该盘（GPT + ext4 + 内核/dtb + extlinux）
 #    g68-install image <url|路径> <盘名> [--bg]   整盘写入现成 .img / .img.gz
+#    g68-install images                  本地能找到的镜像文件（JSON，/mnt /media /root /tmp 里的 *.img*）
 #    g68-install status                  上次/当前操作进度（JSON，给网页轮询）
 #    g68-install log [行数]               日志尾部
 #
@@ -68,11 +69,34 @@ is_running() {
 	[ -n "$p" ] && kill -0 "$p" 2>/dev/null
 }
 
+# "3/6 copy-rootfs" → step=3/6 percent=50
+progress_pct() {
+	_p=$(progress_line)
+	[ -n "$_p" ] || { printf "0"; return; }
+	printf '%s\n' "$_p" | awk '{n=split($1,a,"/"); if (n==2 && a[2]+0>0) printf "%d", a[1]*100/a[2]; else printf "0"}'
+}
+
 status_json() {
 	run=false; is_running && run=true
 	rc=$(cat "$STAT" 2>/dev/null || echo -)
-	printf '{"running":%s,"progress":"%s","exit":"%s","log_tail":"%s"}\n' \
-		"$run" "$(progress_line | jsq)" "$rc" "$(tail_log 25)"
+	printf '{"running":%s,"step":"%s","percent":%s,"progress":"%s","exit":"%s","log_tail":"%s"}\n' \
+		"$run" "$(progress_line | awk '{print $1}' | jsq)" "$(progress_pct)" \
+		"$(progress_line | jsq)" "$rc" "$(tail_log 25)"
+}
+
+# 本地镜像文件（网页里给个下拉选，省得手打路径）
+json_images() {
+	sep=''
+	printf '['
+	for f in /mnt/*.img /mnt/*.img.gz /media/*/*.img /media/*/*.img.gz \
+		/media/*.img /media/*.img.gz /root/*.img /root/*.img.gz /tmp/*.img /tmp/*.img.gz; do
+		[ -f "$f" ] || continue
+		sz=$(wc -c < "$f" 2>/dev/null || echo 0)
+		mb=$(awk -v s="$sz" 'BEGIN { printf "%.0f", s / 1048576 }')
+		printf '%s{"path":"%s","size_mb":%s}' "$sep" "$(printf '%s' "$f" | jsq)" "$mb"
+		sep=','
+	done
+	printf ']\n'
 }
 
 # ---- install / image 的实际动作（由 --bg 时在后台跑） ----
@@ -101,6 +125,8 @@ run_image() {
 	: > "$LOG"
 	[ -b "/dev/$pick" ] || { echo "没有 /dev/$pick" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
 	dev="/dev/$pick"
+	progress "1/1 write-image $src -> $dev"
+	log "g68-install image: $src -> $dev"
 	case "$src" in
 		http://*|https://*)
 			case "$src" in
@@ -118,6 +144,7 @@ run_image() {
 			;;
 	esac
 	sync
+	if [ "$rc" = 0 ]; then progress "1/1 done"; log "OK: 镜像已写入 $dev"; else log "FAIL: 写入 $dev 失败 rc=$rc"; fi
 	echo "$rc" > "$STAT"
 	return "$rc"
 }
@@ -138,6 +165,7 @@ spawn_bg() {
 cmd="${1:-}"; [ $# -gt 0 ] && shift
 case "$cmd" in
 	list|disks)   json_disks ;;
+	images)       json_images ;;
 	status)       status_json ;;
 	log)          tail -n "${1:-40}" "$LOG" 2>/dev/null ;;
 	install)
@@ -156,7 +184,7 @@ case "$cmd" in
 		esac
 		;;
 	*)
-		echo "用法: g68-install {list|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|status|log [n]}"
+		echo "用法: g68-install {list|images|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|status|log [n]}"
 		exit 2
 		;;
 esac

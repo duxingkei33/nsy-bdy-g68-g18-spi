@@ -1,18 +1,30 @@
 #!/bin/sh /etc/rc.common
 # =============================================================================
-#  网线插上就能用：所有网口都试 DHCP，拿不到地址就兜底静态地址 + 自己当 DHCP 服务器
+#  网线插上就能用（v0.3：秒级判定，不再干等 18 秒）
 #
-#  · 板子：RTL8367S 交换芯片（4 LAN + 1 WAN，无驱动走默认 VLAN）+ RK3568 两个 GMAC
-#    → eth0（CPU口6 SGMII 固定千兆）、eth1（CPU口7 RGMII）
-#  · /etc/config/network 里 lan=eth0、lan2=eth1 都是 proto dhcp，netifd 已经在要地址了；
-#    本脚本等 18 秒：
-#      ① 任一网口拿到 IPv4 → 直接打印地址，结束（插家里路由器/直连有 DHCP 的交换机都用这条）
-#      ② 一个都没拿到 → 给第一个有载波的网口配静态 192.168.99.99/24，
-#         并在该口起 dnsmasq 只做 DHCP（192.168.99.100-200，网关/DNS=192.168.99.99）
-#         → 笔记本/手机插网线自动拿到 IP，浏览器开 http://192.168.99.99/ 即可
-#  只会用第一个有载波的网口当兜底口；没有载波就用第一个非 lo 网口（插线后还能访问）
+#  板子：RTL8367S 交换芯片（4 LAN + 1 WAN，无驱动走默认 VLAN）+ RK3568 两个 GMAC
+#        → eth0（CPU口6 SGMII 固定千兆）、eth1（CPU口7 RGMII）
+#
+#  流程：
+#    ① 并行「主动探测」：对每个有载波的网口各发一次 DHCPDISCOVER（busybox udhcpc，
+#       1 秒超时、只记录是谁应答的不配置网卡）。netifd 自己的 udhcpc 是 `-t 0`
+#       永不放弃，所以拿它当"有没有服务器"的判定会白等 18 秒 → 我们用独立探测。
+#    ② 有服务器应答 → 等 netifd 把地址配上（正常 1 秒内）；万一它慢了，直接拿探测
+#       时记下的租约自己 ip addr/route 配上，保证浏览器马上能开。
+#    ③ 3~4 秒内一个应答都没有 → 立刻给第一个有载波的网口配 192.168.99.99/24 并起
+#       dnsmasq 只做 DHCP（192.168.99.100-200，网关/DNS=自己的 .99）→ 笔记本插网线
+#       自动拿 IP，浏览器开 http://192.168.99.99/ 即可。
+#    ④ 兜底期间持续 2 分钟每 5 秒复探一次：若发现「外部」服务器（serverid 不是
+#       192.168.99.99，说明公司/家里的路由器其实在，只是刚才慢了），立刻关掉
+#       自己的 dnsmasq、撤掉静态地址，改用 DHCP 地址，绝不在正常网络里乱发 IP。
 # =============================================================================
 START=99
+
+PROBE_SH=/tmp/g68-udhcpc-probe.sh
+SRV=/tmp/g68-dhcp-servers
+PROBE_PID=/tmp/g68-udhcpc-probe.pid
+DSMPID=/tmp/g68-dnsmasq.pid
+FBIP=192.168.99.99
 
 netdevs() {
 	for d in /sys/class/net/*; do
@@ -23,59 +35,151 @@ netdevs() {
 }
 
 has_ipv4() { ip addr show "$1" 2>/dev/null | grep -q 'inet '; }
+any_ipv4() {
+	for n in $(netdevs); do has_ipv4 "$n" && return 0; done
+	return 1
+}
 carrier_up() { [ "$(cat "/sys/class/net/$1/carrier" 2>/dev/null)" = 1 ]; }
+carriers() { for n in $(netdevs); do carrier_up "$n" && echo "$n"; done; }
+
+mask2prefix() {
+	awk -v m="${1:-255.255.255.0}" 'BEGIN {
+		n = split(m, o, "."); p = 0
+		for (i = 1; i <= n; i++) { v = o[i] + 0; while (v > 0) { p++; v = int(v / 2) } }
+		printf "%d", (p > 0 ? p : 24)
+	}'
+}
+
+print_urls() {
+	for n in $(netdevs); do
+		has_ipv4 "$n" || continue
+		for a in $(ip addr show "$n" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p'); do
+			echo "[g68] $n: http://$a/   (LuCI · root / $(cat /etc/g68-pass 2>/dev/null))"
+			echo "[g68] $n: http://$a:7681/  (ttyd 命令行)"
+		done
+	done
+}
+
+# udhcpc 回调：只记录「谁应答的 + 拿到什么」，不配置网卡（配置归 netifd）
+mkprobe() {
+	cat > "$PROBE_SH" <<'EOS'
+#!/bin/sh
+# $1 = deconfig|bound|renew|leasefail|nak ...
+case "$1" in
+bound|renew)
+	echo "${interface:-?} ${serverid:-?} ${ip:-?} ${subnet:-255.255.255.0} ${router:-}" >> /tmp/g68-dhcp-servers
+	;;
+esac
+exit 0
+EOS
+	chmod +x "$PROBE_SH"
+}
+
+# 一次探测：1 秒超时，有服务器应答就会往 $SRV 写一行
+probe_once() {
+	udhcpc -i "$1" -n -q -t 1 -T 1 -s "$PROBE_SH" -p "$PROBE_PID" \
+		-x "hostname:g68rescue" >/dev/null 2>&1
+}
+
+# 用探测时记下的租约自己配网卡（netifd 还没配上的兜底）
+apply_lease() {
+	while read -r ifc sid ip sub rtr; do
+		[ -n "$ifc" ] && [ -n "$ip" ] && [ "$ip" != "?" ] || continue
+		ip link set "$ifc" up 2>/dev/null
+		ip addr add "$ip/$(mask2prefix "$sub")" dev "$ifc" 2>/dev/null
+		[ -n "$rtr" ] && ip route replace default via "$rtr" dev "$ifc" 2>/dev/null
+		echo "[g68] 用探测拿到的租约直接配网卡：$ifc $ip/$(mask2prefix "$sub") gw ${rtr:-无}"
+		return 0
+	done < "$SRV"
+	return 1
+}
+
+dnsmasq_running() {
+	[ -s "$DSMPID" ] || return 1
+	kill -0 "$(cat "$DSMPID" 2>/dev/null)" 2>/dev/null
+}
 
 boot() {
 	(
-		# ① 等 netifd 的 DHCP 客户端（最多 18 秒）
-		i=0
-		while [ "$i" -lt 18 ]; do
-			for n in $(netdevs); do
-				has_ipv4 "$n" && break 2
-			done
-			sleep 1
-			i=$((i + 1))
+		t0=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
+		: > "$SRV"
+		mkprobe
+
+		# ---- ① 主动探测：最多 3 轮 × 1 秒，谁先应答算谁 ----
+		el=0
+		while [ "$el" -lt 3 ] && [ ! -s "$SRV" ]; do
+			c="$(carriers)"
+			if [ -n "$c" ]; then
+				for n in $c; do probe_once "$n" & done
+				wait
+			else
+				sleep 1
+			fi
+			el=$((el + 1))
 		done
 
-		got=0
-		for n in $(netdevs); do
-			has_ipv4 "$n" || continue
-			got=1
-			for a in $(ip addr show "$n" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p'); do
-				echo "[g68] $n: http://$a/   (LuCI · root / $(cat /etc/g68-pass 2>/dev/null))"
-				echo "[g68] $n: http://$a:7681/  (ttyd 命令行)"
+		# ---- ② 有服务器 → 等 netifd 配地址，超时就自己配 ----
+		if [ -s "$SRV" ]; then
+			j=0
+			while [ "$j" -lt 4 ] && ! any_ipv4; do
+				sleep 1
+				j=$((j + 1))
 			done
-		done
-		[ "$got" = 1 ] && exit 0
+			any_ipv4 || apply_lease
+			echo "[g68] DHCP 模式（$(cut -d' ' -f2 "$SRV" | head -1) 应答，用时约 $el s）"
+			print_urls
+			exit 0
+		fi
 
-		# ② 没有任何地址 → 静态兜底 + dnsmasq DHCP 服务器
-		FB=""
-		for n in $(netdevs); do carrier_up "$n" && { FB="$n"; break; }; done
-		[ -n "$FB" ] || FB=$(netdevs | head -1)
+		# ---- ③ 没有服务器 → 静态兜底 + 自带 DHCP 服务器 ----
+		FB="$(carriers | head -1)"
+		[ -n "$FB" ] || FB="$(netdevs | head -1)"
 		[ -n "$FB" ] || exit 0
 
 		ip link set "$FB" up 2>/dev/null
-		ip addr add 192.168.99.99/24 dev "$FB" 2>/dev/null
-		echo "[g68] DHCP 未拿到地址 → $FB 兜底静态 192.168.99.99/24"
+		ip addr add "$FBIP/24" dev "$FB" 2>/dev/null
+		t1=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
+		echo "[g68] 未发现 DHCP 服务器（探测 ~${el}s）→ $FB 兜底静态 $FBIP/24"
 
 		if [ -x /usr/sbin/dnsmasq ]; then
 			/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/dev/null --port=0 \
 				--interface="$FB" --bind-interfaces --no-resolv --no-hosts \
 				--dhcp-range=192.168.99.100,192.168.99.200,255.255.255.0,12h \
 				--dhcp-leasefile=/tmp/dnsmasq.leases \
-				--dhcp-option=3,192.168.99.99 --dhcp-option=6,192.168.99.99 \
+				--dhcp-option=3,$FBIP --dhcp-option=6,$FBIP \
 				--dhcp-authoritative --log-facility=/tmp/dnsmasq.log \
-				>/dev/null 2>&1 &
+				--pid-file="$DSMPID" >/dev/null 2>&1 &
 			sleep 1
-			if pgrep -f 'dnsmasq .*192.168.99' >/dev/null 2>&1; then
+			if dnsmasq_running; then
 				echo "[g68] dnsmasq DHCP 已在 $FB 启动：192.168.99.100-200（网线直连的电脑会自动拿到 IP）"
 			else
-				echo "[g68] dnsmasq 没起来（看 /tmp/dnsmasq.log）；静态 192.168.99.99 仍可用"
+				echo "[g68] dnsmasq 没起来（看 /tmp/dnsmasq.log）；静态 $FBIP 仍可用"
 			fi
 		fi
 
-		echo "[g68] $FB: http://192.168.99.99/   (LuCI · root / $(cat /etc/g68-pass 2>/dev/null))"
-		echo "[g68] $FB: http://192.168.99.99:7681/  (ttyd 命令行)"
+		echo "[g68] $FB: http://$FBIP/   (LuCI · root / $(cat /etc/g68-pass 2>/dev/null))"
+		echo "[g68] $FB: http://$FBIP:7681/  (ttyd 命令行)"
+
+		# ---- ④ 2 分钟内每 5 秒复探：发现外部服务器就收摊，别乱发地址 ----
+		[ -x /usr/sbin/dnsmasq ] && dnsmasq_running || exit 0
+		w=0
+		while [ "$w" -lt 24 ]; do
+			sleep 5
+			for n in $(carriers); do
+				probe_once "$n"
+			done
+			if awk -v me="$FBIP" '$2 != me && $2 != "?" {f=1} END {exit !f}' "$SRV" 2>/dev/null; then
+				kill "$(cat "$DSMPID" 2>/dev/null)" 2>/dev/null
+				ip addr del "$FBIP/24" dev "$FB" 2>/dev/null
+				echo "[g68] 检测到外部 DHCP 服务器 → 已关闭自带 dnsmasq、撤掉静态地址，改用 DHCP"
+				j=0
+				while [ "$j" -lt 8 ] && ! any_ipv4; do sleep 1; j=$((j + 1)); done
+				any_ipv4 || apply_lease
+				print_urls
+				exit 0
+			fi
+			w=$((w + 1))
+		done
 		exit 0
 	) &
 }

@@ -1,5 +1,34 @@
 # CHANGELOG —— SPI 应急系统 B 方案（OpenWrt + LuCI）
 
+## v0.3（2026-12-25）网络秒级兜底 + 装盘向导补全
+
+- **网络：18s 盲等 → 主动探测**。netifd 自己的 `udhcpc` 是 `-t 0`（永不放弃），拿它当
+  「有没有 DHCP 服务器」的判定只能干等；现在 `g68-fallback` 自己发探测
+  （`udhcpc -n -q -t 1 -T 1 -s <只记租约的回调>`，有载波的网口并行、最多 3 轮 × 1s）：
+  - 有人应答 → 等 netifd 配地址（正常 1s 内）；**netifd 慢了就直接用探测记下的租约
+    自己 `ip addr add` + `ip route replace default`**
+  - 无人应答（≈3s）→ 立刻第一个有载波的口配 `192.168.99.99/24` + 起 dnsmasq
+  - **兜底后 2 分钟内每 5s 复探**：一旦发现外部服务器（serverid ≠ 192.168.99.99）→ 立刻
+    关掉自带 dnsmasq、撤掉静态地址、改走 DHCP（不在公司/家里的正常网络里乱发 IP）
+- **装盘向导补全**（LuCI 安装页）：
+  - 新增「写入现成系统镜像」：`g68-install images` 扫 `/mnt /media /root /tmp` 的
+    `*.img(.gz)` 出 JSON，页面给 URL 输入框 + 本地文件下拉 → 确认弹窗 → `image <src> <盘> --bg`
+  - `status` 增加 `step` / `percent` 字段（`3/6 mount` → 50%），页面画百分比进度条
+  - 完成后出现「重启进入新系统」按钮（带二次确认）
+  - **修 bug**：无日志时 `percent` 输出空值 → `"percent":,` JSON 非法 → 页面解析直接失败
+- **新增「命令行」菜单页**：`menu.d/luci-app-g68-shell.json` + `view/g68/shell.js`，
+  把 ttyd(:7681) 内嵌成 iframe → **80 端口单一入口，鼠标点进去**，不用手打端口
+  （ttyd 默认不启用 `--url-arg`，`?arg=` 注入不可用）
+- **补 `wget`**：OpenWrt 的 busybox 没编 wget，`image <url>` 原来必失败。`luci-rootfs.py`
+  SEEDS 加 `uclient-fetch`，并手工补 opkg 的 `Alternatives` 软链
+  `/usr/bin/wget → /bin/uclient-fetch`（只有 http，没有 TLS 库）
+- **新增桩测试**：`test-g68-fallback.sh`（5 场景 16 项：有服务器/直连无服务器/无载波/
+  服务器迟到 8s/有服务器但 netifd 配不上）、`test-g68-install.sh`（list/images/status 的
+  JSON 合法性 4 项），本地全绿
+- 体积：initramfs 5.58 MiB gz → `sys-luci.itb` 12,322,733 B（窗口 16 MiB，余 4.5 MiB）
+- **上板待确认**：shell 页 iframe 跨端口（80→7681）若被 ttyd 的 Origin 校验拦住，
+  需在 `etc/config/ttyd` 里把 `check_origin` 关掉
+
 ## v0.2（2026-12-25）网络拉齐 A v0.3 + 装盘（CLI + LuCI 页面）
 
 - **网络**：`etc/config/network` 加 `lan2`(eth1)，`99-g68-network` 把所有物理网口都写成 proto dhcp；

@@ -33,6 +33,8 @@ SEEDS = [
     "e2fsprogs", "sfdisk", "blkid", "lsblk", "fdisk",
     # 网线直连笔记本时自己当 DHCP 服务器（g68-fallback 起它）
     "dnsmasq",
+    # wget：给 g68-install image <url> 下载镜像用（OpenWrt 的 busybox 没编 wget）
+    "uclient-fetch",
 ]
 
 # 这些依赖由我们自己内核内建 / 不需要打包
@@ -229,6 +231,17 @@ def main():
             os.symlink(f"../init.d/{target}", lp)
         else:
             print(f"[luci-rootfs] 警告: /etc/init.d/{target} 不存在，跳过 {link}")
+
+    # --- opkg 的 Alternatives 我们没跑，这里手工补齐 ---
+    # uclient-fetch 包的 control 里写着 Alternatives: 200:/usr/bin/wget:/bin/uclient-fetch
+    uf = os.path.join(rootfs, "bin/uclient-fetch")
+    if os.path.exists(uf):
+        wg = os.path.join(rootfs, "usr/bin/wget")
+        os.makedirs(os.path.dirname(wg), exist_ok=True)
+        if os.path.lexists(wg):
+            os.remove(wg)
+        os.symlink("/bin/uclient-fetch", wg)
+        print("[luci-rootfs] /usr/bin/wget -> /bin/uclient-fetch（g68-install image 用）")
 
     # --- 瘦身 ---
     for p in ("usr/share/man", "usr/share/doc", "usr/lib/opkg", "var/opkg-lists", "tmp",

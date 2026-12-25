@@ -66,7 +66,7 @@ cat > "$out/sys-luci.its" <<ITS
 	images {
 		kernel-1 {
 			description = "Linux 6.6 (iStoreOS) rk3568-nsy-g68-plus";
-			data = /incbin(("$out/Image.gz"));
+			data = /incbin/("$out/Image.gz");
 			type = "kernel";
 			arch = "arm64";
 			os = "linux";
@@ -78,7 +78,7 @@ cat > "$out/sys-luci.its" <<ITS
 
 		fdt-1 {
 			description = "rk3568-nsy-g68-plus";
-			data = /incbin(("$out/g68.dtb"));
+			data = /incbin/("$out/g68.dtb");
 			type = "flat_dt";
 			arch = "arm64";
 			compression = "none";
@@ -87,7 +87,7 @@ cat > "$out/sys-luci.its" <<ITS
 
 		ramdisk-1 {
 			description = "OpenWrt 24.10.1 LuCI rootfs";
-			data = /incbin(("$out/initramfs.cpio.gz"));
+			data = /incbin/("$out/initramfs.cpio.gz");
 			type = "ramdisk";
 			arch = "arm64";
 			os = "linux";

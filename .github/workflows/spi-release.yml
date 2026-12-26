@@ -406,7 +406,7 @@ jobs:
             echo "### 产物"
             echo ""
             echo "- \`SPI-full-luci.img\` — 整片 32MiB（U-Boot + 应急系统），RKDevTool/SPINOR 写 0x0"
-            echo "- \`sys-luci.itb\` — 只换应急系统：U-Boot 里 \`fatload usb 0:1 0x00c00800 sys-luci.itb; bootm 0x00c00800\`"
+            echo "- \`sys-luci.itb\` — 只换应急系统：U-Boot 里 \`usb reset ; fatload usb 0:1 0x00c00800 sys-luci.itb ; bootm 0x00c00800\`"
             echo ""
             echo "### 起来之后"
             echo ""

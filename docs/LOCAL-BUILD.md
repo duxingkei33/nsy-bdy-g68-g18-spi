@@ -262,7 +262,7 @@ make -j$(nproc) package/boot/uboot-rockchip/compile
 4. 首次冷启接 TTL（`UART2 1500000 8-N-1`）看启动链；无外部可引导盘时会落到应急系统
    （网页 `http://<板子IP>/` 账号 root / 密码为空，命令行 `:8081`）。
 5. 只换应急系统时不用重烧整片：U-Boot 里
-   `fatload usb 0:1 0x00c00800 sys-luci.itb ; bootm 0x00c00800`。
+   `usb reset ; fatload usb 0:1 0x00c00800 sys-luci.itb ; bootm 0x00c00800`。
 
 ---
 

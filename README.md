@@ -298,6 +298,7 @@ sha256sum SPI.img
 
 ## 进阶文档
 
+- [docs/TODO-ci-reuse.md](docs/TODO-ci-reuse.md) —— **TODO / 优化评估**：CI「基线产物复用」（U-Boot / 内核不再每轮重编，改 rootfs 1 分钟出包）的可行性与分阶段清单。
 - [docs/LOCAL-BUILD.md](docs/LOCAL-BUILD.md) —— **本地编译指南**：这套系统在编什么、机器要求、一键脚本 `scripts/local-build.sh`、逐步命令（= CI）、时间预期、常见坑。
 - [docs/SPI-BOOT-NOTES.md](docs/SPI-BOOT-NOTES.md) —— SPI 冷启方案推理、求证、踩坑记录与真机验证状态。
 - [device/uboot/spi/v2/README.md](device/uboot/spi/v2/README.md) —— v2 候选的技术说明、行为定义与硬件验收要点。

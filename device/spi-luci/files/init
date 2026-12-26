@@ -16,7 +16,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # PID 1 的 stdout 就是个哑文件，日志上什么都看不到（v0.4 踩过）。
 log() {
     echo "$*"
-    { printf 'g68-init: %s\n' "$*" > /dev/kmsg; } 2>/dev/null || true
+    { printf 'g68-init: %s\n' "$*" >> /dev/kmsg; } 2>/dev/null || true
 }
 
 mount -t proc   proc   /proc 2>/dev/null

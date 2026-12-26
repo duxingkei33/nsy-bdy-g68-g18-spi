@@ -41,9 +41,15 @@ VFAT/EXFAT/DEVTMPFS/INITRD/USB_UAS 由 `kernel-config-enable.py` 在 CI 里补�
 | `http://<板子IP>:8081/` | 命令行（`/bin/sh -l`） |
 | 串口 TTY UART2 1500000 | 也是 shell，`g68-installer` 可手动起 |
 
-网络（v0.3 起）：**所有网口都拉起来**（eth0/eth1，RTL8367S 交换芯片无驱动走默认 VLAN，
-4 个 LAN 口 + WAN 口都通到 CPU 口），各自 `udhcpc` 试 DHCP；插家里路由器 LAN 口就拿到
-路由器地址（可直接 `wget` 下网络镜像）。
+网络（v0.6 起）：内核**内建**了交换芯片驱动（`CONFIG_SWCONFIG` / `CONFIG_RTL8366_SMI` /
+`CONFIG_RTL8367B_PHY` 全部 `=y`，不是 `=m` —— 最小系统里没有任何 .ko），5 个物理网口
+（0-3 LAN / 4 WAN，全挂在 RTL8367S 后面）由驱动按 DT 的 `cpu_port = <6>` 归到 SGMII 那路
+→ `eth0`。所以「网线插任意 LAN 口 + 各自 `udhcpc` 试 DHCP；插家里路由器 LAN 口就拿到
+路由器地址」才是真的成立（v0.5 及以前驱动没内建，交换芯片停在出厂状态，`eth0` RX 恒为 0，
+只有静态 192.168.99.99 兜底能连上网页）。
+
+`eth1`（CPU 口 7 / RGMII → gmac0）在本内核里 `stmmac: Failed to reset the dma`，
+打不开；它不在最小系统的通路里，默认 VLAN 也不用它。
 
 一个口都没拿到地址时（例如网线**直连**笔记本）：静态兜底 `192.168.99.99/24` +
 **dnsmasq DHCP 服务器**（`192.168.99.100-200`，网关/DNS 都给 192.168.99.99）——

@@ -28,6 +28,14 @@ ENABLE = [
     "EXFAT_FS",
     "NLS_CODEPAGE_437",
     "NLS_UTF8",
+    # 板载 RTL8367S 交换芯片的驱动 —— 必须**内建 =y**，不能是 =m：
+    # 最小系统里没有任何 .ko，5 个物理网口全挂在交换芯片后面，没有驱动时
+    # 交换芯片停在出厂状态，CPU 口(eth0) 一个包也收不到（v0.5 上板 RX=0 就是这个）。
+    # 符号定义见 iStoreOS target/linux/generic/hack-6.6/700-swconfig_switch_drivers.patch：
+    #   SWCONFIG(框架) / RTL8366_SMI(MDIO 访问) / RTL8367B_PHY(芯片驱动，select SWCONFIG)
+    "SWCONFIG",
+    "RTL8366_SMI",
+    "RTL8367B_PHY",
     # NVMe-USB 硬盘盒 / UAS 读卡器：不开就只能回落 BOT，装系统慢一大截
     "USB_UAS",
     # SPI NOR 的 mtd 分区（安装器从 SPI 的 FIT 里取内核）已由 iStoreOS 的

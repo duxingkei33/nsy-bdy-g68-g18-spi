@@ -233,6 +233,16 @@ def main():
         sys.exit(f"REJECTED: KERNEL_POS 处的数据不是合法 gzip: {e}")
     if kper[0x38:0x3C] != b"ARM\x64":
         sys.exit("REJECTED: 内核解压后没有 ARM64 Image magic")
+    # 交换机驱动必须**内建**进内核 Image（不是 .ko）——最小系统里一个模块都没有。
+    # 板子的 5 个物理网口全挂在 RTL8367S 后面，没有这个驱动时交换芯片停在出厂
+    # 状态，CPU 口(eth0) 收不到任何包（v0.5 上板 RX=0 = 就是这个）。
+    # 两条字符串都来自内建的 rtl8367b.c / rtl8366_smi.c：of_device_id 的
+    # compatible 与 init_vlan 失败时的 dev_err。缺任一条 ⇒ 驱动是 =m 或没编。
+    for anchor in (b"realtek,rtl8367s", b"VLAN initialization failed"):
+        if anchor not in kper:
+            sys.exit(f"REJECTED: 内核里找不到 RTL8367S 交换驱动锚点 {anchor!r}"
+                     " —— 驱动没内建（CONFIG_SWCONFIG/RTL8366_SMI/RTL8367B_PHY 必须是 =y），"
+                     "5 个网口全会不通")
     # 内核必须落在 U-Boot 的 16MiB 读取窗口里（装着它的 SPI 区域要能整段读到）
     if kpos + ksize > READ_WINDOW or dpos + dsize > READ_WINDOW:
         sys.exit("REJECTED: 内核/dtb 超出 SPI 读取窗口")

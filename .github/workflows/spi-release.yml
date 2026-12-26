@@ -301,6 +301,18 @@ jobs:
           make -j"$(nproc)" toolchain/install 2>&1 | tail -10
           make -j"$(nproc)" target/linux/compile V=s 2>&1 | tee ../kernel-build.log | tail -60
 
+      - name: 核对 RTL8367S 交换驱动已内建（=y，不是 =m）
+        run: |
+          set -euo pipefail
+          CFG=$(ls istoreos/build_dir/target-*/linux-rockchip_armv8/linux-*/.config 2>/dev/null | head -1 || true)
+          [ -n "$CFG" ] || { echo "::error::找不到内核 .config（build_dir 路径变了？）"; exit 1; }
+          echo "内核 .config: $CFG"
+          grep -E '^CONFIG_(SWCONFIG|RTL8366_SMI|RTL8367B_PHY)=' "$CFG" || true
+          for s in SWCONFIG RTL8366_SMI RTL8367B_PHY; do
+            grep -qx "CONFIG_$s=y" "$CFG" || {
+              echo "::error::CONFIG_$s 不是 =y —— 交换芯片没内建驱动，5 个网口全会不通"; exit 1; }
+          done
+
       - name: 组装 initramfs + sys.itb
         run: |
           set -euo pipefail
@@ -413,6 +425,18 @@ jobs:
           make -j"$(nproc)" tools/install 2>&1 | tail -3
           make -j"$(nproc)" toolchain/install 2>&1 | tail -5
           make -j"$(nproc)" target/linux/compile V=s 2>&1 | tee ../kernel-build.log | tail -40
+
+      - name: 核对 RTL8367S 交换驱动已内建（=y，不是 =m）
+        run: |
+          set -euo pipefail
+          CFG=$(ls istoreos/build_dir/target-*/linux-rockchip_armv8/linux-*/.config 2>/dev/null | head -1 || true)
+          [ -n "$CFG" ] || { echo "::error::找不到内核 .config（build_dir 路径变了？）"; exit 1; }
+          echo "内核 .config: $CFG"
+          grep -E '^CONFIG_(SWCONFIG|RTL8366_SMI|RTL8367B_PHY)=' "$CFG" || true
+          for s in SWCONFIG RTL8366_SMI RTL8367B_PHY; do
+            grep -qx "CONFIG_$s=y" "$CFG" || {
+              echo "::error::CONFIG_$s 不是 =y —— 交换芯片没内建驱动，5 个网口全会不通"; exit 1; }
+          done
 
       - name: 拼 OpenWrt+LuCI rootfs → sys-luci.itb
         run: |

@@ -432,6 +432,16 @@ def main():
             sys.exit("REJECTED: FDT 分量开头不是 dtb magic")
         if kpos + ksize > READ_WINDOW or dpos + dsize > READ_WINDOW:
             sys.exit("REJECTED: 内核/dtb 超出 SPI 读取窗口")
+        # 交换机驱动必须内建（=y）进内核 Image —— 最小救援系统里没有任何 .ko，
+        # 5 个物理网口全在 RTL8367S 后面，驱动缺失 ⇒ CPU 口收不到包（v0.5 RX=0）。
+        try:
+            kper = gzip.decompress(kblob)
+        except Exception as e:  # noqa: BLE001
+            sys.exit(f"REJECTED: KERNEL_POS 处的数据不是合法 gzip: {e}")
+        for anchor in (b"realtek,rtl8367s", b"VLAN initialization failed"):
+            if anchor not in kper:
+                sys.exit(f"REJECTED: 内核里找不到 RTL8367S 交换驱动锚点 {anchor!r}"
+                         " —— CONFIG_SWCONFIG/RTL8366_SMI/RTL8367B_PHY 必须 =y，5 个网口会全不通")
 
     print(f"PASS: {p.name} {len(raw)} 字节 ({len(raw)/1048576:.2f} MiB)")
     print(f"      initramfs {len(ram_data)/1048576:.2f} MiB (未压缩), 条目 {len(entries)}")

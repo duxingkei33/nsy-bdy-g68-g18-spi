@@ -1,5 +1,17 @@
 # CHANGELOG —— SPI 应急系统 B 方案（OpenWrt + LuCI）
 
+## v0.6（2026-12-26）网络：内核内建 RTL8367S 交换驱动（与 A 方案同批修）
+
+B 方案与 A 共用同一个内核 Image，所以 netifd 跑起来也没用 —— 5 个物理网口全在
+RTL8367S 后面，`CONFIG_RTL8367B_PHY` 是 `=m`（.ko）而 initramfs 里没有模块，
+交换芯片从没被初始化过，`eth0` RX 恒为 0。
+
+改动与 A 一致（A 的 CHANGELOG v0.6 里有完整根因）：
+`kernel-config-enable.py` 强制 `SWCONFIG`/`RTL8366_SMI`/`RTL8367B_PHY =y`；
+`rtl8367b.c` 读 DT 的 `cpu_port`；`rtl8366_smi.c` 无效 cpu_port 时退化成全口同 VLAN；
+DTS `cpu_port = <6>`（SGMII→eth0）；`verify-luci.py` 加内核内建锚点断言
+（`realtek,rtl8367s` / `VLAN initialization failed`）。
+
 ## v0.5（2026-12-26）修**上板 panic**：`No working init found`（/init 没可执行位 + 缺 musl 加载器）
 
 上板（SPI 直启 sys-luci.itb）卡死，串口日志：

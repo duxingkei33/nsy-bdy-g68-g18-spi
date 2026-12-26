@@ -1,5 +1,55 @@
 # CHANGELOG —— SPI 兜底最小系统（g68 / g18）
 
+## v0.6（2026-12-26）上板能起来但 5 个网口全不通（`eth0` RX=0）
+
+v0.5 上板日志（U-Boot `fatload usb 0:1 0x00c00800 sys-v0.5-g68-local.itb` + `bootm`）：
+系统起来了、串口 shell 可用，但
+
+```
+[net] 检测到网口: eth0 eth1
+rk_gmac-dwmac fe010000.ethernet eth0: configuring for fixed/sgmii link mode
+rk_gmac-dwmac fe010000.ethernet eth0: Link is Up - 1Gbps/Full
+rk_gmac-dwmac fe2a0000.ethernet: Failed to reset the dma      ← eth1 打不开（另一件事）
+[net] DHCP 没拿到地址 → 静态兜底 eth0 = 192.168.99.99/24
+eth0: RX packets 0 / TX packets 8   ← 一个包都没收到
+```
+
+**根因：交换芯片驱动是 `=m`（.ko），最小系统里一个模块都没有 → RTL8367S 从没被初始化**
+
+板子的 5 个物理网口全在 RTL8367S 后面，内核只看到 RK3568 的两个 GMAC；
+`device/kernel-config` 里 `CONFIG_SWCONFIG=m` / `CONFIG_RTL8366_SMI=m` /
+`CONFIG_RTL8367B_PHY=m` 是给全量固件当 kmod 用的，`build-sys.sh` 组的 initramfs 里
+不带任何 `.ko`（`kernel-build.log` 里就是 `CC [M] drivers/net/phy/rtl8367b.o`）。
+交换芯片停在出厂状态，CPU 口（port6 SGMII）不会把 LAN 口的流量送过来。
+
+顺带挖出两个**就算把驱动内建了也不通**的坑：
+
+1. **`cpu_port` 属性根本没人读**：`rtl8367b_probe()` 里写死 `smi->cpu_port = UINT_MAX`，
+   DT 里的 `cpu_port = <7>` 被无视。`rtl8366_init_vlan()` 于是拿 `1 << UINT_MAX` 当
+   成员位图 → 每个端口各自一个只有自己的 VLAN → 物理口之间完全隔离、CPU 收不到任何包。
+   最小系统里 `netifd`/`swconfig` 都不跑，没人去重配 VLAN，这个默认值会永久生效。
+2. 默认 VLAN 的 CPU 口写的是 **7（RGMII → gmac0/eth1）**，而 eth1 在本内核里
+   `Failed to reset the dma` 起不来；能用的只有 **6（SGMII → gmac1/eth0）**。
+
+修法：
+
+1. `kernel-config-enable.py`：把 `SWCONFIG` / `RTL8366_SMI` / `RTL8367B_PHY` 加进
+   `ENABLE`，最小系统内核里三者强制 `=y`（全量固件走 build.yml，仍然是 kmod `=m`）
+2. `device/kernel-files/.../rtl8367b.c`：`rtl8367b_probe()` 读 DT 的 `cpu_port`
+   （原来硬写 `UINT_MAX`）
+3. `device/kernel-files/.../rtl8366_smi.c`：`rtl8366_init_vlan()` 在 `cpu_port` 无效
+   （`>= num_ports`）时退化成「整片交换机 VLAN 1、全口 untag」的傻瓜交换机，不再产生
+   「每口一个独立 VLAN」的坏默认值
+4. `device/kernel-dts/rk3568-nsy-g68-plus.dts`：`cpu_port = <7>` → `<6>`（挂 eth0 那条
+   SGMII；全量固件由 board.d 自己配 VLAN，不受默认值影响）
+5. `/init`：DHCP 前 `sleep 3`（交换芯片内部 PHY 要 2-3 秒自协商）+ `udhcpc -t 5`；
+   开机日志加 `dmesg | grep rtl8367/switch0/using MDIO` 与 `eth1 ... dma` 两段诊断；
+   dnsmasq 起不来时把 `/tmp/dnsmasq.log` 末尾 5 行打到串口（之前只提示"看日志"）
+6. 守卫：`verify-sys.py` / `verify-luci.py` 解压内核 Image 后断言里面必须有
+   `realtek,rtl8367s` 与 `VLAN initialization failed`（内建才在 Image 里，`=m` 只在 .ko）；
+   CI 两个编译 job 在 `target/linux/compile` 后加一步 `grep -x CONFIG_xxx=y` 从内核
+   `.config` 硬断言，失败立刻红并打印原因
+
 ## v0.5（2026-12-26）修上板 `Attempted to kill init! exitcode=0x00000000`
 
 上板（U-Boot 里 `fatload usb 0:1 0x00c00800 sys-v0.4-g68.itb` + `bootm`）串口日志：

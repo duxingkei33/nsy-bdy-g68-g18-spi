@@ -2062,6 +2062,16 @@ static int  rtl8367b_probe(struct platform_device *pdev)
 	smi->ops = &rtl8367b_smi_ops;
 	smi->num_ports = RTL8367B_NUM_PORTS;
 	smi->cpu_port = UINT_MAX;
+	/* DT 里的 cpu_port 以前是**没人读**的（这里硬写 UINT_MAX）→ 默认 VLAN 全乱
+	 * （见 rtl8366_smi.c: rtl8366_init_vlan 的注释）。真正读出来：
+	 *   6 = SGMII 口 → RK3568 gmac1(eth0)；7 = RGMII 口 → gmac0(eth1)。
+	 * 注意必须先用 rtl8366_smi_probe() 里拿到的 of_node（pdev->dev.of_node 可用）。 */
+	if (pdev->dev.of_node) {
+		u32 cpu_port;
+
+		if (!of_property_read_u32(pdev->dev.of_node, "cpu_port", &cpu_port))
+			smi->cpu_port = cpu_port;
+	}
 	smi->num_vlan_mc = RTL8367B_NUM_VLANS;
 	smi->mib_counters = rtl8367b_mib_counters;
 	smi->num_mib_counters = ARRAY_SIZE(rtl8367b_mib_counters);

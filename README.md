@@ -7,9 +7,13 @@
 > **最新版 SPI 镜像**：[`spi-2026.12.21-r1`](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest)（Release 页标注 Latest），`SPI.img` SHA-256 `6a62c4b351049322bb4a19ce0d8369f643663a6091d1d49bf28352117eb952f4`。该版本由源码 `ddd98d5` 重新编译产出，与真机验证通过的补丁镜像**功能逐字节等价**（差异仅为编译时间戳与 FIT 分量 hash）。**请始终以 `spi-*` Release 的 `SPI.img` 为准**，不要用全量固件 Release 附带的同名旧文件。
 
 > [!IMPORTANT]
-> **SPI 应急系统（OpenWrt + LuCI）v0.6 已于 2026-12-26 真机验证**：SPI 冷启兜底系统能起、
-> 5 个网口可用、LuCI「系统安装」里把现成 `.img.gz` 整盘写进 U 盘 **100% 通过**（NVMe/PCIe 未测）。
-> 入口 → [SPI 应急系统（OpenWrt + LuCI）](#spi-应急系统openwrt--luci) ·
+> **SPI 应急系统（OpenWrt + LuCI）v0.6 已于 2026-12-26 真机验证**：
+> RKDevTool 强制按地址写 `SPI-full-luci-v0.6-g68-32MiB.img`（解压后 32 MiB）到 SPI `0x0` → 成功；
+> 冷启自动循环扫描各启动介质，**找不到外部可引导盘时落到 SPI 里的应急系统** → 成功；
+> 起来后自动 DHCP 拿 IP、LuCI 后台能登录；LuCI「系统安装」用 **http://** 把现成 `.img.gz` 整盘写进
+> U 盘 → **写入成功且重启能从 U 盘启动**。
+> （**U 盘本地文件**作镜像来源、NVMe/PCIe 目标盘：尚未真机走通/未测。）
+> 入口 → [SPI 应急系统（OpenWrt + LuCI）](#spi-应急系统openwrt--luci） ·
 > Release [`spi-luci-v0.6`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6)。
 
 > [!WARNING]
@@ -48,13 +52,15 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 
 | 场景 | 结果 |
 | --- | --- |
-| SPI 起 `sys-luci.itb` → LuCI / 串口 shell | ✅ 真机通过 |
+| RKDevTool **强制按地址**写 `SPI-full-luci-v0.6-g68-32MiB.img.gz`（解压后 32 MiB）到 SPI NOR `0x0` | ✅ **真机通过** |
+| 冷启自动循环扫描 `usb → mmc0 → nvme → dhcp`；全失败 → **落到 SPI `0x200000` 的应急系统** | ✅ **真机通过** |
+| 起来后 LuCI 后台能登录（root / `g68rescue`）、DHCP **自动拿到 IP** | ✅ **真机通过** |
 | 5 个物理网口（RTL8367S 交换芯片）→ `eth0` 拿地址 | ✅ v0.6 起（内核内建交换驱动 `=y`，见下） |
-| LuCI「系统安装」→ **写入现成镜像**：http 拉 `immortalwrt-…-sysupgrade.img.gz` 写 U 盘 `/dev/sda` | ✅ **真机 100% 通过（15 GiB U 盘）** |
-| 「写入现成镜像」的来源选 **U 盘里的本地文件** | ⚠ 逻辑已在脚本测试里通过，真机未复测 |
+| LuCI「系统安装」→ **写入现成镜像**：http 拉 `immortalwrt-…-sysupgrade.img.gz` 写 U 盘 `/dev/sda` | ✅ **真机通过（15 GiB U 盘，100%）** |
+| 写完重启 → **从该 U 盘启动进去** | ✅ **真机通过** |
+| 「写入现成镜像」的来源选 **U 盘里的本地文件**（先拷 `/tmp` 再写盘） | ⚠ **真机未走通**：目前只确认 `http://` 路径可用（成因待查，见 `device/spi-luci/README.md` 待办） |
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 脚本测试通过，真机未点过 |
 | NVMe / PCIe 目标盘 | ❌ 未测 |
-| 写完重启从该盘引导 | ❌ 未单独验证 |
 
 **产物**（Release [`spi-luci-v0.6`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6)）
 
@@ -74,12 +80,15 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 1. 侧栏「系统安装」→ 第 1 步选目标盘（`/dev/sda` = U 盘）
 2. 第 2 步「或者 · 写入现成系统镜像」填 **镜像 URL**（只有 `http://`，板子没有 TLS 库），
    例如 `http://<你的电脑IP>/immortalwrt-rockchip-armv8-nsy_g68-plus-ext4-sysupgrade.img.gz`
+   ——**这是目前真机确认可用的路径**（写入 U 盘 + 重启能起来都验过了）
 3. 点「把镜像写到选中磁盘…」→ 弹窗点「确认擦除…」→ 进度条 `1/1 write-image … (100%)`
 4. 也可以先把镜像放进 U 盘，用下拉里的**本地文件**：文件放 U 盘根目录或子目录（≤3 层），
    扩展名 `.img` / `.img.gz` / `.gz`（**大小写不敏感**，`IMG.GZ` 这类大写名也认）；
    页面会把 U 盘分区**只读**挂到 `/mnt/media*` 再扫（改完文件点「刷新」重新扫）。
    **本地文件一律先拷到 `/tmp`（内存）再写盘**——所以把装着镜像的那块 U 盘本身选成目标盘也不会
-   边读边写把自己写坏；`/tmp` 放不下会先报错、不碰目标盘
+  边读边写把自己写坏；`/tmp` 放不下会先报错、不碰目标盘
+   ⚠ **本地文件这条路真机还没走通**（2026-12-26 实测只验证了上面的 `http://` 路径），
+   `/tmp` 只有内存一半大小，大 gz 可能放不下 —— 待查。
 
 > 写现成镜像是**整盘 dd**，不做分区/格式化/引导配置：镜像本身必须自带引导
 > （Rockchip 官方 / immortalwrt / iStoreOS 的 `*-ext4-sysupgrade.img.gz` 都行）。

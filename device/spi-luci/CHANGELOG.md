@@ -1,5 +1,19 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-26 真机验证记录（用户实测，B 方案 v0.6）
+
+| 步骤 | 结果 |
+|---|---|
+| `SPI-full-luci-v0.6-g68-32MiB.img.gz` 解压成 32 MiB `.img` → `RKDevTool.exe` **强制按地址**写 SPI NOR `0x0` | ✅ |
+| 不插可引导盘冷启：U-Boot 自动循环扫描 `usb → mmc0 → nvme → dhcp`，全失败 → **落到 SPI `0x200000` 的应急系统** | ✅ |
+| 起来后自动 DHCP 拿 IP；LuCI 后台（root / `g68rescue`）能登录 | ✅ |
+| LuCI「系统安装」用 **http://** 载入 `.img.gz` 整盘写入 U 盘 `/dev/sda` → 重启能从该 U 盘启动 | ✅ |
+| 「写入现成系统镜像」来源选 **U 盘本地文件**（`cp /tmp` → `dd`） | ⚠ 真机未走通，目前只有 http 路径确认可用（成因待查） |
+
+待查方向：`/tmp` 是 tmpfs（≈内存一半），大 gz 可能 `cp` 就 ENOSPC；也可能是页面没扫到文件。
+改进思路：**只有源文件所在块设备 == 目标盘时才拷 `/tmp`**，源盘是另一块盘时直接流式读，
+既省内存又不存在边读边写自己的问题。
+
 ## v0.6 之后（2026-12-26，版本号不变）：修 pack job 失败（verify-full.py 搬家漏掉）+ 加前置自检
 
 - **`pack-luci` job 失败根因**：`device/spi-system/` 删掉时，`verify-full.py` 没跟着搬到

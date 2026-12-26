@@ -224,7 +224,14 @@ RKDevTool 识别到 Maskrom 后，把 `SPI.img`（32 MiB）从地址 `0x0` 写�
 
 ## 本地编译 SPI.img
 
-发布由 CI 完成，日常刷机无需编译。自行复现（Ubuntu 22.04，≥60 GB 磁盘）：
+发布由 CI 完成，日常刷机无需编译。
+
+> **完整本地编译指南（含 U-Boot + 内核 + 应急系统 + 合并整片）**：
+> [`docs/LOCAL-BUILD.md`](docs/LOCAL-BUILD.md) —— 一键脚本 `bash scripts/local-build.sh all`，
+> 或按阶段 `preflight / fetch / feeds / uboot / kernel / luci / pack` 单独跑，
+> 命令与 CI 的 `spi-release.yml` 一一对应。下面这段是最早的"只编 SPI.img"简版。
+
+只编 `SPI.img`（Ubuntu 22.04，≥60 GB 磁盘）：
 
 ```sh
 # 1. 依赖
@@ -291,6 +298,7 @@ sha256sum SPI.img
 
 ## 进阶文档
 
+- [docs/LOCAL-BUILD.md](docs/LOCAL-BUILD.md) —— **本地编译指南**：这套系统在编什么、机器要求、一键脚本 `scripts/local-build.sh`、逐步命令（= CI）、时间预期、常见坑。
 - [docs/SPI-BOOT-NOTES.md](docs/SPI-BOOT-NOTES.md) —— SPI 冷启方案推理、求证、踩坑记录与真机验证状态。
 - [device/uboot/spi/v2/README.md](device/uboot/spi/v2/README.md) —— v2 候选的技术说明、行为定义与硬件验收要点。
 - [device/uboot/spi/SCHEME-B.md](device/uboot/spi/SCHEME-B.md) —— SPI 引导目标形态、约束与回退方案。

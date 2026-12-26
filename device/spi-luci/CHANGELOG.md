@@ -1,5 +1,35 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-27 · 构建守卫：`build-luci.sh` 末尾自己跑一遍 `verify-luci.py`
+
+起因：用户刷 v0.4（`spi-luci-v0.4`，两条消息里引用的那个 Release）上板，串口死在这里：
+
+```
+Failed to execute /init (error -13)      ← EACCES：cpio 里 /init 是 0644，没 +x
+Run /sbin/init … Run /bin/sh …
+Kernel panic - not syncing: No working init found
+```
+
+拆 `sys-luci-v0.4-g68.itb` 的 cpio 核实（实测数据）：
+
+| 版本 | cpio 里 `init` | `etc/init.d/rcS` | `lib/ld-musl-aarch64.so.1` | `/dev/console` |
+|---|---|---|---|---|
+| v0.1 ~ **v0.4** | **100644（无 +x）** | 100644 | **缺** | 缺（普通文件都没有） |
+| v0.6 / v0.6.1 / v0.6.2 | 100755 | 100755 | 100755 | 字符设备 20600 |
+
+即 v0.4 的 rootfs **两个致命伤**同时在场：`/init` 没有可执行位 → 内核 `execve` 返回
+`-EACCES(-13)`（就是日志里那行）；`/sbin/init`（procd，动态链接）因 rootfs 里没有
+`/lib/ld-musl-aarch64.so.1` 返回 `-ENOENT`（内核这种不打印错误行，只打印 `Run /sbin/init`），
+四条 init 候选全灭 → panic。A 方案 v0.4 是另一个死法（`/dev/console` 不是字符设备 →
+`Attempted to kill init`），见 `device/spi-common/cpio-dev-nodes.py` 头注释。
+
+v0.5 起这两处已在 `build-luci.sh` 里加断言、`verify-luci.py` 也会拦（校验脚本对 v0.4 那份
+实际产物现在直接 REJECTED，报的就是 `/init 没有可执行位 → error -13`）。
+
+本次补的是**最后一道防线**：以前 `verify-luci.py` 只在 CI 和 `scripts/local-build.sh` 里跑，
+谁直接调 `build-luci.sh` 就不校验。现在 `build-luci.sh` 打完 ITB 自己跑一次，不通过就 `die`
+（调试可 `G68_SKIP_VERIFY=1` 跳过）。产物字节不变，只是多一道闸。
+
 ## 2026-12-26 · v0.6.2：**root 口令默认为空**（+ 登录页写明"密码为空"）
 
 微调，不改架构、不重编内核（用 `--from-itb` 基于 v0.6.1 的 ITB 重打）：

@@ -210,6 +210,18 @@ LIMIT=$((0x1000000))
 say "sys-luci.itb: $SZ 字节 ($(( SZ / 1024 )) KiB)，窗口 $LIMIT"
 [ "$SZ" -le "$LIMIT" ] || die "sys-luci.itb ${SZ} 超过 U-Boot 读取窗口 ${LIMIT}"
 
+# ---------- 6) 产物自检：验**最终 ITB 里的 cpio**（不是目录） ----------
+# 目录里有 -x 不等于打包后还有 -x：内核 exec 看的是 cpio 头里的 mode 位。
+# v0.1～v0.4 就是漏了这一步 → cpio 里 /init=0644、rootfs 里没有 musl 加载器
+# → 上板 "Failed to execute /init (error -13)"（EACCES）→ /sbin/init 又因缺
+# PT_INTERP 返回 ENOENT（内核不打日志）→ No working init found → 直接 panic。
+# 这里把校验搬进构建脚本本身，谁跑 build-luci.sh 都拦得住（CI 另有一道同样的）。
+if [ "${G68_SKIP_VERIFY:-0}" = 1 ]; then
+	say "跳过 verify-luci.py（G68_SKIP_VERIFY=1，仅调试用）"
+else
+	python3 "$here/verify-luci.py" "$out/sys-luci.itb" || die "verify-luci.py 不通过：这个 sys-luci.itb 刷上去会起不来，别发布"
+fi
+
 cat > "$out/meta.txt" <<META
 sys_itb_size=$SZ
 sys_itb_sha256=$(sha256sum "$out/sys-luci.itb" | awk '{print $1}')

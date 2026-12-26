@@ -99,20 +99,25 @@ def main():
     if len(raw) > READ_WINDOW:
         sys.exit(f"REJECTED: {len(raw)} 字节超过 U-Boot 读取窗口 {READ_WINDOW}")
 
-    out = subprocess.run(["mkimage", "-l", str(p)], capture_output=True, text=True)
-    if out.returncode != 0:
-        sys.exit(f"REJECTED: mkimage -l 失败: {out.stderr.strip()}")
-    txt = out.stdout
-    need = {
-        "kernel": "Kernel Image" in txt and "Architecture: AArch64" in txt,
-        "fdt": "Flat Device Tree" in txt,
-        "ramdisk": "RAMDisk Image" in txt,
-        "config": ("Init Ramdisk:" in txt or "Ramdisk:" in txt) and "Kernel:" in txt,
-    }
-    missing = [k for k, ok in need.items() if not ok]
-    if missing:
-        print(txt)
-        sys.exit("REJECTED: FIT 缺分量: " + ", ".join(missing))
+    try:
+        out = subprocess.run(["mkimage", "-l", str(p)], capture_output=True, text=True)
+    except FileNotFoundError:
+        print("[verify-sys] 提示: 本机没有 mkimage，跳过 FIT 分量清单检查（CI 里会查）")
+        out = None
+    if out is not None:
+        if out.returncode != 0:
+            sys.exit(f"REJECTED: mkimage -l 失败: {out.stderr.strip()}")
+        txt = out.stdout
+        need = {
+            "kernel": "Kernel Image" in txt and "Architecture: AArch64" in txt,
+            "fdt": "Flat Device Tree" in txt,
+            "ramdisk": "RAMDisk Image" in txt,
+            "config": ("Init Ramdisk:" in txt or "Ramdisk:" in txt) and "Kernel:" in txt,
+        }
+        missing = [k for k, ok in need.items() if not ok]
+        if missing:
+            print(txt)
+            sys.exit("REJECTED: FIT 缺分量: " + ", ".join(missing))
 
     # ---- initramfs 内容 ----
     found = find_initramfs(raw)
@@ -134,6 +139,23 @@ def main():
     for n in ("init", "usr/local/bin/g68-installer.sh"):
         if not entries[n][0] & 0o111:
             sys.exit(f"REJECTED: initramfs 里 {n} 没有可执行位 (mode={oct(entries[n][0])})")
+
+    # 动态链接的 ELF：PT_INTERP 指向的加载器必须在 rootfs 里（否则内核 exec 静默 ENOENT）
+    for n, (m, b) in entries.items():
+        if b[:4] != b"\x7fELF" or b[4] != 2:
+            continue
+        try:
+            phoff = struct.unpack_from("<Q", b, 0x20)[0]
+            phentsize, phnum = struct.unpack_from("<HH", b, 0x36)
+            for k in range(phnum):
+                o = phoff + k * phentsize
+                if struct.unpack_from("<I", b, o)[0] == 3:
+                    poff, psz = struct.unpack_from("<QQ", b, o + 8)
+                    it = b[poff:poff + psz].split(b"\0")[0].decode("utf-8", "replace").lstrip("./")
+                    if it and it not in entries:
+                        sys.exit(f"REJECTED: {n} 的动态加载器 /{it} 不在 rootfs 里（exec 会 ENOENT）")
+        except struct.error:
+            continue
 
     # ---- /etc/g68-fit.env 里的偏移必须真指向 FIT 里的内核/dtb ----
     env = parse_env(entries["etc/g68-fit.env"][1].decode("utf-8", "replace"))

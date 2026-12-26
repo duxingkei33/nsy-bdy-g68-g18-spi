@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""校验 sys-luci.itb（B 方案：OpenWrt + LuCI）：FIT 结构 + rootfs 真的能起 init。
+
+用法: verify-luci.py <sys-luci.itb | initramfs.cpio.gz>
+
+比 verify-sys.py 多三条**执行级**守卫（v0.4 在板子上 panic 就是因为缺这几条）：
+
+  1. /init、/etc/init.d/rcS 等必须有可执行位
+     —— 内核 exec 看的是 cpio 里的 mode，缺 +x 就是
+        "Failed to execute /init (error -13)" → "No working init found"
+  2. 每个 ELF 的 PT_INTERP 必须在 rootfs 里真的存在
+     —— OpenWrt 的包全是动态链接（/lib/ld-musl-aarch64.so.1），
+        加载器不在任何 .ipk 里，缺它内核 exec 返回 ENOENT 且**不打日志**
+  3. 软链接不能悬空（/bin/sh → busybox、/usr/bin/wget → /bin/uclient-fetch …）
+"""
+import gzip
+import hashlib
+import struct
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+
+FIT_MAGIC = 0xD00DFEED
+READ_WINDOW = 0x1000000  # U-Boot bootcmd: sf read 0x10000000 0x200000 0x1000000
+
+NEED_ENTRIES = [
+    "init",
+    "sbin/init",
+    "sbin/procd",
+    "bin/busybox",
+    "bin/sh",
+    "lib/ld-musl-aarch64.so.1",
+    "usr/bin/ttyd",
+    "etc/init.d/rcS",
+    "etc/init.d/g68-fallback",
+    "usr/sbin/g68-install",
+    "usr/local/bin/g68-installer.sh",
+    "etc/g68-fit.env",
+    "etc/config/uhttpd",
+    "etc/config/ttyd",
+    "www/cgi-bin/luci",
+]
+
+# 必须可执行（内核/procd 直接 exec 它们）
+MUST_EXEC = [
+    "init",
+    "sbin/init",
+    "usr/bin/ttyd",
+    "etc/init.d/rcS",
+    "etc/init.d/g68-fallback",
+    "usr/sbin/g68-install",
+    "usr/local/bin/g68-installer.sh",
+]
+
+# /init 行为锚点（内核 → /init → 移交 procd）
+INIT_ANCHORS = ["exec /sbin/init", "mount -t devtmpfs"]
+
+# 端口锚点（PORTS.md：80=LuCI / 8081=命令行）
+CONFIG_ANCHORS = {
+    "etc/config/uhttpd": ["0.0.0.0:80", "[::]:80"],
+    "etc/config/ttyd": ["8081"],
+}
+
+
+def cpio_entries(data: bytes):
+    """解析 newc cpio → [(name, mode, body)]。"""
+    out = []
+    p = 0
+    n = len(data)
+    while p + 110 <= n and data[p:p + 6] == b"070701":
+        hdr = data[p:p + 110]
+
+        def f(a, b):
+            return int(hdr[a:b], 16)
+
+        mode = f(14, 22)
+        fsize = f(54, 62)
+        nsize = f(94, 102)
+        name = data[p + 110:p + 110 + nsize - 1].decode("utf-8", "replace")
+        p += 110 + nsize
+        p += (-p) % 4
+        body = data[p:p + fsize]
+        p += fsize
+        p += (-p) % 4
+        if name == "TRAILER!!!":
+            break
+        out.append((name.lstrip("./"), mode, body))
+    return out
+
+
+def find_initramfs(raw: bytes):
+    """在 FIT 里找 ramdisk：从每个 gzip 头尝试解压，取能解出 cpio 的那一段。"""
+    pos = 0
+    while True:
+        pos = raw.find(b"\x1f\x8b\x08", pos)
+        if pos < 0:
+            return None
+        try:
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            data = d.decompress(raw[pos:])
+            if data[:6] == b"070701":
+                return pos, data
+        except zlib.error:
+            pass
+        pos += 1
+
+
+def parse_env(text: str):
+    env = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        env[k.strip()] = v.strip()
+    return env
+
+
+def elf_interp(body: bytes):
+    """返回 ELF 的 PT_INTERP 路径（没有/不是 ELF 返回 None）。"""
+    if body[:4] != b"\x7fELF" or body[4] != 2:
+        return None
+    try:
+        phoff = struct.unpack_from("<Q", body, 0x20)[0]
+        phentsize, phnum = struct.unpack_from("<HH", body, 0x36)
+        if phoff + phentsize * phnum > len(body):
+            return None
+        for k in range(phnum):
+            o = phoff + k * phentsize
+            if struct.unpack_from("<I", body, o)[0] == 3:  # PT_INTERP
+                poff, psz = struct.unpack_from("<QQ", body, o + 8)
+                s = body[poff:poff + psz].split(b"\0")[0]
+                return s.decode("utf-8", "replace") if s else None
+    except struct.error:
+        return None
+    return None
+
+
+def elf_needed(body: bytes):
+    """返回 ELF 的 DT_NEEDED 列表（解析不了就返回 []）。"""
+    try:
+        phoff = struct.unpack_from("<Q", body, 0x20)[0]
+        phentsize, phnum = struct.unpack_from("<HH", body, 0x36)
+        loads, dyn = [], None
+        for k in range(phnum):
+            o = phoff + k * phentsize
+            ptype = struct.unpack_from("<I", body, o)[0]
+            if ptype == 2:  # PT_DYNAMIC
+                doff, dsize = struct.unpack_from("<QQ", body, o + 8)
+                dyn = (doff, dsize)
+            elif ptype == 1:  # PT_LOAD
+                poff, pvaddr = struct.unpack_from("<QQ", body, o + 8)
+                pfilesz = struct.unpack_from("<Q", body, o + 32)[0]
+                loads.append((pvaddr, pfilesz, poff))
+        if not dyn:
+            return []
+        off, size = dyn
+        needs, strtab = [], None
+        p = off
+        while p < off + size:
+            tag, val = struct.unpack_from("<qQ", body, p)
+            if tag == 0:
+                break
+            if tag == 1:
+                needs.append(val)
+            elif tag == 5:
+                strtab = val
+            p += 16
+        if strtab is None:
+            return []
+
+        def v2o(v):
+            for pv, sz, po in loads:
+                if pv <= v < pv + sz:
+                    return po + (v - pv)
+            return None
+
+        so = v2o(strtab)
+        if so is None:
+            return []
+        out = []
+        for n in needs:
+            e = body.find(b"\0", so + n)
+            out.append(body[so + n:e].decode("utf-8", "replace"))
+        return out
+    except struct.error:
+        return []
+
+
+def check_dt_needed(entries):
+    """所有 ELF 的 DT_NEEDED 共享库必须在 rootfs 的 /lib 或 /usr/lib 里找得到。"""
+    have = set()
+    for n, (m, _b) in entries.items():
+        if (m & 0o170000) in (0o100000, 0o120000) and (
+                n.startswith("lib/") or n.startswith("usr/lib/")):
+            have.add(n.rsplit("/", 1)[-1])
+    missing = {}
+    for n, (_m, b) in entries.items():
+        if b[:4] != b"\x7fELF" or b[4] != 2:
+            continue
+        for so in elf_needed(b):
+            if so not in have:
+                missing.setdefault(so, []).append(n)
+    return {k: v for k, v in missing.items()}, len(have)
+
+
+def resolve_link(entries, name, depth=0):
+    """沿软链接解析到最终路径，返回 (path, ok)。"""
+    if depth > 8 or name not in entries:
+        return name, False
+    mode, body = entries[name]
+    if (mode & 0o170000) != 0o120000:  # 不是软链接
+        return name, True
+    target = body.decode("utf-8", "replace").strip("\0")
+    if target.startswith("/"):
+        nxt = target.lstrip("./")
+    else:
+        base = name.rsplit("/", 1)[0] if "/" in name else ""
+        nxt = (base + "/" + target) if base else target
+    # 规范化 ./../
+    parts = []
+    for seg in nxt.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(seg)
+    return resolve_link(entries, "/".join(parts), depth + 1)
+
+
+def check_entries(entries, label):
+    problems = []
+    notes = []
+
+    miss = [n for n in NEED_ENTRIES if n not in entries]
+    if miss:
+        problems.append("缺关键条目: " + ", ".join(miss))
+
+    # 1) 可执行位
+    for n in MUST_EXEC:
+        if n in entries and not (entries[n][0] & 0o111):
+            problems.append(f"/{n} 没有可执行位（mode={oct(entries[n][0])}）→ 内核会 Failed to execute (error -13)")
+    bad_shebang = []
+    for n, (m, b) in entries.items():
+        # etc/init.d 下的脚本被 rcS / procd 直接 exec（不是 sh 读进来），必须有 +x。
+        # 其他上游包里的 0644 shebang 文件（hotplug.d、uci-defaults）由脚本用 sh/点号加载，
+        # 不需要 +x，别当问题报。
+        if n.startswith("etc/init.d/") and (m & 0o170000) == 0o100000 and not (m & 0o111):
+            bad_shebang.append(n)
+    if bad_shebang:
+        problems.append("etc/init.d 脚本缺可执行位: " + ", ".join(sorted(bad_shebang)[:8]))
+
+    # 2) ELF 动态加载器（PT_INTERP）必须存在且可执行
+    n_elf = 0
+    missing_interp = {}
+    for n, (m, b) in entries.items():
+        it = elf_interp(b)
+        if not it:
+            continue
+        n_elf += 1
+        key = it.lstrip("./")
+        if key not in entries:
+            missing_interp.setdefault(it, []).append(n)
+        else:
+            final, ok = resolve_link(entries, key)
+            if not ok:
+                missing_interp.setdefault(it + " (悬空)", []).append(n)
+            elif not (entries[final][0] & 0o111):
+                missing_interp.setdefault(it + " (无 +x)", []).append(n)
+    if missing_interp:
+        detail = "; ".join(f"{k} ← {len(v)} 个程序（如 {v[0]}）" for k, v in list(missing_interp.items())[:4])
+        problems.append("ELF 的 PT_INTERP 不可用（exec 会静默 ENOENT）: " + detail)
+    notes.append(f"ELF 动态程序 {n_elf} 个")
+
+    # 2b) DT_NEEDED 共享库（缺 libgcc_s.so.1 这类会让 .so 加载失败、程序跑不起来）
+    miss_so, n_so = check_dt_needed(entries)
+    if miss_so:
+        detail = "; ".join(f"{k} ← {len(v)} 个（如 {v[0]}）" for k, v in list(miss_so.items())[:4])
+        problems.append("缺 DT_NEEDED 共享库: " + detail)
+    notes.append(f"共享库 {n_so} 个")
+
+    # 3) 软链接悬空（/proc /sys /tmp /dev /run 下的目标是运行时才有的，不算悬空）
+    dangling = []
+    RUNTIME = ("proc/", "sys/", "tmp/", "dev/", "run/", "var/")
+    for n, (m, b) in entries.items():
+        if (m & 0o170000) != 0o120000:
+            continue
+        final, ok = resolve_link(entries, n)
+        if not ok and not final.lstrip("./").startswith(RUNTIME):
+            dangling.append(f"{n} → {b.decode('utf-8', 'replace').strip(chr(0))}")
+    if dangling:
+        problems.append("悬空软链接: " + ", ".join(sorted(dangling)[:8]))
+    notes.append(f"软链接 {sum(1 for m, _ in entries.values() if (m & 0o170000) == 0o120000)} 条")
+
+    # 4) /init 行为锚点
+    init_txt = entries.get("init", (0, b""))[1].decode("utf-8", "replace")
+    for a in INIT_ANCHORS:
+        if a not in init_txt:
+            problems.append(f"/init 里缺锚点 {a!r}")
+
+    # 5) 端口配置锚点
+    for cfg, anchors in CONFIG_ANCHORS.items():
+        txt = entries.get(cfg, (0, b""))[1].decode("utf-8", "replace")
+        for a in anchors:
+            if a not in txt:
+                problems.append(f"/{cfg} 里缺端口锚点 {a!r}")
+
+    return problems, notes
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("用法: verify-luci.py <sys-luci.itb | initramfs.cpio.gz>")
+    p = Path(sys.argv[1])
+    if not p.is_file():
+        sys.exit(f"REJECTED: 找不到 {p}")
+    raw = p.read_bytes()
+    if len(raw) < 64:
+        sys.exit("REJECTED: 文件太小")
+
+    is_fit = struct.unpack(">I", raw[:4])[0] == FIT_MAGIC
+    if not is_fit and raw[:2] != b"\x1f\x8b":
+        sys.exit("REJECTED: 既不是 FIT 镜像也不是 gzip 的 initramfs")
+
+    if is_fit:
+        if len(raw) > READ_WINDOW:
+            sys.exit(f"REJECTED: {len(raw)} 字节超过 U-Boot 读取窗口 {READ_WINDOW}")
+        mk = None
+        try:
+            mk = subprocess.run(["mkimage", "-l", str(p)], capture_output=True, text=True)
+        except FileNotFoundError:
+            mk = None
+        if mk is not None and mk.returncode == 0:
+            txt = mk.stdout
+            need = {
+                "kernel": "Kernel Image" in txt and "Architecture: AArch64" in txt,
+                "fdt": "Flat Device Tree" in txt,
+                "ramdisk": "RAMDisk Image" in txt,
+            }
+            missing = [k for k, ok in need.items() if not ok]
+            if missing:
+                print(txt)
+                sys.exit("REJECTED: FIT 缺分量: " + ", ".join(missing))
+        else:
+            print("[verify-luci] 提示: 无 mkimage，跳过 FIT 分量清单检查（CI 里会查）")
+
+    found = find_initramfs(raw)
+    if not found:
+        sys.exit("REJECTED: 找不到 gzip 压缩的 initramfs（cpio）")
+    ram_pos, ram_data = found
+    ents = cpio_entries(ram_data)
+    entries = {n: (m, b) for n, m, b in ents}
+    if len(entries) != len(ents):
+        print("[verify-luci] 提示: cpio 里有同名重复条目")
+
+    problems, notes = check_entries(entries, str(p))
+    if problems:
+        print("REJECTED: sys-luci.itb 起不来：")
+        for x in problems:
+            print("  - " + x)
+        sys.exit(1)
+
+    # FIT 模式下再校验 /etc/g68-fit.env 的偏移真指向内核/dtb
+    if is_fit:
+        env = parse_env(entries["etc/g68-fit.env"][1].decode("utf-8", "replace"))
+        for k in ("KERNEL_POS", "KERNEL_SIZE", "KERNEL_SHA256", "FDT_POS", "FDT_SIZE", "FDT_SHA256"):
+            if not env.get(k):
+                sys.exit(f"REJECTED: /etc/g68-fit.env 缺 {k}")
+        kpos, ksize = int(env["KERNEL_POS"]), int(env["KERNEL_SIZE"])
+        dpos, dsize = int(env["FDT_POS"]), int(env["FDT_SIZE"])
+        kblob, dblob = raw[kpos:kpos + ksize], raw[dpos:dpos + dsize]
+        if len(kblob) != ksize or len(dblob) != dsize:
+            sys.exit("REJECTED: g68-fit.env 记录的偏移超出 FIT 长度")
+        if hashlib.sha256(kblob).hexdigest() != env["KERNEL_SHA256"]:
+            sys.exit("REJECTED: g68-fit.env 的 KERNEL_POS 指到的不是内核（sha256 不符）")
+        if hashlib.sha256(dblob).hexdigest() != env["FDT_SHA256"]:
+            sys.exit("REJECTED: g68-fit.env 的 FDT_POS 指到的不是 dtb（sha256 不符）")
+        if struct.unpack(">I", dblob[:4])[0] != FIT_MAGIC:
+            sys.exit("REJECTED: FDT 分量开头不是 dtb magic")
+        if kpos + ksize > READ_WINDOW or dpos + dsize > READ_WINDOW:
+            sys.exit("REJECTED: 内核/dtb 超出 SPI 读取窗口")
+
+    print(f"PASS: {p.name} {len(raw)} 字节 ({len(raw)/1048576:.2f} MiB)")
+    print(f"      initramfs {len(ram_data)/1048576:.2f} MiB (未压缩), 条目 {len(entries)}")
+    print(f"      /init 可执行 + musl 加载器就位 + 无悬空链接；{'; '.join(notes)}")
+
+
+if __name__ == "__main__":
+    main()

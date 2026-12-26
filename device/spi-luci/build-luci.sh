@@ -40,6 +40,11 @@ ROOTFS="$out/luci-rootfs/rootfs"
 [ -x "$ROOTFS/sbin/init" ] || die "rootfs 里没有 /sbin/init"
 [ -x "$ROOTFS/usr/bin/ttyd" ] || die "rootfs 里没有 ttyd"
 [ -f "$ROOTFS/www/cgi-bin/luci" ] || die "rootfs 里没有 LuCI cgi"
+# 内核 exec 用的是 cpio 里的权限位：没有 +x 就是 "Failed to execute /init (error -13)"
+[ -x "$ROOTFS/init" ] || die "rootfs 里 /init 没有可执行位（内核会 -13 直接 panic）"
+[ -x "$ROOTFS/etc/init.d/rcS" ] || die "rootfs 里 /etc/init.d/rcS 没有可执行位（inittab 起不来）"
+# OpenWrt 的二进制全是动态链接的，PT_INTERP=/lib/ld-musl-aarch64.so.1；它不在任何 .ipk 里
+[ -f "$ROOTFS/lib/ld-musl-aarch64.so.1" ] || die "rootfs 里缺 musl 动态加载器 /lib/ld-musl-aarch64.so.1（exec 会静默 ENOENT）"
 
 # ---------- 2b) 安装器：复用 A 方案同一份 installer.sh + g68-install CLI ----------
 mkdir -p "$ROOTFS/usr/local/bin" "$ROOTFS/usr/sbin" "$ROOTFS/mnt/g68-target"

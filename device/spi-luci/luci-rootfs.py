@@ -38,10 +38,22 @@ SEEDS = [
 ]
 
 # 这些依赖由我们自己内核内建 / 不需要打包
+# 注意 libc：OpenWrt 的 aarch64 包**全是动态链接**的（PT_INTERP=/lib/ld-musl-aarch64.so.1），
+# 而 musl 动态加载器不在任何 .ipk 里（它是 build 期 toolchain 产物）。所以这里跳过依赖解析，
+# 由 install_musl_loader() 从官方 target rootfs 包里单独把加载器取出来装进去。
 SKIP_DEPS = {
     "libc", "kernel", "libpthread", "libgcc", "libstdcpp", "libcrypt", "libnl-tiny",
     "kmod-", "libuci2",
 }
+
+# musl 动态加载器 + 编译器运行库：都不在官方 .ipk 里（是 toolchain 产物），
+# 只能从官方 aarch64 target 的 rootfs.tar.gz 里取（见 install_toolchain_libs）
+MUSL_LOADER = "lib/ld-musl-aarch64.so.1"
+TOOLCHAIN_FILES = (
+    "lib/ld-musl-aarch64.so.1",   # 所有动态程序的 PT_INTERP
+    "lib/libgcc_s.so.1",          # libz / libcrypto / libmount / libcom_err 等 .so 的 DT_NEEDED
+)
+MUSL_ROOTFS_TARGETS = ("armsr/armv8",)  # 官方发布 rootfs.tar.gz 的 aarch64_cortex-a53 target
 
 
 def fetch(url: str, timeout=120) -> bytes:
@@ -162,6 +174,88 @@ def extract_ipk(ipk_path, rootfs):
     raise RuntimeError(f"{ipk_path} 里没有 data.tar.*")
 
 
+def manifest_libc(release: str, target: str):
+    """取某个 target 的 manifest 里 libc/busybox 版本行，用来确认两边同一份 musl。"""
+    url = (f"https://downloads.openwrt.org/releases/{release}/targets/{target}/"
+           f"openwrt-{release}-{target.replace('/', '-')}.manifest")
+    try:
+        txt = fetch(url, timeout=60).decode("utf-8", "replace")
+    except Exception:
+        return {}
+    out = {}
+    for line in txt.splitlines():
+        p = line.split()
+        if p and p[0] in ("libc", "busybox"):
+            out[p[0]] = line.strip()
+    return out
+
+
+def install_toolchain_libs(rootfs: str, cache: str, release: str, target: str = TARGET):
+    """把 toolchain 产物（musl 加载器、libgcc_s）塞进 rootfs。
+
+    OpenWrt 官方 .ipk 里的二进制都是动态链接的（PT_INTERP=/lib/ld-musl-aarch64.so.1），
+    但加载器/运行库本身不在任何 .ipk 里 —— 它们是 toolchain 产物，只出现在 target 的
+    rootfs 包里。缺加载器 → 内核 exec 任何程序都返回 ENOENT（静默），/init 起不来：
+        Kernel panic - not syncing: No working init found
+    缺 libgcc_s.so.1 → libz/libcrypto/libmount 等 .so 加载失败，e2fsprogs/uci 跟着挂。
+    所以这里从官方 target rootfs.tar.gz 里单取这几个文件，并比对 libc 版本保持一致。
+    """
+    todo = [f for f in TOOLCHAIN_FILES if not os.path.exists(os.path.join(rootfs, f))]
+    if not todo:
+        print("[luci-rootfs] toolchain 文件（musl 加载器 / libgcc_s）已齐")
+        return
+
+    last_err = None
+    for tgt in MUSL_ROOTFS_TARGETS:
+        url = (f"https://downloads.openwrt.org/releases/{release}/targets/{tgt}/"
+               f"openwrt-{release}-{tgt.replace('/', '-')}-rootfs.tar.gz")
+        fn = os.path.join(cache, os.path.basename(url))
+        try:
+            if not (os.path.exists(fn) and os.path.getsize(fn) > 0):
+                print(f"[luci-rootfs] 下载 toolchain 文件来源: {url}")
+                data = fetch(url, timeout=600)
+                with open(fn, "wb") as f:
+                    f.write(data)
+            import tarfile
+            got = {}
+            with tarfile.open(fn, "r:gz") as tf:
+                for m in tf.getmembers():
+                    nm = m.name.lstrip("./")
+                    if nm in todo:
+                        got[nm] = tf.extractfile(m).read()
+            lack = [f for f in todo if f not in got]
+            if lack:
+                raise RuntimeError(f"{fn} 里没有 {lack}")
+            for rel, body in got.items():
+                if body[:4] != b"\x7fELF":
+                    raise RuntimeError(f"/{rel} 不是 ELF")
+                dst = os.path.join(rootfs, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, "wb") as f:
+                    f.write(body)
+                os.chmod(dst, 0o755)
+                print(f"[luci-rootfs] toolchain 文件就位: /{rel} {len(body)} 字节")
+            # /lib/libc.so 跟着补上（官方 rootfs 里与加载器同一份）
+            libc_so = os.path.join(rootfs, "lib/libc.so")
+            if not os.path.lexists(libc_so) and MUSL_LOADER in got:
+                with open(libc_so, "wb") as f:
+                    f.write(got[MUSL_LOADER])
+                os.chmod(libc_so, 0o755)
+
+            # 版本一致性守卫：rootfs 里的 busybox 与加载器来源 target 必须同一份 libc
+            want = manifest_libc(release, target).get("libc")
+            gotv = manifest_libc(release, tgt).get("libc")
+            if want and gotv and want != gotv:
+                raise RuntimeError(f"libc 版本不一致: {target} [{want}] vs {tgt} [{gotv}]")
+            if want and gotv:
+                print(f"[luci-rootfs] libc 版本一致: {want}")
+            return
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            print(f"[luci-rootfs] 从 {tgt} 取 toolchain 文件失败: {e}")
+    raise RuntimeError(f"取不到 {todo}: {last_err}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("outdir")
@@ -192,7 +286,13 @@ def main():
         extract_ipk(p, rootfs)
     print(f"[luci-rootfs] ipk 合计 {total/1048576:.2f} MiB")
 
+    # --- toolchain 文件（musl 加载器 / libgcc_s：不在任何 .ipk 里，缺了程序全都跑不起来）---
+    install_toolchain_libs(rootfs, cache, args.release)
+
     # --- overlay（我们的配置）---
+    #  git 里存的是 100644 就不会带 +x（v0.4 的 /init 就是这样丢了可执行位 →
+    #  内核 "Failed to execute /init (error -13)" → No working init found）。
+    #  所以既有 shebang 的文件 / etc/init.d 下的脚本，复制后统一补 0755。
     for base, _dirs, files in os.walk(files_dir):
         for fn in files:
             src = os.path.join(base, fn)
@@ -200,7 +300,17 @@ def main():
             dst = os.path.join(rootfs, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
+            if rel.startswith("etc/init.d/") or os.path.isfile(src) and open(src, "rb").read(2) == b"#!":
+                os.chmod(dst, 0o755)
     print(f"[luci-rootfs] 覆盖配置: {files_dir}")
+
+    # 兜底：/init 必须可执行（cpio 里的 mode 直接决定内核能不能 exec）
+    chmod_i = os.path.join(rootfs, "init")
+    if os.path.exists(chmod_i) and not os.access(chmod_i, os.X_OK):
+        os.chmod(chmod_i, 0o755)
+        print("[luci-rootfs] 修正 /init 可执行位 → 0755")
+    if not os.path.exists(chmod_i):
+        raise RuntimeError("overlay 里没有 /init（device/spi-luci/files/init）")
 
     # --- root 口令 ---
     try:

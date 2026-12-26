@@ -1,5 +1,47 @@
 # CHANGELOG —— SPI 应急系统 B 方案（OpenWrt + LuCI）
 
+## v0.5（2026-12-26）修**上板 panic**：`No working init found`（/init 没可执行位 + 缺 musl 加载器）
+
+上板（SPI 直启 sys-luci.itb）卡死，串口日志：
+
+```
+Run /init as init process
+Failed to execute /init (error -13)
+Run /sbin/init as init process
+Run /etc/init / /bin/init / /bin/sh as init process
+Kernel panic - not syncing: No working init found
+```
+
+两个独立的致命 bug（都能单独把系统停在 init）：
+
+1. **`/init`（和 `/etc/init.d/rcS`）没有可执行位** → 内核 `exec` 返回 `-13 EACCES`
+   - 根因：`luci-rootfs.py` 的 overlay 用 `shutil.copy2()` 原样搬 git 工作区的权限，
+     而这两个文件在 git 里是 `100644`（A 方案是 `install -m 0755` 装进去的，所以 A 没这问题）
+   - 修：git 里改成 `100755`；`luci-rootfs.py` 复制后对「etc/init.d/ 下 + 带 `#!` 的」
+     统一 `chmod 0755`，并对 `/init` 兜底检查；`build-luci.sh` 加硬断言
+2. **rootfs 里没有 musl 动态加载器 `/lib/ld-musl-aarch64.so.1`** → 所有二进制的 `exec`
+   返回 `ENOENT`，而内核**对 ENOENT 不打日志**（所以日志里 `/sbin/init`、`/bin/sh`
+   只出现 "Run … as init process" 没有报错，直接 panic）
+   - 根因：OpenWrt 的 aarch64 包**全是动态链接**，但加载器是 toolchain 产物，
+     不在任何 `.ipk` 里（`SKIP_DEPS` 里那句「libc 由内核提供」是错的——内核不提供 musl）
+   - 修：`install_toolchain_libs()` 从官方 target rootfs（`armsr/armv8`，同 `libc 1.2.5-r4`，
+     构建期比对两边 manifest 保证同一份 musl）里单取 `lib/ld-musl-aarch64.so.1` 装进 rootfs
+3. 顺带：**缺 `/lib/libgcc_s.so.1`**（同样是 toolchain 产物，不在 .ipk 里；
+   `busybox`/`libz`/`libcrypto` 等 91 个 ELF 的 `DT_NEEDED`）——修 2 之后它会紧接着把
+   `/bin/sh` 卡死，一并从同一个 rootfs 包里取
+4. **新增 `device/spi-luci/verify-luci.py`**（B 方案以前完全没有产物级守卫，A 有
+   `verify-sys.py`）并接进 CI，查：`/init` 与 `etc/init.d/*` 可执行位、
+   每个 ELF 的 `PT_INTERP` 存在且可执行、`DT_NEEDED` 共享库齐全、软链接不悬空
+   （`/proc /sys /tmp /dev /run` 下的运行期目标放行）、端口锚点 80/8081、`g68-fit.env` 偏移
+   - 拿 v0.4 的 `sys-luci.itb` 回归验证：能精确报出上面 1/2/3 三条（不会误报上游的
+     0644 hotplug 脚本），修完重打 rootfs 后 PASS
+5. `verify-sys.py`（A）也补了 `PT_INTERP` 检查；两个脚本在缺 `mkimage` 的本机上会跳过
+   FIT 分量清单检查而不是直接抛异常（CI 里 mkimage 在，照常查）
+
+> 注意：B 方案从 v0.2 起就一直带着这两个 bug（v0.2/v0.3/v0.4 的 `sys-luci.itb` 里
+> `/init` 都是 `0644`、都没有 musl 加载器），也就是说 B **此前从未真正在板子上起来过**，
+> v0.4 的「已跑通」只是静态检查通过。
+
 ## v0.4（2026-12-25）端口统一：ttyd 7681 → 8081，与 A 方案一一对应
 
 - 端口表跟 A 对齐：**80 = LuCI**（不变）、**8081 = ttyd 命令行**（原 7681 取消）；

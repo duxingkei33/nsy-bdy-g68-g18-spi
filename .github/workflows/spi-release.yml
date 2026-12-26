@@ -421,6 +421,9 @@ jobs:
           cat spi-luci/meta.txt
           python3 -c "import struct;d=open('spi-luci/sys-luci.itb','rb').read();assert struct.unpack('>I',d[:4])[0]==0xD00DFEED,'FIT magic';assert len(d)<=0x1000000,'too big';print('PASS sys-luci.itb',len(d),'bytes')"
 
+      - name: 校验 sys-luci.itb（能起 init / musl 加载器 / 软链接）
+        run: python3 device/spi-luci/verify-luci.py spi-luci/sys-luci.itb
+
       - name: 上传 LuCI 系统产物
         if: always()
         uses: actions/upload-artifact@v4

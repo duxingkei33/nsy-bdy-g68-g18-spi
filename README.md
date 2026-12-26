@@ -229,7 +229,10 @@ RKDevTool 识别到 Maskrom 后，把 `SPI.img`（32 MiB）从地址 `0x0` 写�
 > **完整本地编译指南（含 U-Boot + 内核 + 应急系统 + 合并整片）**：
 > [`docs/LOCAL-BUILD.md`](docs/LOCAL-BUILD.md) —— 一键脚本 `bash scripts/local-build.sh all`，
 > 或按阶段 `preflight / fetch / feeds / uboot / kernel / luci / pack` 单独跑，
-> 命令与 CI 的 `spi-release.yml` 一一对应。下面这段是最早的"只编 SPI.img"简版。
+> 命令与 CI 的 `spi-release.yml` 一一对应。
+> **只改 LuCI 页面 / `g68-install` / rootfs 配置**（不用编内核、不用 40 GB build_dir）：
+> `bash scripts/local-build.sh luci-from-itb <上一版 sys-luci.itb>` —— 内核与 dtb 直接从上一版
+> ITB 里抽（`fit-extract.py`），几十秒出包，见文档 §3b。下面这段是最早的"只编 SPI.img"简版。
 
 只编 `SPI.img`（Ubuntu 22.04，≥60 GB 磁盘）：
 

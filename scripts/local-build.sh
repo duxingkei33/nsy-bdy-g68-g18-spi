@@ -9,6 +9,7 @@
 #    bash scripts/local-build.sh uboot          # 2) 编译 U-Boot → SPI.img（32MiB 含 SPL）
 #    bash scripts/local-build.sh kernel         # 3) 编译内核 Image + dtb（最小 config）
 #    bash scripts/local-build.sh luci           # 4) 拼 sys-luci.itb + 校验
+#    bash scripts/local-build.sh luci-from-itb <上一版 sys-luci.itb>   # 4') 只换 rootfs：内核/dtb 从旧 ITB 抽，几十秒
 #    bash scripts/local-build.sh pack           # 5) 合并 SPI-full-luci.img + 校验
 #    bash scripts/local-build.sh preflight      # 0') 仓库自检（引用/语法）
 #
@@ -127,8 +128,24 @@ stage_kernel() {
 stage_luci() {
 	say "5) 拼 OpenWrt+LuCI rootfs → sys-luci.itb"
 	[ -d "$OS" ] || die "先跑 fetch"
+	need_cmd mkimage
 	mkdir -p "$OUT"
 	bash device/spi-luci/build-luci.sh "$OS" spi-luci
+	cat spi-luci/meta.txt
+	python3 device/spi-luci/verify-luci.py spi-luci/sys-luci.itb
+	cp spi-luci/sys-luci.itb "$OUT/sys-luci.itb"
+	ls -l "$OUT/sys-luci.itb"
+}
+
+# 只换 rootfs：内核 Image.gz + dtb 从上一版 sys-luci.itb 里抽（不需要 iStoreOS 源码树，
+# 也不用编内核）。改 LuCI 页面 / g68-install / rootfs 配置时最快，几十秒出包。
+stage_luci_from_itb() {
+	local prev=${1:?用法: local-build.sh luci-from-itb <上一版 sys-luci.itb>}
+	prev=$(realpath -e "$prev")
+	say "4') 用 $(basename "$prev") 里的内核/dtb 重拼 sys-luci.itb（不编内核）"
+	command -v mkimage >/dev/null || die "缺 mkimage（apt install u-boot-tools）"
+	mkdir -p "$OUT"
+	bash device/spi-luci/build-luci.sh --from-itb "$prev" spi-luci
 	cat spi-luci/meta.txt
 	python3 device/spi-luci/verify-luci.py spi-luci/sys-luci.itb
 	cp spi-luci/sys-luci.itb "$OUT/sys-luci.itb"
@@ -157,6 +174,7 @@ case "$STAGE" in
 	uboot)     need_cmd gcc; stage_uboot ;;
 	kernel)    need_cmd gcc; stage_kernel ;;
 	luci)      stage_luci ;;
+	luci-from-itb) shift || true; stage_luci_from_itb "${1:-}" ;;
 	pack)      stage_pack ;;
 	all)       stage_preflight; stage_fetch; stage_feeds; stage_uboot; stage_kernel; stage_luci; stage_pack ;;
 	-h|--help|help) sed -n '2,26p' "$0"; exit 0 ;;

@@ -38,7 +38,7 @@ done < <(find device -name '*.py' -type f | sort)
 # 4) pack 链路的关键件（历史上漏过）
 for f in device/spi-common/pack-full.sh device/spi-common/verify-full.py \
          device/spi-common/installer.sh device/spi-luci/build-luci.sh \
-         device/spi-luci/verify-luci.py; do
+         device/spi-luci/verify-luci.py device/spi-luci/fit-extract.py; do
   [ -s "$f" ] || bad "缺少关键文件: $f"
 done
 

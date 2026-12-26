@@ -5,18 +5,38 @@
 #    rootfs = OpenWrt 24.10.1 官方 aarch64 包（luci-rootfs.py 拼装）+ device/spi-luci/files 覆盖
 #
 #  用法: build-luci.sh <iStoreOS源码目录> <输出目录>
+#        build-luci.sh --from-itb <上一版 sys-luci.itb> <输出目录>
 #  产出: <输出目录>/sys-luci.itb, meta.txt
+#
+#  --from-itb: 内核 Image.gz 与 dtb **直接从上一版 FIT 里抽**（fit-extract.py，纯 Python），
+#              不再需要 iStoreOS 源码树 / build_dir / 编译内核。只改 rootfs（LuCI 页面、
+#              g68-install、配置）时用它：几十秒出包。**U-Boot/SPL 不在 ITB 里**（在 SPI.img
+#              的 0x60000），要换 U-Boot 还是得重编并重新 pack-full。
 # =============================================================================
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-os=$(realpath -e "${1:?iStoreOS source dir}")
-out=$(realpath -m "${2:?output dir}")
+
+MODE=build
+if [ "${1:-}" = "--from-itb" ]; then
+    MODE=from-itb
+    PREV=$(realpath -e "${2:?上一版 sys-luci.itb}")
+    out=$(realpath -m "${3:?output dir}")
+else
+    os=$(realpath -e "${1:?iStoreOS source dir}")
+    out=$(realpath -m "${2:?output dir}")
+fi
 mkdir -p "$out"
 
 say() { echo "[build-luci] $*"; }
 die() { echo "[build-luci][FATAL] $*" >&2; exit 1; }
 
 # ---------- 1) 内核产物 ----------
+if [ "$MODE" = from-itb ]; then
+    say "内核/dtb 来源: 从 FIT 抽取 $(basename "$PREV")（不编译内核）"
+    python3 "$here/fit-extract.py" "$PREV" --out "$out" --kernel Image.gz --fdt g68.dtb
+    IMAGE=""; DTB=""
+    say "kernel.gz $(stat -c%s "$out/Image.gz")；dtb $(stat -c%s "$out/g68.dtb")"
+else
 KDIR=$(ls -d "$os"/build_dir/target-*/linux-rockchip_armv8 2>/dev/null | head -1 || true)
 [ -n "$KDIR" ] || die "找不到 linux-rockchip_armv8 构建目录"
 IMAGE=""
@@ -32,6 +52,7 @@ done
 gzip -9 -c "$IMAGE" > "$out/Image.gz"
 cp -f "$DTB" "$out/g68.dtb"
 say "kernel: $(stat -c%s "$IMAGE") → gz $(stat -c%s "$out/Image.gz")；dtb $(stat -c%s "$out/g68.dtb")"
+fi
 
 # ---------- 2) 拼 rootfs ----------
 python3 "$here/luci-rootfs.py" "$out/luci-rootfs" --cache "$out/ipk-cache" \

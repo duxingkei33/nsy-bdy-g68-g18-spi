@@ -1,5 +1,25 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-26 · v0.6.1 增强：`build-luci.sh --from-itb`（只换 rootfs，内核/dtb 从上一版 ITB 抽）
+
+对应 TODO 里的 P0（`docs/TODO-ci-reuse.md`）。只改 LuCI 页面 / `g68-install` / rootfs 配置时，
+**不用编内核、不用 40 GB build_dir**，几十秒出一个新 `sys-luci.itb`：
+
+```bash
+bash device/spi-luci/build-luci.sh --from-itb <上一版 sys-luci.itb> <输出目录>
+# 或
+bash scripts/local-build.sh luci-from-itb <上一版 sys-luci.itb>
+```
+
+- 新增 `device/spi-luci/fit-extract.py`：**纯 Python 解析 FIT(FDT)**，抽出 `Image.gz` / `dtb` /
+  `ramdisk`（支持内嵌 `data` 与外置 `data-position/data-size`），不依赖 `mkimage`/`dumpimage`
+- `build-luci.sh`：`--from-itb` 模式下跳过内核构建目录查找，直接抽内核与 dtb，其余（rootfs 拼装、
+  `/etc/g68-fit.env` 两遍收敛、16 MiB 窗口断言、meta.txt）完全不变
+- 用 v0.6.1 真产物验证：抽出的 `Image.gz`(6,699,179) / `g68.dtb`(65,720) **sha256 与 CI 产物一致**；
+  重打 FIT 的 kernel@248+6699179、dtb@6699680+65720 与 CI `meta.txt` 逐项相同；
+  整包 12,980,121 B vs CI 12,980,117 B（差 4 字节，仅 `/etc/g68-release` build commit 与
+  `/etc/shadow` salt）；rootfs 其余 852 条目内容完全一致；`verify-luci.py` PASS；二次构建 57 秒
+
 ## 2026-12-26：本地镜像写入分两种情况（省内存 / 防自杀）
 
 `run_image()` 对"本地镜像文件"先看**源文件在哪块盘**（`df -P` + `/sys/class/block` 归一成整盘名）：

@@ -73,6 +73,7 @@ bash scripts/local-build.sh feeds       # feeds update / pin / install
 bash scripts/local-build.sh uboot       # 编 U-Boot → out/SPI.img
 bash scripts/local-build.sh kernel      # 编内核 Image + dtb（最小 config）
 bash scripts/local-build.sh luci        # 拼 out/sys-luci.itb + verify-luci 校验
+bash scripts/local-build.sh luci-from-itb prev/sys-luci.itb   # 只换 rootfs：内核/dtb 从旧 ITB 抽（几十秒）
 bash scripts/local-build.sh pack        # 合并 out/SPI-full-luci.img + sha256sums
 ```
 
@@ -85,6 +86,46 @@ bash scripts/local-build.sh pack        # 合并 out/SPI-full-luci.img + sha256s
 out/SPI.img              out/sys-luci.itb
 out/SPI-full-luci.img    out/sha256sums
 ```
+
+---
+
+## 3b. 只改 LuCI 页面 / `g68-install` → 用上一版 ITB 里的内核（几十秒，**不用 40 GB build_dir**）
+
+`sys-luci.itb` 是 FIT，里面本来就装着 `Image.gz`（内核）+ `dtb` + `rootfs.cpio.gz`。
+所以**只改 rootfs 侧的东西**（LuCI 页面、`g68-install`、`/etc/config/*`、`device/spi-luci/files/`）
+时，内核和 dtb 直接从上一版 ITB 里抽出来，换掉 rootfs 再打一次 FIT 就行——**内核一个字节都不用编**：
+
+```bash
+# 从 Release 下上一版 ITB 当"内核/DTB 源"
+curl -sLO https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/download/spi-luci-v0.6.1/sys-luci-v0.6.1-g68.itb
+
+bash scripts/local-build.sh luci-from-itb sys-luci-v0.6.1-g68.itb
+# 等价于：bash device/spi-luci/build-luci.sh --from-itb <旧 itb> spi-luci
+#        python3 device/spi-luci/verify-luci.py spi-luci/sys-luci.itb
+```
+
+需要的东西只有：`u-boot-tools`（`mkimage`）、`device-tree-compiler`（`dtc`）、`cpio`、`python3`、
+以及能上 `downloads.openwrt.org`（拉官方 aarch64 ipk，**有本地 cache 第二次是 57 秒**）。
+**不需要** iStoreOS 源码树，不需要编工具链，不需要编内核。
+
+抽取用的是 `device/spi-luci/fit-extract.py`（纯 Python 解析 FDT，不依赖 `dumpimage`）：
+
+```bash
+python3 device/spi-luci/fit-extract.py sys-luci-v0.6.1-g68.itb --list
+# kernel-1  type=kernel   comp=gzip  size=6699179  sha256=a4da6dfd…
+# fdt-1     type=flat_dt  comp=none  size=65720    sha256=a15f397e…
+# ramdisk-1 type=ramdisk  comp=none  size=6213119  sha256=3bdc82d3…
+python3 device/spi-luci/fit-extract.py sys-luci-v0.6.1-g68.itb --out /tmp/x   # 抽出来落盘
+```
+
+**验证过（2026-12-26，用 v0.6.1 的真产物）**：抽出来的 `Image.gz`（6,699,179 字节）与 `g68.dtb`
+（65,720 字节）与 CI 产物 **sha256 完全一致**；重打的 FIT 里 kernel 偏移 248、长度 6,699,179、
+dtb 偏移 6,699,680、长度 65,720 —— 与 CI 的 `meta.txt` 逐项相同；整包 **12,980,121 字节 vs CI
+12,980,117 字节（差 4 字节）**；rootfs 里只有 `/etc/g68-release`（带 build commit）和
+`/etc/shadow`（口令 salt）不同，其余 852 个条目内容完全一致；`verify-luci.py` PASS。
+
+⚠ **U-Boot / SPL 不在 ITB 里**（在 `SPI.img` 的 `0x60000`）。要换 U-Boot 必须重编并重新
+`pack-full.sh`；只是换 rootfs 时，`SPI.img`（32 MiB 基线）原地不动，`pack-full.sh` 一秒重新拼一次即可。
 
 ---
 

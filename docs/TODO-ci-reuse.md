@@ -8,6 +8,13 @@
 >
 > 本文是**评估 + TODO 清单**，还没动手实现。
 
+> **2026-12-26 决策（用户）**
+> - **P0 已做** → `build-luci.sh --from-itb` + `fit-extract.py` + `local-build.sh luci-from-itb`（见 §5，已勾）。
+> - **P1/P2 的「Cache / 编译缓存」（ccache、actions/cache）不做**。
+> - 以后要做基线复用时，**基线就用上一版 Release 的 32 MiB `SPI-full-luci.img`**（整片那个），
+>   **不要**再单独发 `SPI-uboot-only.img.gz` 这种小资产。
+> - 有新功能再出 **v0.7**；本次只是 v0.6.1 的增强验证。
+
 ---
 
 ## 1. 现状：一轮 55 分钟是怎么花掉的（run 51757993595 实测）
@@ -121,12 +128,16 @@ CI 侧改动（`.github/workflows/spi-release.yml`）：
 ## 5. TODO 清单（按优先级，做完就勾）
 
 ### P0（本地体验，先做，1 天内）
-- [ ] `device/spi-luci/build-luci.sh` 增加 `--from-itb <sys-luci.itb>`：从 FIT 抽 `Image.gz` + dtb，
+- [x] `device/spi-luci/build-luci.sh` 增加 `--from-itb <sys-luci.itb>`：从 FIT 抽 `Image.gz` + dtb，
       新 rootfs 重新打 FIT；`--from-itb` 时不再依赖 `build_dir`
-- [ ] `device/spi-luci/verify-luci.py` 保持原样即可（它校验的是最终 itb）
-- [ ] `scripts/local-build.sh` 增加 `luci-from-itb <prev.itb>` 子阶段
-- [ ] `docs/LOCAL-BUILD.md` 补一节「只改 LuCI rootfs 时 1 分钟出包」
-- [ ] 本地验证：用 `spi-luci-v0.6.1` 的 itb 抽内核 → 重打 → `verify-luci.py` PASS，尺寸差异 < 50 KB
+- [x] `device/spi-luci/fit-extract.py`：纯 Python 解析 FDT 抽 FIT 分量（不依赖 mkimage/dumpimage）
+- [x] `device/spi-luci/verify-luci.py` 保持原样即可（它校验的是最终 itb）
+- [x] `scripts/local-build.sh` 增加 `luci-from-itb <prev.itb>` 子阶段
+- [x] `docs/LOCAL-BUILD.md` 补一节 3b「只改 LuCI rootfs 时几十秒出包」
+- [x] 本地验证：用 `spi-luci-v0.6.1` 真 itb 抽内核 → 重打 → `verify-luci.py` PASS；
+      内核/dtb **sha256 与 CI 产物逐字节一致**，kernel/dtb 偏移与 `meta.txt` 一致，
+      整包 12,980,121 vs CI 12,980,117（差 4 字节，仅 `/etc/g68-release` 的 build commit 与
+      `/etc/shadow` 的 salt 不同）；第二次（ipk 有 cache）耗时 **57 秒**
 
 ### P1（CI 基线复用，主要收益）
 - [ ] 新增 `manifest.json` 生成/读取脚本 `scripts/baseline-manifest.py`（base tag、istoreos commit、

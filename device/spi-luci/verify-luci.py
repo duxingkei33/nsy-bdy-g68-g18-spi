@@ -399,6 +399,49 @@ def check_entries(entries, label):
     return problems, notes
 
 
+INSTALL_JS = "www/luci-static/resources/view/g68/install.js"
+
+
+def check_install_scan(entries):
+    """v0.6.3 守卫：安装页**不许**再把 images 塞回 load()（真机卡死 2 分钟那个 bug）。
+
+    锁三条：
+      1. load() 段落里不出现 'images'（fs.exec(EXEC, ['images']) 会 mount U 盘 + 扫盘，
+         慢到 rpcd file.exec 的 120 秒默认超时，整页空白两分钟）
+      2. 前端要有后台扫描 + 深扫入口（scanImages / '--cached' / '--deep'）
+      3. 后端 images 要有时间预算与 partial（G68_SCAN_BUDGET / partial）
+    """
+    problems = []
+    js = entries.get(INSTALL_JS, (0, b""))[1].decode("utf-8", "replace")
+    if not js:
+        return ["rootfs 里没有安装页 " + INSTALL_JS]
+
+    seg = ""
+    i = js.find("load: function")
+    j = js.find("render: function")
+    if i < 0 or j < 0 or j < i:
+        problems.append("install.js 里找不到 load:/render: 结构（改动太大？同步检查 verify 锚点）")
+    else:
+        seg = js[i:j]
+        if "'images'" in seg or '"images"' in seg:
+            problems.append(
+                "install.js 的 load() 里又出现 'images' —— 点开页面会被扫盘卡死（rpcd 120s 超时，页面空白两分钟）")
+    for anchor in ("scanImages", "'--cached'", "'--deep'"):
+        if anchor not in js:
+            problems.append(f"install.js 缺锚点 {anchor!r}（后台扫描 / 缓存 / 深扫入口）")
+
+    sh = entries.get("usr/sbin/g68-install", (0, b""))[1].decode("utf-8", "replace")
+    for anchor in ("G68_SCAN_BUDGET", "--deep", "--cached", "partial"):
+        if anchor not in sh:
+            problems.append(f"g68-install images 缺锚点 {anchor!r}（时间预算 / 深扫 / 缓存 / 部分结果）")
+    return problems
+
+
+def check_install_scan_note(entries):
+    js = entries.get(INSTALL_JS, (0, b""))[1].decode("utf-8", "replace")
+    return "页面不阻塞(images 在 render 之后后台扫)" if "scanImages" in js else ""
+
+
 def check_root_pass(entries):
     """root 口令一致性 + 登录页「密码为空」提示锚点（v0.6.2 起默认空口令）。
 
@@ -479,9 +522,12 @@ def main():
 
     problems, notes = check_entries(entries, str(p))
     _rp, _rp_note = check_root_pass(entries)
-    problems = check_dev_nodes(ram_data) + problems + _rp
+    problems = check_dev_nodes(ram_data) + problems + _rp + check_install_scan(entries)
     if _rp_note:
         notes.append(_rp_note)
+    _scan_note = check_install_scan_note(entries)
+    if _scan_note:
+        notes.append(_scan_note)
     if problems:
         print("REJECTED: sys-luci.itb 起不来：")
         for x in problems:

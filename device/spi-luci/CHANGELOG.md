@@ -1,5 +1,43 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-27 · v0.6.3：修「点开系统安装页就卡死」—— 页面不再等扫盘
+
+真机反馈：切到「系统安装」那一页就卡住，U 盘一直闪（在扫盘），等很久也扫不到 U 盘里的镜像。
+
+**根因（两处叠在一起）**：
+
+1. `install.js` 的 `load()` 里 `Promise.all([... fs.exec(EXEC, ['images']) ...])` —— 页面 `render()`
+   要等这三个 exec **全部**返回才画出来；而 `images` 会 mount 每个分区 + 对整个 U 盘 `find -maxdepth 3`。
+2. `fs.exec` 不带超时 → rpcd 的 `file.exec` 默认 **120 秒**（`RPC_EXEC_DEFAULT_TIMEOUT = 120*1000`）
+   到点就把 `g68-install` SIGKILL，`fs.exec` 以 `TimeoutError` reject，被 `.catch(() => [])` 吞掉
+   → 页面空白两分钟，最后下拉框显示「没扫到本地镜像」。**"等了很久也没扫到我的 U 盘"就是这个。**
+
+另外 `handleRefresh` 只重扫磁盘不重扫镜像、也没有任何缓存/时间预算。
+
+**修法（前端 + 后端一起改）**：
+
+- **后端 `g68-install images`**
+  - 默认**只扫挂载点根目录**（`-maxdepth 1`）：U 盘根目录里的 `*.img` / `*.gz` 秒回；
+  - **时间预算 8 秒**（`G68_SCAN_BUDGET` / `--budget N`）：每个根目录的 `find` 都带截止时间，
+    超时就 `kill` 掉并**返回已经扫到的部分**（`partial:true`），绝不再拖到 120 秒被 rpcd 杀；
+  - `mount` 套 **5 秒超时**（`G68_MOUNT_TIMEOUT`）—— 脏分区/FAT 坏链能把 mount 卡在 D 状态；
+  - `--deep` 才是老行为（3 层，慢）；`--cached` 直接吐上次结果（页面秒开用）；
+  - 扫描根目录改为「`/proc/mounts` 里外接设备的挂载点 + `/mnt/mediaN` + `/mnt /media /root /tmp`」；
+  - 结果写 `/tmp/g68-images.json` 缓存；输出 JSON 变成对象（带 `partial/took/depth/count/roots`）。
+- **前端 `install.js`**
+  - `load()` 只取「磁盘列表 + 进度」，**不再有 `images`** → 页面立刻渲染；
+  - `render()` 之后后台先读 `--cached` 秒填下拉框，再异步扫一遍；扫完自己替换 `<option>`，
+    旁边显示「找到 N 个（深度 1），耗时 Xs」，超时被截断会明确提示；
+  - 新增 **「重新扫描镜像」/「深扫 3 层」** 两个按钮；「重新扫描磁盘」也顺带后台重扫镜像；
+  - 扫描中再点会提示「上一次扫描还在跑」，不会并发叠请求。
+- **守卫**：`verify-luci.py` 新增 `check_install_scan()`：`load()` 段里再出现 `'images'` 直接 REJECTED
+  （拿 v0.6.2 的 ITB 实测会被拦下来）；后端必须带 `G68_SCAN_BUDGET / --deep / --cached / partial` 锚点。
+- **回归测试**（新增两个）：
+  - `test-g68-scan.sh` —— 20 项：只扫根目录 / `--deep` 3 层 / `--cached` / 预算内返回且 `partial:true` /
+    卡住的 `find` 不会等满 60s / JSON 合法性；
+  - `test-install-js.js`（node）—— 20 项：`load()` 只发 list+status、`images` 永远不返回时 `render()`
+    仍同步返回 DOM、结果正确塞进下拉框、超时报错不炸页面、`--cached` 秒填、深扫按钮发 `--deep`。
+
 ## 2026-12-27 · 构建守卫：`build-luci.sh` 末尾自己跑一遍 `verify-luci.py`
 
 起因：用户刷 v0.4（`spi-luci-v0.4`，两条消息里引用的那个 Release）上板，串口死在这里：

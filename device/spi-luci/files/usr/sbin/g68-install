@@ -5,8 +5,10 @@
 #    g68-install list                    磁盘列表（JSON）
 #    g68-install install <盘名> [--bg]   把本应急系统装到该盘（GPT + ext4 + 内核/dtb + extlinux）
 #    g68-install image <url|路径> <盘名> [--bg]   整盘写入现成 .img / .img.gz
-#    g68-install images                  本地能找到的镜像文件（JSON；会把 U 盘分区只读挂到
-#                                        /mnt/mediaN 再扫 *.img / *.img.gz，大小写不敏感）
+#    g68-install images [--deep] [--cached] [--budget N]
+#                                        本地能找到的镜像文件（JSON；会把 U 盘分区只读挂到
+#                                        /mnt/mediaN 再扫 *.img / *.img.gz，大小写不敏感；
+#                                        默认只扫挂载点根目录 + 8 秒预算，超时返回已扫到的）
 #    g68-install status                  上次/当前操作进度（JSON，给网页轮询）
 #    g68-install log [行数]               日志尾部
 #
@@ -22,6 +24,8 @@ export G68_INSTALLER_LIB
 LOG=/tmp/g68-install.log
 PIDF=/tmp/g68-install.pid
 STAT=/tmp/g68-install.state
+IMGCACHE=/tmp/g68-images.json
+PROCMOUNTS=${G68_PROC_MOUNTS:-/proc/mounts}
 export LOG
 
 jsq() { sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r'; }
@@ -98,15 +102,29 @@ status_json() {
 # 把 U 盘/读卡器上的分区**只读**挂上来 —— B 方案的 rootfs 没装 block-mount，
 # 插上 U 盘 /mnt 是空的（v0.6 上板就是"网页扫不到我 U 盘里的镜像"）。
 # 挂到 /mnt/mediaN，失败就安静跳过（NTFS 之类内核没驱动的文件系统）。
+#
+# mount 一律套超时（默认 5 秒）：脏分区 / FAT 链坏了的盘能让 mount 卡在 D 状态，
+# 一个分区卡住整个扫描就跟着卡死（v0.6.2 实测：点开页面空白 2 分钟以上）。
+G68_MOUNT_TIMEOUT=${G68_MOUNT_TIMEOUT:-5}
+have_timeout() { command -v timeout >/dev/null 2>&1; }
+
+mount_ro() {   # mount_ro <设备> <挂载点>；带超时，0=挂上了
+	if have_timeout; then
+		timeout "$G68_MOUNT_TIMEOUT" mount -o ro,nosuid,nodev "$1" "$2" 2>/dev/null
+	else
+		mount -o ro,nosuid,nodev "$1" "$2" 2>/dev/null
+	fi
+}
+
 mount_media() {
 	i=0
 	for d in /dev/sd*[0-9] /dev/nvme*n*p* /dev/mmcblk*p*; do
 		[ -b "$d" ] || continue
 		# 已经挂着的不重复挂
-		awk -v d="$d" '$1==d{f=1} END{exit !f}' /proc/mounts 2>/dev/null && continue
+		awk -v d="$d" '$1==d{f=1} END{exit !f}' "$PROCMOUNTS" 2>/dev/null && continue
 		m="/mnt/media$i"
 		mkdir -p "$m" 2>/dev/null || continue
-		if mount -o ro,nosuid,nodev "$d" "$m" 2>/dev/null; then
+		if mount_ro "$d" "$m"; then
 			i=$((i + 1))
 		else
 			rmdir "$m" 2>/dev/null
@@ -114,25 +132,104 @@ mount_media() {
 	done
 }
 
+# 扫描的"根目录"清单（按优先级）：
+#   1) /proc/mounts 里外接设备的挂载点（装了 block-mount / 手工 mount 到别处的）
+#   2) 我们自己的 /mnt/mediaN
+#   3) /mnt /media /root /tmp 兜底（镜像直接拷在系统盘 /tmp 的情况）
+#   G68_IMAGE_ROOTS：测试/调试用，直接指定根目录（跳过 mount，见 test-g68-scan.sh）
+image_roots() {
+	if [ -n "${G68_IMAGE_ROOTS:-}" ]; then
+		printf '%s\n' $G68_IMAGE_ROOTS
+		return 0
+	fi
+	{
+		awk '$1 ~ /^\/dev\/(sd|nvme|mmcblk)/ {print $2}' "$PROCMOUNTS" 2>/dev/null
+		for r in /mnt/media* /mnt /media /root /tmp; do [ -d "$r" ] && printf '%s\n' "$r"; done
+	} | awk '!seen[$0]++'
+}
+
 # 本地镜像文件（网页里给个下拉选，省得手打路径）
-#   - 大小写不敏感：U 盘上常见 IMG.GZ / xxx.IMG（老版本只认 *.img.gz，扫不到）
-#   - *.img 裸镜像 / *.img.gz、*.gz 压缩镜像都列（.gz 一律当"整盘镜像的 gz"处理）
-#   - /mnt /media /root /tmp 下最多 3 层目录，最多列 20 个
+#   v0.6.3 起：
+#   · 默认只扫**挂载点根目录**（maxdepth 1）—— U 盘根目录抓 *.img / *.gz，秒回
+#   · 带**时间预算**（默认 8 秒）：超时先返回已经扫到的（partial:true），绝不卡死页面
+#   · --deep    扫到 3 层（老行为；U 盘文件多时几十秒，只在根目录没找到时才用）
+#   · --cached  直接吐上次结果（页面先秒开，后台再重扫）
+#   · --budget N  时间预算（秒），也可用环境变量 G68_SCAN_BUDGET
+#   · 大小写不敏感：U 盘上常见 IMG.GZ / xxx.IMG
+#   · 最多列 20 个；结果写缓存 $IMGCACHE
 json_images() {
-	mount_media
-	lst=/tmp/g68-images.$$.lst
-	out=/tmp/g68-images.$$.json
-	find /mnt/ /media/ /root/ /tmp/ -maxdepth 3 -type f \
-		\( -iname '*.img' -o -iname '*.gz' \) 2>/dev/null | head -20 > "$lst"
-	: > "$out"
+	deep=0; use_cache=0; budget=${G68_SCAN_BUDGET:-8}
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--deep)   deep=1 ;;
+			--cached) use_cache=1 ;;
+			--budget) shift; budget=${1:-8} ;;
+		esac
+		shift
+	done
+	case "$budget" in ''|*[!0-9]*) budget=8 ;; esac
+
+	if [ "$use_cache" = 1 ]; then
+		if [ -s "$IMGCACHE" ]; then
+			cat "$IMGCACHE"
+		else
+			printf '{"status":"empty","cached":true,"partial":false,"count":0,"items":[]}\n'
+		fi
+		return 0
+	fi
+
+	_t0=$(date +%s)
+	[ -n "${G68_IMAGE_ROOTS:-}" ] || mount_media
+	depth=1; [ "$deep" = 1 ] && depth=3
+	roots=$(image_roots)
+
+	cand=/tmp/g68-images.$$.lst
+	: > "$cand"
+	partial=false
+	for r in $roots; do
+		[ -d "$r" ] || continue
+		_rem=$(( budget - ( $(date +%s) - _t0 ) ))
+		if [ "$_rem" -le 0 ]; then partial=true; break; fi
+		find "$r" -maxdepth "$depth" -type f \
+			\( -iname '*.img' -o -iname '*.gz' \) >> "$cand" 2>/dev/null &
+		_p=$!
+		_r0=$(date +%s)
+		while kill -0 "$_p" 2>/dev/null; do
+			if [ $(( $(date +%s) - _r0 )) -ge "$_rem" ]; then
+				kill "$_p" 2>/dev/null
+				partial=true
+				break
+			fi
+			sleep 0.2 2>/dev/null || sleep 1
+		done
+		wait "$_p" 2>/dev/null
+		[ "$partial" = true ] && break
+	done
+
+	sort -u "$cand" > "$cand.s" 2>/dev/null || cp -f "$cand" "$cand.s" 2>/dev/null
+
+	items=/tmp/g68-images.$$.json
+	: > "$items"
+	n=0
 	while IFS= read -r f; do
 		[ -f "$f" ] || continue
 		sz=$(wc -c < "$f" 2>/dev/null || echo 0)
-		mb=$(awk -v s="$sz" 'BEGIN { printf "%.0f", s / 1048576 }')
-		printf '{"path":"%s","size_mb":%s}\n' "$(printf '%s' "$f" | jsq)" "$mb" >> "$out"
-	done < "$lst"
-	awk 'BEGIN{printf "["} NR>1{printf ","} {printf "%s", $0} END{printf "]\n"}' "$out" 2>/dev/null || echo '[]'
-	rm -f "$out" "$lst"
+		case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+		printf '{"path":"%s","size_mb":%s,"size_bytes":%s}\n' \
+			"$(printf '%s' "$f" | jsq)" "$(( sz / 1048576 ))" "$sz" >> "$items"
+		n=$((n + 1))
+		[ "$n" -ge 20 ] && break
+	done < "$cand.s"
+
+	took=$(( $(date +%s) - _t0 ))
+	json=$(printf '{"status":"ok","cached":false,"partial":%s,"depth":%s,"budget":%s,"took":%s,"count":%s,"roots":"%s","items":[%s]}' \
+		"$partial" "$depth" "$budget" "$took" "$n" \
+		"$(printf '%s' "$roots" | tr '\n' ' ' | jsq)" \
+		"$(awk 'NR>1{printf ","} {printf "%s", $0}' "$items" 2>/dev/null)")
+	printf '%s\n' "$json"
+	# 缓存：下次打开页面先秒开这个（"--cached"），再后台重扫
+	printf '%s\n' "$json" > "$IMGCACHE.tmp" 2>/dev/null && mv "$IMGCACHE.tmp" "$IMGCACHE" 2>/dev/null
+	rm -f "$cand" "$cand.s" "$items"
 }
 
 # ---- install / image 的实际动作（由 --bg 时在后台跑） ----
@@ -267,7 +364,7 @@ spawn_bg() {
 cmd="${1:-}"; [ $# -gt 0 ] && shift
 case "$cmd" in
 	list|disks)   json_disks ;;
-	images)       json_images ;;
+	images)       json_images "$@" ;;
 	status)       status_json ;;
 	log)          tail -n "${1:-40}" "$LOG" 2>/dev/null ;;
 	install)
@@ -286,7 +383,7 @@ case "$cmd" in
 		esac
 		;;
 	*)
-		echo "用法: g68-install {list|images|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|status|log [n]}"
+		echo "用法: g68-install {list|images [--deep] [--cached] [--budget N]|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|status|log [n]}"
 		exit 2
 		;;
 esac

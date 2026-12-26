@@ -19,9 +19,20 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 | 冷启自动循环扫描 usb → mmc0 → nvme → dhcp；**一个外部盘都没找到 → 从 SPI `0x200000` 的应急系统启动** | ✅ **真机验证** |
 | 起来后 LuCI 后台能登录（`root` / 口令为空 → 直接登录）、DHCP 自动拿 IP | ✅ **真机验证**（v0.6 当时是 `g68rescue`；v0.6.2 起改空口令） |
 | 「写入现成系统镜像」→ **http 拉 `.img.gz`** 整盘写 U 盘 `/dev/sda` → 重启从该 U 盘启动 | ✅ **真机验证（100%，新系统能正常起来）** |
-| 「写入现成系统镜像」→ **U 盘本地文件**（页面下拉里选，先拷 `/tmp` 再写盘） | ⚠ **本次未走通/未验证**（真机只确认 http 路径可用；本地文件路径待查，见下方「待办」） |
+| 「写入现成系统镜像」→ **U 盘本地文件**（页面下拉里选，先拷 `/tmp` 再写盘） | ⚠ 真机只确认 http 路径可用；**v0.6.3 修了「点开页面就卡死/扫不到 U 盘」**（原因见下），本地文件写盘本身仍待真机复测 |
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 逻辑与脚本测试通过，**未真机点过** |
 | NVMe / PCIe 目标盘 | ❌ 未测 |
+
+### 2026-12-27 v0.6.3：页面卡死 = 扫盘阻塞 + rpcd 120 秒超时（已修）
+
+- 现象：切到「系统安装」页就卡住，U 盘一直闪，等很久也列不出镜像。
+- 原因：页面 `load()` 里 `await g68-install images`，而 `images` 会 mount 每个分区 +
+  对整个 U 盘 `find -maxdepth 3`；`fs.exec` 不带超时，rpcd `file.exec` 默认 **120 秒**就把进程杀了
+  → 页面空白两分钟、下拉框显示「没扫到本地镜像」。
+- 现在：`load()` 不再碰 `images`（只取磁盘 + 进度，页面立刻出）；镜像扫描在后台做，
+  **只扫挂载点根目录**（`-maxdepth 1`）+ **8 秒预算**，超时返回已扫到的（`partial:true`）；
+  `mount` 也套 5 秒超时；结果有缓存，页面秒开先显示上次的；新增「重新扫描镜像」「深扫 3 层」按钮。
+  回归测试 `test-g68-scan.sh`(20) + `test-install-js.js`(20) 全过，`verify-luci.py` 会拦回退。
 
 ### 2026-12-26 真机验证记录（用户实测）
 1. 取 Release 里的 `SPI-full-luci-v0.6-g68-32MiB.img.gz` → 解压得 32 MiB `.img`；
@@ -32,9 +43,8 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
    说明"仅 http 路径确认可用"，U 盘本地文件（拷 /tmp 再写）路径本次未验证。
 
 ### 待办（下一步要查的）
-- U 盘本地镜像路径（本地文件 → `cp /tmp` → `dd`）在真机上的表现：是 `/tmp`（tmpfs，内存一半）
-  放不下大 gz、还是页面没列出来、还是别的报错。改进方向：**只有源文件所在盘 == 目标盘时才拷到
-  `/tmp`**，源盘是另一块盘时直接流式读（省内存，也不存在边读边写自己的问题）。
+- U 盘本地镜像路径（本地文件 → 写盘）真机复测：v0.6.3 后页面不再卡、下拉框能列出 U 盘文件，
+  要确认的是选中后 `cp /tmp`（或直接流式写）→ `dd` 能否写成功并起得来。
 
 ## 怎么拼出来的
 
@@ -63,9 +73,9 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 | `etc/config/uhttpd` | 只开 HTTP 80（没有 px5g，不做 https），显式给 `ubus_prefix /ubus` |
 | `etc/config/ttyd` | `@lan` + 8081 + `/bin/login` |
 | `etc/init.d/g68-fallback` | 所有网口都试 DHCP，18s 一个都没拿到 → 第一个有载波的口配静态 `192.168.99.99/24` + 起 dnsmasq 只做 DHCP（`192.168.99.100-200`）→ 网线直连的电脑自动拿 IP |
-| `usr/sbin/g68-install` | 非交互安装 CLI：`list` / `images` / `install <盘> [--bg]` / `image <url\|路径> <盘> [--bg]` / `status` / `log` |
+| `usr/sbin/g68-install` | 非交互安装 CLI：`list` / `images [--deep] [--cached] [--budget N]`（默认只扫挂载点根目录 + 8s 预算，超时返回已扫到的）/ `install <盘> [--bg]` / `image <url\|路径> <盘> [--bg]` / `status` / `log` |
 | `usr/share/luci/menu.d/*.json`、`rpcd/acl.d/*.json` | 侧栏一级菜单「系统安装」「命令行」+ rpcd 权限（`g68-install` exec、日志 read、`reboot`） |
-| `www/luci-static/resources/view/g68/install.js` | LuCI 页面：扫盘 → 点选 → 确认擦除（默认光标在「返回」）→ 后台跑 `g68-install … --bg` → 每 3 秒轮询进度/日志 |
+| `www/luci-static/resources/view/g68/install.js` | LuCI 页面：扫盘 → 点选 → 确认擦除（默认光标在「返回」）→ 后台跑 `g68-install … --bg` → 每 3 秒轮询进度/日志；**本地镜像在页面渲染之后后台扫**（`--cached` 秒填 + 异步重扫，不带阻塞） |
 | `www/luci-static/resources/view/g68/shell.js` | LuCI 页面：iframe 指向 `:8081` |
 
 ## 烧录器（「写入现成系统镜像」）怎么用

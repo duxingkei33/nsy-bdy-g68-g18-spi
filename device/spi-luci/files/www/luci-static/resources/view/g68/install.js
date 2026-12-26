@@ -10,29 +10,35 @@ function parseJSON(s, dflt) {
 	try { return JSON.parse(s); } catch (e) { return dflt; }
 }
 
+// meta: { disks: [], status: {}, images: [], imgNote: '', imgScanning: false }
 return view.extend({
 	disks: [],
 	images: [],
 	status: {},
+	imgNote: null,
+	imgScanning: false,
 	sel: null,
 	urlInput: null,
 	imgSelect: null,
 	diskBox: null,
 	statusBox: null,
 
+	// v0.6.3：load() 里**不再** await 'images' —— 那一步要 mount U 盘 + 扫盘，
+	// U 盘文件多时几十秒，rpcd 的 file.exec 默认 120s 一到就 kill 掉进程，
+	// 于是整页空白两分钟、最后还显示"没扫到本地镜像"（v0.6.2 真机 bug）。
+	// 现在 load 只取快的（磁盘列表 + 进度），镜像扫描放到渲染之后异步做。
 	load: function() {
 		return Promise.all([
 			fs.exec(EXEC, [ 'list' ]).then(function(r) { return parseJSON(r.stdout, []); }).catch(function() { return []; }),
-			fs.exec(EXEC, [ 'status' ]).then(function(r) { return parseJSON(r.stdout, {}); }).catch(function() { return {}; }),
-			fs.exec(EXEC, [ 'images' ]).then(function(r) { return parseJSON(r.stdout, []); }).catch(function() { return []; })
+			fs.exec(EXEC, [ 'status' ]).then(function(r) { return parseJSON(r.stdout, {}); }).catch(function() { return {}; })
 		]);
 	},
 
 	render: function(data) {
 		this.disks = (data && data[0]) || [];
 		this.status = (data && data[1]) || {};
-		this.images = (data && data[2]) || [];
 		this.sel = null;
+		this.imgScanning = false;
 
 		this.diskBox = E('div', {});
 		this.statusBox = E('div', {});
@@ -44,15 +50,8 @@ return view.extend({
 		});
 
 		this.imgSelect = E('select', { 'class': 'cbi-input-select' });
-		if (!this.images.length) {
-			this.imgSelect.appendChild(E('option', { 'value': '' }, '（没扫到本地镜像：U 盘要 .img / .img.gz / .gz，看下面说明）'));
-		}
-		else {
-			this.imgSelect.appendChild(E('option', { 'value': '' }, '— 选一个 —'));
-			this.images.forEach(function(it) {
-				this.imgSelect.appendChild(E('option', { 'value': it.path }, it.path + '  (' + it.size_mb + ' MiB)'));
-			}.bind(this));
-		}
+		this.imgSelect.appendChild(E('option', { 'value': '' }, '正在扫描 U 盘…'));
+		this.imgNote = E('span', { 'style': 'margin-left:.6em; opacity:.8' }, '');
 
 		var out = E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, '系统安装 · G68 应急系统'),
@@ -67,7 +66,7 @@ return view.extend({
 			E('p', {}, E('button', {
 				'class': 'cbi-button cbi-button-neutral',
 				'click': ui.createHandlerFn(this, 'handleRefresh')
-			}, '重新扫描磁盘')),
+			}, '重新扫描磁盘 + 镜像')),
 
 			E('h3', {}, '第 2 步 · 安装本应急系统'),
 			E('p', {},
@@ -83,15 +82,34 @@ return view.extend({
 				'整盘 dd 写进去（不做分区/格式化/引导配置，镜像本身得自带引导）。' +
 				'可以用 URL 在线下（仅 http，板子没有 TLS 库），也可以先把镜像拷到 U 盘再选。'),
 			E('p', {}, [ E('label', {}, '镜像 URL：'), this.urlInput ]),
-			E('p', {}, [ E('label', {}, '或本地文件（U 盘里的）：'), this.imgSelect ]),
+			E('p', {}, [ E('label', {}, '或本地文件（U 盘里的）：'), this.imgSelect, this.imgNote ]),
+			E('p', {}, [
+				E('button', {
+					'class': 'cbi-button cbi-button-neutral',
+					'click': ui.createHandlerFn(this, function() {
+						ui.addNotification(null, E('p', {}, '正在重新扫描 U 盘…'), 'info');
+						return this.scanImages(false);
+					})
+				}, '重新扫描镜像'),
+				' ',
+				E('button', {
+					'class': 'cbi-button cbi-button-neutral',
+					'click': ui.createHandlerFn(this, function() {
+						ui.addNotification(null, E('p', {}, '正在深扫（3 层）…'), 'info');
+						return this.scanImages(true);
+					})
+				}, '深扫 3 层')
+			]),
 			E('div', { 'style': 'font-size:.92em; opacity:.85; margin:-.4em 0 .8em 0; line-height:1.6' },
 				'U 盘里放什么：整盘镜像文件，扩展名 `.img` 或 `.gz`（`.img.gz` 也可以；大小写都认，' +
-				'`IMG.GZ` 这类大写名也扫得到），放 U 盘根目录或子目录（≤3 层）即可。' +
-				'\n本页会把这些分区**只读**挂到 /mnt/media*（不写 U 盘），改完文件点下面的「刷新」重新扫；' +
-				'压缩包会边解压边写盘，不用手工 zip 解压。' +
-				'\n**本地文件会先整份拷到内存 /tmp 再写盘**（/tmp 是内存盘，镜像太大时会提示放不下）' +
-				'—— 所以就算你把装着镜像的那块 U 盘自己选成目标盘，也不会边读边写把自己写坏。' +
-				'\n注意：板子只有 http，网上的地址请填 http:// 开头（https 会失败）。'),
+				'`IMG.GZ` 这类大写名也扫得到）。**默认只扫 U 盘根目录**（秒出，最多等 8 秒），' +
+				'放在子目录里的要点「深扫 3 层」。'
+				+ '\n本页会把这些分区**只读**挂到 /mnt/media*（不写 U 盘）—— 插上 U 盘后点「重新扫描镜像」即可，'
+				+ '**不用刷新整个页面**（页面不会卡住，扫描在后台做，扫到什么就立刻列出来）。'
+				+ '\n压缩包会边解压边写盘，不用手工解压。'
+				+ '\n**本地文件会先整份拷到内存 /tmp 再写盘**（/tmp 是内存盘，镜像太大时会提示放不下）'
+				+ '—— 所以就算你把装着镜像的那块 U 盘自己选成目标盘，也不会边读边写把自己写坏。'
+				+ '\n注意：板子只有 http，网上的地址请填 http:// 开头（https 会失败）。'),
 			E('p', {}, E('button', {
 				'class': 'cbi-button cbi-button-action',
 				'click': ui.createHandlerFn(this, 'handleImage')
@@ -104,7 +122,68 @@ return view.extend({
 		this.renderDisks();
 		this.renderStatus();
 		poll.add(L.bind(this.pollStatus, this), 3);
+		// 先拿上次的缓存秒填下拉框，再后台重扫一遍。两步都不 await，页面立刻可用。
+		this.loadCachedImages().then(function() { return this.scanImages(false); }.bind(this));
 		return out;
+	},
+
+	// ---------- 本地镜像扫描（v0.6.3：不阻塞页面） ----------
+	setImgNote: function(text) {
+		if (this.imgNote) this.imgNote.textContent = text || '';
+	},
+
+	applyImages: function(d, fromCache) {
+		var items = (d && d.items) || [];
+		this.images = items;
+		if (!this.imgSelect) return;
+		while (this.imgSelect.firstChild)
+			this.imgSelect.removeChild(this.imgSelect.firstChild);
+
+		if (!items.length) {
+			this.imgSelect.appendChild(E('option', { 'value': '' },
+				'（没扫到本地镜像 — U 盘根目录要放 .img / .img.gz / .gz）'));
+		} else {
+			this.imgSelect.appendChild(E('option', { 'value': '' }, '— 选一个 —'));
+			items.forEach(function(it) {
+				this.imgSelect.appendChild(E('option', { 'value': it.path },
+					it.path + '  (' + it.size_mb + ' MiB)'));
+			}.bind(this));
+		}
+
+		var note = '找到 ' + items.length + ' 个';
+		if (d && d.depth) note += '（深度 ' + d.depth + '）';
+		if (d && d.took !== undefined && d.took !== null) note += '，耗时 ' + d.took + 's';
+		if (d && d.partial) note += ' · ⚠ 扫描超时被截断，只列了已扫到的（把镜像放 U 盘根目录，或点「深扫 3 层」）';
+		if (fromCache) note += ' · 上次结果';
+		this.setImgNote(note);
+	},
+
+	// 上次扫描的缓存（/tmp/g68-images.json）：秒回，纯为让页面立刻有内容
+	loadCachedImages: function() {
+		var self = this;
+		return fs.exec(EXEC, [ 'images', '--cached' ]).then(function(r) {
+			var d = parseJSON(r.stdout, null);
+			if (d && d.items && d.items.length) self.applyImages(d, true);
+		}).catch(function() { /* 缓存拿不到不影响 */ });
+	},
+
+	scanImages: function(deep) {
+		var self = this;
+		if (this.imgScanning) {
+			ui.addNotification(null, E('p', {}, '上一次扫描还在跑，稍等…'), 'info');
+			return Promise.resolve();
+		}
+		this.imgScanning = true;
+		this.setImgNote(deep ? '正在深扫（最多 3 层，8 秒预算）…' : '正在扫描 U 盘根目录…');
+		return fs.exec(EXEC, deep ? [ 'images', '--deep' ] : [ 'images' ]).then(function(r) {
+			var d = parseJSON(r.stdout, null);
+			if (!d) throw new Error('g68-install images 返回的不是 JSON');
+			self.applyImages(d, false);
+		}).catch(function(e) {
+			self.setImgNote('扫描失败/超时：' + (e && e.message ? e.message : e) + ' —— 可点「重新扫描镜像」再试');
+		}).then(function() {
+			self.imgScanning = false;
+		});
 	},
 
 	renderDisks: function() {
@@ -183,9 +262,13 @@ return view.extend({
 		var self = this;
 		return this.load().then(function(data) {
 			self.disks = (data && data[0]) || [];
+			self.status = (data && data[1]) || {};
 			self.sel = null;
 			self.renderDisks();
-			ui.addNotification(null, E('p', {}, '已重新扫描：' + self.disks.length + ' 块磁盘'), 'info');
+			self.renderStatus();
+			ui.addNotification(null, E('p', {}, '已重新扫描：' + self.disks.length + ' 块磁盘（U 盘镜像在后台再扫一遍，扫完自动列出来）'), 'info');
+			// 镜像扫描不 await：先让磁盘列表出来，扫盘在后台做
+			self.scanImages(false);
 		});
 	},
 

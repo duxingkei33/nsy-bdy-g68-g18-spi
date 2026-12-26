@@ -16,14 +16,21 @@
    `uboot` → `luci` → `pack-luci` 三个 job）；Release 发布步骤从 `pack` 挪进 `pack-luci`。
 3. **烧录页（LuCI）写明「U 盘里该放什么」**：`.img` / `.img.gz` / `.gz`、大小写都认、
    放根目录或 ≤3 层子目录、页面会把 U 盘分区只读挂到 `/mnt/media*` 再扫、只支持 `http://`。
-4. **修「U 盘里的镜像扫不到」**（真机反馈）：
+4. **本地镜像一律先拷到 `/tmp` 再写盘**（用户 2026-12-26 指出的致命风险）：
+   选中的文件很可能就在**目标盘**上（同一块 U 盘既当来源又当目标）→ 边读边 dd 写进去的是
+   自己刚覆盖的数据，镜像必坏。现在 `run_image()` 对本地来源先 `cp` 到 `/tmp/g68-image.$$`
+   （tmpfs，拷的是压缩包原件）、校验大小、卸掉 `/mnt/media*` 只读挂载，再从副本 `dd`（gz 边解压边写），
+   写完删副本。`/tmp` 放不下会**先**提示（df 查可用空间，读不出时靠 cp 的 ENOSPC 兜），
+   不会碰目标盘。流式写法这两条（wget|gzip|dd）原来只看 dd 的 rc，现在上游失败也会判 FAIL。
+   新回归测试 `test-g68-image.sh`（6/6 PASS）。
+5. **修「U 盘里的镜像扫不到」**（真机反馈）：
    - 老 `json_images()` 只 glob `/mnt/*.img /mnt/*.img.gz`（**大小写敏感**、只一层目录）→
      `IMG.GZ`、`sub/xxx.img` 都扫不到；rootfs 又没装 block-mount，插 U 盘 `/mnt` 本来就是空的。
    - 现在：`mount_media()` 先把 `/dev/sd*[0-9]`、`/dev/nvme*n*p*`、`/dev/mmcblk*p*` **只读**挂到
      `/mnt/mediaN`（挂不上就跳过），再 `find -iname '*.img' -o -iname '*.gz'`（≤3 层，最多 20 个）。
    - `run_image()` 的 `.gz` 判断改成 `*.[gG][zZ]` —— 之前 `IMG.GZ` 会被当**裸镜像**直接 dd 出去（写坏盘）。
    - `test-g68-install.sh` 桩测试 4/4 通过；另加了 `IMG.GZ` + `sub/UPPER.IMG` 两个用例确认都能扫到。
-5. 文档：`README.md` 首页新增「SPI 应急系统（OpenWrt + LuCI）」章节（真机状态 / 产物 / 烧录步骤 /
+6. 文档：`README.md` 首页新增「SPI 应急系统（OpenWrt + LuCI）」章节（真机状态 / 产物 / 烧录步骤 /
    v0.6 网络根因），`device/PORTS.md`、`device/spi-luci/README.md`、`device/spi-common/README.md` 全部按
    "只剩一个方案"重写。
 

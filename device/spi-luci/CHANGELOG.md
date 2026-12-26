@@ -1,5 +1,18 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## v0.6 之后（2026-12-26，版本号不变）：修 pack job 失败（verify-full.py 搬家漏掉）+ 加前置自检
+
+- **`pack-luci` job 失败根因**：`device/spi-system/` 删掉时，`verify-full.py` 没跟着搬到
+  `device/spi-common/`，而 `pack-full.sh` 第 27 行还在调用 `python3 $here/verify-full.py`
+  → 镜像其实已经拼好，卡在校验那步（python 打开不存在的文件，退出码 2），
+  所以 artifact 里有 `SPI-full-luci.img` 但缺 `sha256sums`、Release 也没发。
+  现已把 `verify-full.py` 放回 `device/spi-common/`（内容从 `4025e71` 取回，布局断言未改）。
+  本地用该 run 的 artifact 复跑 `pack-full.sh` → PASS。
+- **新增 `device/spi-common/preflight.sh` + workflow `preflight` job**（三个编译 job 都
+  `needs: preflight`，几十秒）：workflow / 脚本里引用的 `device/**` 文件必须存在、`$here/`
+  同目录引用必须存在、全部 `.sh`/`.py` 过语法自检。以后再漏文件不会白跑 55 分钟编译。
+  已验证：去掉 `verify-full.py` 时 `preflight.sh` 立刻报 2 项 FAIL 并 rc=1。
+
 ## v0.6 之后（2026-12-26，版本号不变）：清理 A 方案 + 烧录页说明 + 本地镜像扫描修复
 
 **真机结论**：v0.6（`sys-luci.itb` sha256 `2248201…bbbdf5`）→ LuCI「系统安装」→ 选

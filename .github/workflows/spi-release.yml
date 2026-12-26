@@ -50,10 +50,24 @@ env:
 
 jobs:
   # ==========================================================================
+  #  job 0：前置自检（几十秒）——引用文件存在性 + 脚本语法
+  #  历史上 verify-full.py 在 spi-system→spi-common 搬家时漏掉，直到 pack 阶段
+  #  才炸，白跑 55 分钟。这里提前拦。
+  # ==========================================================================
+  preflight:
+    name: preflight (引用/语法自检)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 引用完整性 + 语法自检
+        run: bash device/spi-common/preflight.sh
+
+  # ==========================================================================
   #  job 1：U-Boot 编译 → 32MiB SPI.img（0x8000 SPL + 0x60000 FIT）
   # ==========================================================================
   uboot:
     name: build + upload SPI.img (U-Boot, 32MiB)
+    needs: preflight
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -198,6 +212,7 @@ jobs:
   # ==========================================================================
   luci:
     name: build OpenWrt+LuCI rescue system (sys-luci.itb)
+    needs: preflight
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -324,7 +339,7 @@ jobs:
   # ==========================================================================
   pack-luci:
     name: merge SPI-full-luci.img (OpenWrt+LuCI)
-    needs: [uboot, luci]
+    needs: [preflight, uboot, luci]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

@@ -27,6 +27,16 @@ export LOG
 jsq() { sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r'; }
 tail_log() { tail -n "${1:-40}" "$LOG" 2>/dev/null | jsq; }
 
+# 把 /dev/sda1、/dev/nvme0n1p1 这类名字归一成"整盘"名（sda / nvme0n1）
+disk_of() {
+	_dn=${1##*/}; _dp=$(readlink -f "/sys/class/block/$_dn" 2>/dev/null)
+	if [ -n "$_dp" ]; then
+		_dpar=$(basename "$(dirname "$_dp")")
+		[ "$_dpar" = block ] || _dn="$_dpar"
+	fi
+	printf '%s\n' "$_dn"
+}
+
 json_disks() {
 	sep=''
 	printf '['
@@ -166,15 +176,35 @@ run_image() {
 			;;
 		*)
 			[ -f "$src" ] || { echo "找不到本地镜像 $src" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
-			# 本地镜像（尤其 U 盘里的）**先整份拷到 /tmp，再从 /tmp 的副本写盘**。
-			# 直接"读源盘 → 写目标盘"是自杀：用户很可能就把这块 U 盘选成了目标盘，
-			# 边读边 dd 写进去的是自己刚覆盖的数据，镜像必坏（还可能把源盘读坏）。
-			# /tmp 是 tmpfs（内存）：拷的是**压缩包原件**（不先解压），一般几十~几百 MB。
+			# 先判断**源文件在哪块盘**：
+			#   · 源盘 == 目标盘 → 必须先整份拷到 /tmp（tmpfs）再从副本写。
+			#     直接"读源盘 → 写同一块盘"是自杀：边读边 dd 写进去的是自己刚覆盖的数据，
+			#     镜像必坏（还可能把源盘读坏）。拷的是**压缩包原件**（不先解压）。
+			#   · 源盘 ≠ 目标盘（典型：镜像在 U 盘 /dev/sdb，目标是 /dev/sda）→ 直接流式读，
+			#     不占内存（/tmp 只有内存一半，大 gz 根本放不下），也不用白拷一趟。
+			_srcdev=$(df -P "$src" 2>/dev/null | awk 'NR==2{print $1}')
+			_sd=""; _same=1
+			if [ -n "$_srcdev" ]; then
+				_sd=$(disk_of "$_srcdev")
+				case "$_srcdev" in
+					/*) [ "$_sd" = "$(disk_of "/dev/$pick")" ] || _same=0 ;;
+					*)  _same=1 ;;   # 认不出源在哪块盘（overlay/tmpfs…）→ 保守走拷贝
+				esac
+			fi
+			if [ "$_same" = 0 ]; then
+				progress "1/1 write-image $src -> $dev"
+				log "本地镜像 $src 在 $_srcdev（整盘 $_sd）≠ 目标盘 /dev/$pick → 直接流式写，不拷 /tmp"
+				case "$src" in
+					*.[gG][zZ]) { gzip -dc "$src" 2>>"$LOG" || echo "GZIP_FAIL" >>"$LOG"; } | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+					*)          dd if="$src" of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+				esac
+				rc=$?
+			else
 			_sz=$(wc -c < "$src" 2>/dev/null || echo 0)
 			df -k /tmp >>"$LOG" 2>&1
 			_avail=$(df -k /tmp 2>/dev/null | awk 'NR==2{print $4*1024}')
 			case "$_avail" in ''|*[!0-9]*) _avail=0 ;; esac
-			log "本地镜像 $src（$_sz 字节），/tmp 可用 $_avail 字节 → 先拷到 /tmp"
+			log "本地镜像 $src（$_sz 字节）与目标盘同一块（${_sd:-未知}），/tmp 可用 $_avail 字节 → 先拷到 /tmp"
 			# 只有确认"放不下"才拒；df 读不出可用空间（0）时照拷，让 cp 自己去撞 ENOSPC
 			if [ "$_avail" -gt 0 ] && [ "$_sz" -gt "$_avail" ]; then
 				log "FAIL: /tmp 放不下（需要 $_sz，可用 $_avail）→ 改用 http:// 来源，或换更小的镜像"
@@ -202,6 +232,7 @@ run_image() {
 			esac
 			rc=$?
 			rm -f "$_tmpcopy"
+			fi
 			;;
 	esac
 	# 流式那几条（wget|gzip|dd）只看得到最后一段 dd 的 rc —— 上游失败要单独判

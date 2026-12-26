@@ -106,6 +106,44 @@ def find_initramfs(raw: bytes):
         pos += 1
 
 
+def dtb_prop_u32(blob, node, prop):
+    """从 dtb 里取一个 u32 属性值（只走结构块，不依赖 fdtget/dtc）。找不到返回 None。"""
+    if len(blob) < 40 or blob[:4] != b"\xd0\x0d\xfe\xed":
+        return None
+    off_struct, off_strings = struct.unpack_from(">II", blob, 8)
+    p = off_struct
+    path = []
+    while p + 4 <= len(blob):
+        tag = struct.unpack_from(">I", blob, p)[0]
+        p += 4
+        if tag == 1:  # BEGIN_NODE
+            end = blob.index(b"\0", p)
+            path.append(blob[p:end].decode("utf-8", "replace"))
+            p = (end + 4) & ~3
+        elif tag == 2:  # END_NODE
+            if not path:
+                return None
+            path.pop()
+            if not path:
+                return None
+        elif tag == 3:  # PROP
+            ln, nameoff = struct.unpack_from(">II", blob, p)
+            p += 8
+            data = blob[p:p + ln]
+            p = (p + ln + 3) & ~3
+            nend = blob.index(b"\0", off_strings + nameoff)
+            name = blob[off_strings + nameoff:nend].decode("utf-8", "replace")
+            if ln == 4 and name == prop and "/" + "/".join(x for x in path if x) == node:
+                return struct.unpack(">I", data)[0]
+        elif tag == 4:  # NOP
+            continue
+        elif tag == 9:  # END
+            return None
+        else:
+            return None
+    return None
+
+
 def parse_env(text: str):
     env = {}
     for line in text.splitlines():
@@ -227,6 +265,12 @@ def main():
         sys.exit("REJECTED: g68-fit.env 的 FDT_POS 指到的不是 dtb（sha256 不符）")
     if struct.unpack(">I", dblob[:4])[0] != FIT_MAGIC:
         sys.exit("REJECTED: FDT 分量开头不是 dtb magic")
+    # 交换芯片的默认 VLAN 挂在哪个 CPU 口：必须是 6（SGMII→gmac1/eth0 那条能用的），
+    # 7 是 RGMII→gmac0/eth1，那路 stmmac DMA 起不来（eth1 打不开）→ 5 个网口全不通
+    _cp = dtb_prop_u32(dblob, "/rtlgsw@0", "cpu_port")
+    if _cp != 6:
+        sys.exit(f"REJECTED: dtb 里 /rtlgsw@0 cpu_port = {_cp}（期望 6）"
+                 " —— 默认 VLAN 会挂到 eth1 那条打不开的通路上")
     try:
         kper = gzip.decompress(kblob)
     except Exception as e:  # noqa: BLE001

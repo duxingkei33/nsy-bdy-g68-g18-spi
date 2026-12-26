@@ -124,7 +124,7 @@ cat > "$out/sys-luci.its" <<ITS
 			type = "ramdisk";
 			arch = "arm64";
 			os = "linux";
-			# 不写 compression：U-Boot 会警告 deprecated，且内核 initramfs 自己认 gzip 魔数
+			// 不写 compression：U-Boot 会警告 deprecated，内核 initramfs 自己认 gzip 魔数
 			hash-1 { algo = "sha256"; };
 		};
 	};

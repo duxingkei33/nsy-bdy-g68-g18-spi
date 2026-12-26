@@ -262,7 +262,8 @@ def main():
     ap.add_argument("--release", default="24.10.1")
     ap.add_argument("--cache", default=None)
     ap.add_argument("--files", default=None, help="overlay 目录（默认 ../files）")
-    ap.add_argument("--root-pass", default=os.environ.get("G68_ROOT_PASS", "g68rescue"))
+    # 默认**空口令**（root 直接登录、密码留空）；要用口令时传 --root-pass / 设 G68_ROOT_PASS
+    ap.add_argument("--root-pass", default=os.environ.get("G68_ROOT_PASS", ""))
     args = ap.parse_args()
 
     here = os.path.dirname(os.path.abspath(__file__))
@@ -312,15 +313,22 @@ def main():
     if not os.path.exists(chmod_i):
         raise RuntimeError("overlay 里没有 /init（device/spi-luci/files/init）")
 
-    # --- root 口令 ---
+    # --- root 口令（v0.6.2 起默认为空）---
+    #  空口令 → /etc/shadow 写成 root::…（与 OpenWrt 出厂镜像一致），LuCI 账号 root 密码留空即可登录。
     try:
-        h = subprocess.run(["openssl", "passwd", "-6", args.root_pass], capture_output=True,
-                           text=True, check=True).stdout.strip()
         shadow = os.path.join(rootfs, "etc/shadow")
+        if args.root_pass == "":
+            h = ""          # 空 hash = 不需要密码
+        else:
+            h = subprocess.run(["openssl", "passwd", "-6", args.root_pass], capture_output=True,
+                               text=True, check=True).stdout.strip()
         lines = open(shadow).read().splitlines()
         lines = [f"root:{h}:19000:0:99999:7:::" if l.startswith("root:") else l for l in lines]
         open(shadow, "w").write("\n".join(lines) + "\n")
-        print("[luci-rootfs] root 口令已设置（登录: root / " + args.root_pass + "）")
+        if h == "":
+            print("[luci-rootfs] root 口令为空（登录: 账号 root，密码留空直接登录）")
+        else:
+            print("[luci-rootfs] root 口令已设置（登录: root / " + args.root_pass + "）")
     except Exception as e:
         print("[luci-rootfs] 警告: 设置 root 口令失败:", e)
 

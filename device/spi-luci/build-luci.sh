@@ -16,6 +16,10 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 
+# root 口令：默认**为空**（v0.6.2 起；LuCI 账号 root、密码留空即可登录）。
+# 要设口令：G68_ROOT_PASS=xxx bash build-luci.sh ...
+RP=${G68_ROOT_PASS-}
+
 MODE=build
 if [ "${1:-}" = "--from-itb" ]; then
     MODE=from-itb
@@ -56,7 +60,7 @@ fi
 
 # ---------- 2) 拼 rootfs ----------
 python3 "$here/luci-rootfs.py" "$out/luci-rootfs" --cache "$out/ipk-cache" \
-    --files "$here/files" --root-pass "${G68_ROOT_PASS:-g68rescue}"
+    --files "$here/files" --root-pass "$RP"
 ROOTFS="$out/luci-rootfs/rootfs"
 [ -x "$ROOTFS/sbin/init" ] || die "rootfs 里没有 /sbin/init"
 [ -x "$ROOTFS/usr/bin/ttyd" ] || die "rootfs 里没有 ttyd"
@@ -79,9 +83,9 @@ chmod 755 "$ROOTFS/usr/sbin/g68-install"
 {
     echo "build=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
     echo "openwrt-release=${OPENWRT_RELEASE:-24.10.1}"
-    echo "root-pass=${G68_ROOT_PASS:-g68rescue}"
+    echo "root-pass=$RP"
 } > "$ROOTFS/etc/g68-release"
-printf '%s\n' "${G68_ROOT_PASS:-g68rescue}" > "$ROOTFS/etc/g68-pass"
+printf '%s\n' "$RP" > "$ROOTFS/etc/g68-pass"
 chmod 600 "$ROOTFS/etc/g68-pass"
 
 # ---------- 3) FIT 构建 + /etc/g68-fit.env 两遍收敛 ----------
@@ -213,7 +217,7 @@ kernel_gz_size=$(stat -c%s "$out/Image.gz")
 dtb_size=$(stat -c%s "$out/g68.dtb")
 initramfs_size=$(stat -c%s "$out/initramfs.cpio.gz")
 openwrt_release=${OPENWRT_RELEASE:-24.10.1}
-root_pass=${G68_ROOT_PASS:-g68rescue}
+root_pass=$RP
 fit_kernel_pos=$KP
 fit_kernel_size=$KS
 fit_dtb_pos=$DP

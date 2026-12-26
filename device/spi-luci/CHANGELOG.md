@@ -1,5 +1,28 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-26 · v0.6.2：**root 口令默认为空**（+ 登录页写明"密码为空"）
+
+微调，不改架构、不重编内核（用 `--from-itb` 基于 v0.6.1 的 ITB 重打）：
+
+- `luci-rootfs.py`：`--root-pass` 默认值 `g68rescue` → **空**；空口令时 `/etc/shadow` 写成
+  `root::19000:0:99999:7:::`（与 OpenWrt 出厂镜像一致，rpcd/ubus `session login` 接受空口令 → LuCI 能登录）。
+  要口令仍可在构建期 `G68_ROOT_PASS=xxx`（`build-luci.sh` 会原样传下去）。
+- `build-luci.sh`：`root-pass=` / `meta.txt root_pass=` 如实写（之前硬编码回退 `g68rescue`，
+  空口令会被写回成旧口令 → 口径不一致）。新增变量 `RP=${G68_ROOT_PASS-}` 统一传参。
+- **LuCI 登录页**写清提示（覆盖文件，已随 rootfs 打包）：
+  - `files/usr/share/ucode/luci/template/themes/bootstrap/sysauth.ut`（当前主题 bootstrap）
+  - `files/usr/share/ucode/luci/template/sysauth.ut`（非 bootstrap 兜底）
+  文案：**首次登录：账号 root，密码为空 —— 密码栏留空，直接点下面的「Log in」即可。**
+  注：bootstrap 的 `sysauth.js` 是把 `section > *` 直接搬进弹窗，所以提示必须放在 `<section>` 内
+  （放在 `<section>` 外面会被 `section hidden` 藏掉）。
+- 串口 banner / `:8081` 命令行页说明 / PORTS.md / README / 发布说明 里的 `root / g68rescue`
+  统一改成"账号 root，密码为空"。
+- `verify-luci.py` 新增守卫 `check_root_pass()`：
+  `/etc/shadow` 的 root hash 空 ⇔ `/etc/g68-release` 的 `root-pass=` 空（不一致直接红）；
+  两个 `sysauth.ut` 必须带「密码为空」提示（覆盖文件丢了会红）。PASS 输出里会打印
+  `root 口令: 空（账号 root，密码栏留空直接登录）`。
+- 注意：`dropbear`(SSH) 默认拒绝空口令登录；要 SSH 就先在 LuCI 里设口令或构建期给 `G68_ROOT_PASS`。
+
 ## 2026-12-26 · v0.6.1 增强：`build-luci.sh --from-itb`（只换 rootfs，内核/dtb 从上一版 ITB 抽）
 
 对应 TODO 里的 P0（`docs/TODO-ci-reuse.md`）。只改 LuCI 页面 / `g68-install` / rootfs 配置时，

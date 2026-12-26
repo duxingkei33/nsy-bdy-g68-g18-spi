@@ -260,7 +260,7 @@ make -j$(nproc) package/boot/uboot-rockchip/compile
 2. `RKDevTool.exe` → Boot 框载入 `rk356x_spl_loader_v1.21.113.bin` 并下载（进 MaskROM 再 Loader）。
 3. 切到 **SPINOR** 页 → 以地址 `0x0` 写 `out/SPI-full-luci.img`（整片 32 MiB）。
 4. 首次冷启接 TTL（`UART2 1500000 8-N-1`）看启动链；无外部可引导盘时会落到应急系统
-   （网页 `http://<板子IP>/` root/`g68rescue`，命令行 `:8081`）。
+   （网页 `http://<板子IP>/` 账号 root / 密码为空，命令行 `:8081`）。
 5. 只换应急系统时不用重烧整片：U-Boot 里
    `fatload usb 0:1 0x00c00800 sys-luci.itb ; bootm 0x00c00800`。
 

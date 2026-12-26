@@ -1,5 +1,4 @@
-
- NSY G68-PLUS SPI rescue (OpenWrt + LuCI)
-   LuCI : http://<IP>/        (root / g68rescue)
+NSY G68-PLUS SPI rescue (OpenWrt + LuCI)
+   LuCI : http://<IP>/        (账号 root，密码为空 —— 密码栏留空直接登录)
    ttyd : http://<IP>:8081/
    UART2: 1500000 8-N-1

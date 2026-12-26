@@ -15,6 +15,7 @@
 """
 import gzip
 import hashlib
+import re
 import struct
 import subprocess
 import sys
@@ -398,6 +399,39 @@ def check_entries(entries, label):
     return problems, notes
 
 
+def check_root_pass(entries):
+    """root 口令一致性 + 登录页「密码为空」提示锚点（v0.6.2 起默认空口令）。
+
+    /etc/shadow 里 root 的 hash 为空 ⇔ /etc/g68-release 的 root-pass= 为空。
+    两者不一致说明构建期口径乱了（实测过：口令是空但文档写 g68rescue 会把人挡在门外）。
+    """
+    problems, note = [], ""
+    sh = entries.get("etc/shadow", (0, b""))[1].decode("utf-8", "replace")
+    rootline = next((l for l in sh.splitlines() if l.startswith("root:")), None)
+    if rootline is None:
+        return ["/etc/shadow 里没有 root 行"], ""
+    h = rootline.split(":")[1] if rootline.count(":") >= 1 else None
+    rel = entries.get("etc/g68-release", (0, b""))[1].decode("utf-8", "replace")
+    m = re.search(r"^root-pass=(.*)$", rel, re.M)
+    rel_pass = m.group(1).strip() if m else None
+    if h == "":
+        note = "root 口令: 空（账号 root，密码栏留空直接登录）"
+        if rel_pass:
+            problems.append(f"/etc/shadow 里 root 是空口令，但 /etc/g68-release 写着 root-pass={rel_pass!r}")
+    else:
+        note = "root 口令: 已设置（非空）"
+        if rel_pass == "":
+            problems.append("/etc/shadow 里 root 有口令 hash，但 /etc/g68-release 写着 root-pass 为空")
+    # 登录页必须有「密码为空」提示（bootstrap 主题 + 默认模板；覆盖文件掉了就会红）
+    for t in ("usr/share/ucode/luci/template/themes/bootstrap/sysauth.ut",
+              "usr/share/ucode/luci/template/sysauth.ut"):
+        txt = entries.get(t, (0, b""))[1].decode("utf-8", "replace")
+        if not txt:
+            problems.append(f"rootfs 里缺 /{t}（LuCI 登录页模板）")
+        elif "密码为空" not in txt:
+            problems.append(f"/{t} 里缺「密码为空」登录提示（device/spi-luci/files 的覆盖文件丢了？）")
+    return problems, note
+
 def main():
     if len(sys.argv) != 2:
         sys.exit("用法: verify-luci.py <sys-luci.itb | initramfs.cpio.gz>")
@@ -444,7 +478,10 @@ def main():
         print("[verify-luci] 提示: cpio 里有同名重复条目")
 
     problems, notes = check_entries(entries, str(p))
-    problems = check_dev_nodes(ram_data) + problems
+    _rp, _rp_note = check_root_pass(entries)
+    problems = check_dev_nodes(ram_data) + problems + _rp
+    if _rp_note:
+        notes.append(_rp_note)
     if problems:
         print("REJECTED: sys-luci.itb 起不来：")
         for x in problems:

@@ -6,7 +6,7 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 
 用的是 **OpenWrt 24.10.1 官方 aarch64 ipk 拼出来的最小 rootfs**（不编 OpenWrt），所以自带：
 
-- **LuCI** `http://<板子IP>/`（root / `g68rescue`，可在构建期用 `G68_ROOT_PASS` 改）
+- **LuCI** `http://<板子IP>/`（账号 **root**，**密码为空** → 密码栏留空直接登录；要设口令：构建期 `G68_ROOT_PASS=xxx`）
 - 侧栏 **「系统安装」**：把本应急系统装到 U 盘 / NVMe / eMMC，或把现成 `.img/.img.gz` 整盘写入
 - 侧栏 **「命令行」** + `:8081` 的 ttyd（`/bin/login`）
 - uci / ubus / procd / netifd / uhttpd 全在
@@ -17,7 +17,7 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 |---|---|
 | RKDevTool 强制按地址把 `SPI-full-luci-v0.6-g68-32MiB.img`（解压后 32 MiB）写到 SPI NOR `0x0` | ✅ **真机验证** |
 | 冷启自动循环扫描 usb → mmc0 → nvme → dhcp；**一个外部盘都没找到 → 从 SPI `0x200000` 的应急系统启动** | ✅ **真机验证** |
-| 起来后 LuCI 后台能登录（`root`/`g68rescue`）、DHCP 自动拿 IP | ✅ **真机验证** |
+| 起来后 LuCI 后台能登录（`root` / 口令为空 → 直接登录）、DHCP 自动拿 IP | ✅ **真机验证**（v0.6 当时是 `g68rescue`；v0.6.2 起改空口令） |
 | 「写入现成系统镜像」→ **http 拉 `.img.gz`** 整盘写 U 盘 `/dev/sda` → 重启从该 U 盘启动 | ✅ **真机验证（100%，新系统能正常起来）** |
 | 「写入现成系统镜像」→ **U 盘本地文件**（页面下拉里选，先拷 `/tmp` 再写盘） | ⚠ **本次未走通/未验证**（真机只确认 http 路径可用；本地文件路径待查，见下方「待办」） |
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 逻辑与脚本测试通过，**未真机点过** |

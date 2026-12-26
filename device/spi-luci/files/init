@@ -6,7 +6,7 @@
 #    kernel → /init → 挂 proc/sys/dev/tmpfs → exec /sbin/init (procd)
 #    procd 读 /etc/inittab → /etc/init.d/rcS → 起 network/uhttpd/rpcd/ttyd…
 #
-#  LuCI:  http://<IP>/          口令 root / g68rescue（构建时可改）
+#  LuCI:  http://<IP>/          账号 root，**密码为空**（密码栏留空直接登录；构建期 G68_ROOT_PASS 可设口令）
 #  ttyd:  http://<IP>:8081/     浏览器终端（/bin/login）
 # =============================================================================
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin

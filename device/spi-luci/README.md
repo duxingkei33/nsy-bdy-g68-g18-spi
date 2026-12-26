@@ -1,58 +1,82 @@
-# device/spi-luci —— SPI 应急系统 B 方案（OpenWrt + LuCI）
+# device/spi-luci —— SPI 应急系统（OpenWrt + LuCI）
 
-和 A 方案（`device/spi-system`，Alpine + ttyd + dialog）同一套 U-Boot / 同一套内核，
-只把 **rootfs 换成 OpenWrt 24.10.1 官方 aarch64 包拼出来的最小系统**，因此自带：
+SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到任何可引导的盘
+（usb → mmc0 → nvme → dhcp 全失败）才会落到它。**不动 U-Boot、不动 SPI 分区表**，
+就是一个 FIT（kernel `Image.gz` + dtb + rootfs cpio.gz）。
 
-- **LuCI**（`http://<板子IP>/`，root / `g68rescue`，可在 `G68_ROOT_PASS` 改）
-- **ttyd** 浏览器终端（`http://<板子IP>:8081/`）
-- uci / ubus / procd / netifd / uhttpd 全在 → 后面加「安装到磁盘」的 LuCI 页面（B2）不用自己写后端框架
+用的是 **OpenWrt 24.10.1 官方 aarch64 ipk 拼出来的最小 rootfs**（不编 OpenWrt），所以自带：
 
-## 怎么拼出来的（不用编 OpenWrt，直接下官方 ipk）
+- **LuCI** `http://<板子IP>/`（root / `g68rescue`，可在构建期用 `G68_ROOT_PASS` 改）
+- 侧栏 **「系统安装」**：把本应急系统装到 U 盘 / NVMe / eMMC，或把现成 `.img/.img.gz` 整盘写入
+- 侧栏 **「命令行」** + `:8081` 的 ttyd（`/bin/login`）
+- uci / ubus / procd / netifd / uhttpd 全在
+
+## 真机状态（2026-12-26）
+
+| 项 | 状态 |
+|---|---|
+| SPI 起 `sys-luci.itb` → LuCI 能开、串口 shell 能进 | ✅ 真机验证 |
+| 5 个物理网口（RTL8367S）→ `eth0` 拿到 IP | ✅ v0.6 起（内核内建交换驱动，见下） |
+| 「写入现成系统镜像」→ http 拉 `.img.gz` 整盘写 U 盘 `/dev/sda` | ✅ **真机验证（2026-12-26，15 GiB U 盘 100%）** |
+| 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 逻辑与脚本测试通过，**未真机点过** |
+| NVMe / PCIe 目标盘 | ❌ 未测 |
+| 从 U 盘上的镜像引导回来（烧完重启进新系统） | ⚠ 未单独验证（写盘本身 OK） |
+
+## 怎么拼出来的
 
 `luci-rootfs.py`：
 1. 拉 `downloads.openwrt.org/releases/24.10.1` 的 4 个 Packages 索引
    （`targets/rockchip/armv8` + `packages/aarch64_cortex-a53/{base,luci,packages}`）
 2. 从 seed 列表（base-files/busybox/procd/uci/rpcd/ubus/netifd/uhttpd + luci-base/luci-mod-*/luci-app-ttyd/ttyd +
-   e2fsprogs/sfdisk/blkid/lsblk/fdisk）递归解析 Depends（支持 Provides: 虚拟包名），
-   忽略 kmod/libc 这类由我们内建内核提供的依赖 → 87 个包 ≈ 5.4 MiB ipk
+   e2fsprogs/sfdisk/blkid/lsblk/fdisk + dnsmasq + uclient-fetch）递归解析 Depends
+   （支持 `Provides:` 虚拟包名），忽略 kmod/libc 这类由内建内核提供的依赖
 3. 解包进 rootfs，覆盖 `files/` 下的配置，设 root 口令，建 `/etc/rc.d/S*` 启动链接
-4. `build-luci.sh` 再打 `cpio.gz` + FIT（kernel 与 A 方案完全相同的一份）
+4. 从官方 `armsr/armv8` rootfs 里取 musl 动态加载器 `/lib/ld-musl-aarch64.so.1` 与 `libgcc_s.so.1`
+   （这俩不在任何 ipk 里，缺了所有动态程序 exec 都是 ENOENT）
+5. `build-luci.sh` 打 `cpio.gz` + FIT；内核 `Image.gz` 与 dtb 来自 iStoreOS 编译产物
 
-## 本机实测（2026-12-25）
+`verify-luci.py`（CI 守卫）检查：可执行位、`PT_INTERP` 加载器在 rootfs 内、`DT_NEEDED` 无悬空、
+`dev/console` 是字符设备、端口锚点、`/etc/g68-fit.env` 偏移真指向内核/dtb、
+**内核 Image 里含 `realtek,rtl8367s`（交换驱动内建，=y 不是 =m）**、dtb `/rtlgsw@0 cpu_port == 6`。
 
-- v0.1：rootfs 19 MiB 未压缩 / 5.42 MiB gz → `sys-luci.itb` **12,126,997 B**（11.57 MiB）
-- v0.2（加 dnsmasq + 安装器 + LuCI 页面）：initramfs 5.55 MiB gz → `sys-luci.itb` **12,295,701 B**（11.73 MiB，窗口 16 MiB，余 4.4 MiB）
-- 内含 `/sbin/init`(procd)、`/usr/sbin/uhttpd`、`/usr/bin/ttyd`、`/www/cgi-bin/luci`、`/usr/sbin/dnsmasq`、`/usr/sbin/g68-install`
-- 内含 `/sbin/init`(procd)、`/usr/bin/ucode`、`/usr/bin/ttyd`、`/www/cgi-bin/luci`、`/etc/rc.common`
-
-## 与 A 方案的差异（`files/` 覆盖）
+## `files/` 覆盖（相对上游 OpenWrt 的差异）
 
 | 文件 | 作用 |
 |---|---|
-| `init` | initramfs 的 /init：只挂 proc/sys/dev/tmpfs，然后 `exec /sbin/init`(procd) |
+| `init` | initramfs 的 /init：挂 proc/sys/dev/tmpfs，然后 `exec /sbin/init`(procd) |
+| `etc/init.d/rcS` | 官方包集合里没有 `/etc/init.d/rcS`，按同样语义自己实现（跑 `/etc/rc.d/S*`） |
 | `etc/config/network` + `etc/uci-defaults/99-g68-network` | 自适应网口名写 `lan`，proto dhcp |
-| `etc/config/uhttpd` | 只开 HTTP 80（没有 px5g，不做 https），显式给 `ubus_prefix /ubus` 给 LuCI 用 |
-| `etc/init.d/rcS` | OpenWrt 官方包集合里没有 `/etc/init.d/rcS`，按同样语义自己实现（跑 `/etc/rc.d/S*`） |
-| `etc/init.d/g68-fallback` | 18s 没拿到 DHCP 就给网口加静态 `192.168.99.99/24`，并把 LuCI 地址打到串口 |
+| `etc/config/uhttpd` | 只开 HTTP 80（没有 px5g，不做 https），显式给 `ubus_prefix /ubus` |
 | `etc/config/ttyd` | `@lan` + 8081 + `/bin/login` |
-| `etc/init.d/g68-fallback` | v0.2 起：**所有网口都试 DHCP**（lan=eth0 / lan2=eth1），18s 一个都没拿到 → 第一个有载波的口配静态 `192.168.99.99/24` + **起 dnsmasq 只做 DHCP**（`192.168.99.100-200`）→ 网线直连的电脑自动拿 IP，浏览器开 `http://192.168.99.99/` |
-| `etc/uci-defaults/99-g68-network` | 首次启动把所有物理网口都写成 proto dhcp 的接口（lan / lan2 …） |
-| `usr/sbin/g68-install` | 非交互安装 CLI：`list`（磁盘 JSON）/ `install <盘> [--bg]` / `image <url\|路径> <盘> [--bg]` / `status`（进度 JSON）/ `log` |
-| `usr/share/luci/menu.d/luci-app-g68-installer.json` | LuCI 侧栏加一级菜单「**系统安装**」 |
-| `usr/share/rpcd/acl.d/luci-app-g68-installer.json` | 给该页面 rpcd 权限：`g68-install` exec、日志 read、`reboot` exec |
-| `www/luci-static/resources/view/g68/install.js` | **LuCI 页面**：列出扫描到的磁盘+分区 → 点选 → 「安装到选中磁盘…」弹确认（默认在「返回（不做任何改动）」）→ 后台跑 `g68-install install <盘> --bg` → 每 3 秒轮询进度/日志 |
+| `etc/init.d/g68-fallback` | 所有网口都试 DHCP，18s 一个都没拿到 → 第一个有载波的口配静态 `192.168.99.99/24` + 起 dnsmasq 只做 DHCP（`192.168.99.100-200`）→ 网线直连的电脑自动拿 IP |
+| `usr/sbin/g68-install` | 非交互安装 CLI：`list` / `images` / `install <盘> [--bg]` / `image <url\|路径> <盘> [--bg]` / `status` / `log` |
+| `usr/share/luci/menu.d/*.json`、`rpcd/acl.d/*.json` | 侧栏一级菜单「系统安装」「命令行」+ rpcd 权限（`g68-install` exec、日志 read、`reboot`） |
+| `www/luci-static/resources/view/g68/install.js` | LuCI 页面：扫盘 → 点选 → 确认擦除（默认光标在「返回」）→ 后台跑 `g68-install … --bg` → 每 3 秒轮询进度/日志 |
+| `www/luci-static/resources/view/g68/shell.js` | LuCI 页面：iframe 指向 `:8081` |
 
-## 安装逻辑复用 A 方案
+## 烧录器（「写入现成系统镜像」）怎么用
 
-安装（GPT 256MiB /boot + 剩余 /、mke2fs、从 SPI FIT 按偏移取内核+dtb 并校验 sha256、写 fstab + extlinux.conf）
-**只有一份代码**：`device/spi-system/installer.sh` 里的 `install_core <盘> <boot_uuid> <root_uuid>`。
-- A 方案：dialog 向导（`install_wizard`）调它，出错弹窗
-- B 方案：`g68-install` CLI 调它，进度写 `PROGRESS n/6 xxx` 到 `/tmp/g68-install.log`，状态写 `/tmp/g68-install.state`
-- `build-luci.sh` 会把 `/etc/g68-fit.env`（内核/dtb 在 FIT 里的偏移+sha256）两遍收敛生成 —— 和 A 一样的做法
+1. **在线**：填 `http://<你的电脑IP>/<镜像>.img.gz`（板子只有 http，没有 TLS 库）
+2. **U 盘**：把 `.img` / `.img.gz` / `.gz` 放 U 盘根目录或子目录（≤3 层）→ 页面下拉里会出现
+   - 扫描**大小写不敏感**（`IMG.GZ`、`UPPER.IMG` 都认），`*.gz` 一律按"整盘镜像的 gz"边解压边写
+   - 页面会先把 `/dev/sd*[0-9]`、`/dev/nvme*n*p*`、`/dev/mmcblk*p*` **只读**挂到 `/mnt/media*`
+     再扫（rootfs 没装 block-mount，默认插 U 盘 `/mnt` 是空的）；挂不上的文件系统（如 NTFS）安静跳过
+3. 选目标盘 → 点「把镜像写到选中磁盘…」→ 确认擦除
 
-装完不动 SPI、不写 bootloader：U-Boot bootstd 扫 usb → mmc0 → nvme 时读盘上的 `/boot/extlinux/extlinux.conf`。
+⚠ 装/写都是**整盘擦除**。写现成镜像不做分区/格式化/引导配置，镜像本身必须自带引导
+（Rockchip 官方/immortalwrt/iStoreOS 的 sysupgrade ext4 镜像都行）。
 
-## CI
+## 安装逻辑只有一份
 
-`spi-release.yml` 新增：`with_luci` 输入（默认 false）、`luci` job、`pack-luci` job；
-`with_luci=true` 时产出 `sys-luci.itb` 与整机 `SPI-full-luci.img`（U-Boot 与 A 方案共用）。
+`device/spi-common/installer.sh` 里的 `install_core <盘> <boot_uuid> <root_uuid>`：
+GPT（p1 256MiB /boot + p2 剩余 /）→ mke2fs → 从 SPI flash 的 FIT 按偏移取内核 + dtb（sha256 校验）
+→ 拷当前 rootfs → 写 fstab + extlinux.conf → sync。`g68-install` 加载它并输出 `PROGRESS n/6 xxx`
+给网页轮询。装完不动 SPI、不写 bootloader：U-Boot bootstd 扫盘时读 `/boot/extlinux/extlinux.conf`。
+
+## CI / 产物
+
+`spi-release.yml`：`luci` job（~50 分钟，编译内核 + 拼 rootfs + FIT）→ `pack-luci` job
+（合并 `SPI-full-luci.img` = U-Boot + sys-luci.itb，32 MiB；main 上 `publish=true` 时打 Release）。
+
+- 产物：`sys-luci.itb`（只换系统）/ `SPI-full-luci.img`（整片 32 MiB）
+- 内核 `Image.gz` ~6.4 MiB、`sys-luci.itb` ~12.6 MiB，U-Boot 读取窗口 16 MiB（余 ~3.4 MiB）

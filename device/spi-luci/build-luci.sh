@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  B 方案：SPI 应急系统（OpenWrt + LuCI）—— 组装 sys-luci.itb
+#  SPI 应急系统（OpenWrt + LuCI）—— 组装 sys-luci.itb
 #    kernel Image.gz + dtb 来自 iStoreOS 编译产物
 #    rootfs = OpenWrt 24.10.1 官方 aarch64 包（luci-rootfs.py 拼装）+ device/spi-luci/files 覆盖
 #
@@ -16,7 +16,7 @@ mkdir -p "$out"
 say() { echo "[build-luci] $*"; }
 die() { echo "[build-luci][FATAL] $*" >&2; exit 1; }
 
-# ---------- 1) 内核产物（与 A 方案同一个内核）----------
+# ---------- 1) 内核产物 ----------
 KDIR=$(ls -d "$os"/build_dir/target-*/linux-rockchip_armv8 2>/dev/null | head -1 || true)
 [ -n "$KDIR" ] || die "找不到 linux-rockchip_armv8 构建目录"
 IMAGE=""
@@ -46,9 +46,9 @@ ROOTFS="$out/luci-rootfs/rootfs"
 # OpenWrt 的二进制全是动态链接的，PT_INTERP=/lib/ld-musl-aarch64.so.1；它不在任何 .ipk 里
 [ -f "$ROOTFS/lib/ld-musl-aarch64.so.1" ] || die "rootfs 里缺 musl 动态加载器 /lib/ld-musl-aarch64.so.1（exec 会静默 ENOENT）"
 
-# ---------- 2b) 安装器：复用 A 方案同一份 installer.sh + g68-install CLI ----------
+# ---------- 2b) 安装器：device/spi-common/installer.sh + g68-install CLI ----------
 mkdir -p "$ROOTFS/usr/local/bin" "$ROOTFS/usr/sbin" "$ROOTFS/mnt/g68-target"
-install -m 0755 "$here/../spi-system/installer.sh" "$ROOTFS/usr/local/bin/g68-installer.sh"
+install -m 0755 "$here/../spi-common/installer.sh" "$ROOTFS/usr/local/bin/g68-installer.sh"
 ln -sf /usr/local/bin/g68-installer.sh "$ROOTFS/usr/local/bin/g68-installer"
 [ -f "$ROOTFS/usr/sbin/g68-install" ] || die "rootfs 里缺 /usr/sbin/g68-install"
 chmod 755 "$ROOTFS/usr/sbin/g68-install"
@@ -86,7 +86,7 @@ pack_cpio() {
 		> "$out/initramfs.cpio.gz"
 	# OpenWrt 的 rootfs 里根本没有 /dev/console；内核 console_on_rootfs() 打不开它，
 	# PID 1 的 stdin/stdout 就是废的（日志里看不到 /init 任何输出）→ 必须显式写字符设备条目
-	python3 "$here/../spi-system/cpio-dev-nodes.py" "$out/initramfs.cpio.gz"
+	python3 "$here/../spi-common/cpio-dev-nodes.py" "$out/initramfs.cpio.gz"
 }
 
 cat > "$out/sys-luci.its" <<ITS

@@ -45,7 +45,7 @@ return view.extend({
 
 		this.imgSelect = E('select', { 'class': 'cbi-input-select' });
 		if (!this.images.length) {
-			this.imgSelect.appendChild(E('option', { 'value': '' }, '（没扫到本地镜像，见下方说明）'));
+			this.imgSelect.appendChild(E('option', { 'value': '' }, '（没扫到本地镜像：U 盘要 .img / .img.gz / .gz，看下面说明）'));
 		}
 		else {
 			this.imgSelect.appendChild(E('option', { 'value': '' }, '— 选一个 —'));
@@ -81,9 +81,15 @@ return view.extend({
 			E('h3', {}, '或者 · 写入现成系统镜像'),
 			E('div', { 'class': 'cbi-map-descr' },
 				'整盘 dd 写进去（不做分区/格式化/引导配置，镜像本身得自带引导）。' +
-				'可以用 URL 在线下（仅 http，板子没有 TLS 库），也可以先把镜像拷到 U 盘/本地再选。'),
+				'可以用 URL 在线下（仅 http，板子没有 TLS 库），也可以先把镜像拷到 U 盘再选。'),
 			E('p', {}, [ E('label', {}, '镜像 URL：'), this.urlInput ]),
-			E('p', {}, [ E('label', {}, '或本地文件：'), this.imgSelect ]),
+			E('p', {}, [ E('label', {}, '或本地文件（U 盘里的）：'), this.imgSelect ]),
+			E('div', { 'style': 'font-size:.92em; opacity:.85; margin:-.4em 0 .8em 0; line-height:1.6' },
+				'U 盘里放什么：整盘镜像文件，扩展名 `.img` 或 `.gz`（`.img.gz` 也可以；大小写都认，' +
+				'`IMG.GZ` 这类大写名也扫得到），放 U 盘根目录或子目录（≤3 层）即可。' +
+				'\n本页会把这些分区**只读**挂到 /mnt/media*（不写 U 盘），改完文件点下面的「刷新」重新扫；' +
+				'压缩包会边解压边写盘，不用手工 zip 解压。' +
+				'\n注意：板子只有 http，网上的地址请填 http:// 开头（https 会失败）。'),
 			E('p', {}, E('button', {
 				'class': 'cbi-button cbi-button-action',
 				'click': ui.createHandlerFn(this, 'handleImage')

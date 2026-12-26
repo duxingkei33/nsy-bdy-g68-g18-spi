@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""校验 sys-luci.itb（B 方案：OpenWrt + LuCI）：FIT 结构 + rootfs 真的能起 init。
+"""校验 sys-luci.itb（SPI 应急系统：OpenWrt + LuCI）：FIT 结构 + rootfs 真的能起 init。
 
 用法: verify-luci.py <sys-luci.itb | initramfs.cpio.gz>
 
-比 verify-sys.py 多三条**执行级**守卫（v0.4 在板子上 panic 就是因为缺这几条）：
+三条**执行级**守卫（v0.4 在板子上 panic 就是因为缺这几条）：
 
   1. /init、/etc/init.d/rcS 等必须有可执行位
      —— 内核 exec 看的是 cpio 里的 mode，缺 +x 就是

@@ -1,20 +1,24 @@
 name: g68-spi-standalone
 
-# SPI 引导 + 兜底最小系统 构建/发布通道。
-#   1) uboot  job: 只编译 U-Boot + 打包 FIT → 32MiB 烧录镜像 SPI.img
-#   2) system job: 只编译内核 Image + 自建精简 initramfs → FIT 系统镜像 sys.itb（.itb == FIT）
-#   3) pack   job: 合并 0x200000 处的系统 ITB → SPI-full.img（整机 32MiB）
-# 两个编译 job 互相独立、可并行；pack 只做文件拼接与校验。
+# SPI 引导 + SPI 应急系统（OpenWrt + LuCI）构建/发布通道。
+#   1) uboot     job: 只编译 U-Boot + 打包 FIT → 32MiB 烧录镜像 SPI.img
+#   2) luci      job: 只编译内核 Image + 官方 ipk 拼 OpenWrt+LuCI rootfs → FIT sys-luci.itb
+#   3) pack-luci job: 合并 0x200000 处的 sys-luci.itb → SPI-full-luci.img（整机 32MiB）
+#                     + 在 main 上 workflow_dispatch 且 publish=true 时打 Release
+# 两个编译 job 互相独立、可并行；pack-luci 只做文件拼接与校验。
 #
-# 启动顺序（用户 2026-12-24 确认 A 方案）：
+# 启动顺序：
 #   SPL(SPI 0x8000) → U-Boot proper(SPI 0x60000) → bootflow 扫描 usb → mmc0 → nvme → dhcp
-#   → 飞牛 fnOS NVMe 兜底 → **SPI 内的最小系统(0x200000) 兜底** → 都没有才 5s 重试
+#   → 飞牛 fnOS NVMe 兜底 → **SPI 内的应急系统(0x200000) 兜底** → 都没有才 5s 重试
+#
+# 注：A 方案（Alpine 最小 initramfs，原 `system`/`pack` job 与 `device/spi-system`）已于
+# 2026-12-26 停止维护并删除，存档 tag `spi-fallback-v0.6`（Release 同名）。
 on:
   push:
     branches: [ main ]
     paths:
       - 'device/uboot/spi/**'
-      - 'device/spi-system/**'
+      - 'device/spi-common/**'
       - 'device/spi-luci/**'
       - 'scripts/verify-uboot.sh'
       - 'scripts/apply-device.sh'
@@ -30,10 +34,6 @@ on:
         description: "可选：固定 iStoreOS 上游 40 位 commit；留空 = 取 upstream.lock(state→main)，再退回分支最新"
         type: string
         default: ""
-      with_luci:
-        description: "B 方案：额外编 OpenWrt+LuCI rootfs（sys-luci.itb → SPI-full-luci.img）"
-        type: boolean
-        default: false
 
 concurrency:
   group: g68-spi-${{ github.ref }}
@@ -193,158 +193,11 @@ jobs:
           retention-days: 30
 
   # ==========================================================================
-  #  job 2：最小系统（内核 Image + 精简 initramfs → sys.itb）
+  #  job 2：SPI 应急系统（OpenWrt + LuCI）—— 内核 Image + 官方 ipk 拼 rootfs → sys-luci.itb
   #    不编 rootfs / 不编任何包；内核只编 Image + dtbs
-  # ==========================================================================
-  system:
-    name: build minimal initramfs system (sys.itb)
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 解析 iStoreOS 上游 commit
-        id: up
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PINNED: ${{ inputs.upstream_commit }}
-        run: |
-          set -eu
-          C=""
-          if [ "${#PINNED}" = 40 ]; then
-            C="$PINNED"
-            echo "使用手动指定的上游 commit: $C"
-          else
-            for ref in state main; do
-              content=$(gh api "repos/$GITHUB_REPOSITORY/contents/upstream.lock?ref=$ref" --jq '.content' 2>/dev/null || true)
-              [ -n "$content" ] || continue
-              C=$(printf '%s' "$content" | base64 -d | sed -n 's/^commit=//p' | head -1)
-              [ -n "$C" ] && break
-            done
-            if [ -z "$C" ]; then
-              C=$(git ls-remote "$ISTOREOS_URL" "refs/heads/$ISTOREOS_BRANCH" | awk '{print $1}')
-            fi
-          fi
-          [ "${#C}" = 40 ] || { echo "::error::无法解析 iStoreOS 上游 commit"; exit 1; }
-          echo "commit=$C" >> "$GITHUB_OUTPUT"
-
-      - name: 拉源码并应用设备层
-        env:
-          ISTOREOS_COMMIT: ${{ steps.up.outputs.commit }}
-        run: |
-          set -eu
-          for i in 1 2 3; do
-            rm -rf istoreos
-            if git init -q istoreos &&
-               git -C istoreos fetch --depth 1 "$ISTOREOS_URL" "$ISTOREOS_COMMIT" > /tmp/clone.log 2>&1 &&
-               git -C istoreos checkout -q --detach FETCH_HEAD; then break; fi
-            echo "::warning::克隆 iStoreOS 失败（第 $i 次）"
-            cat /tmp/clone.log || true
-            sleep 20
-          done
-          [ "$(git -C istoreos rev-parse HEAD 2>/dev/null || true)" = "$ISTOREOS_COMMIT" ] || { echo "::error::iStoreOS 克隆失败（3 次）"; exit 1; }
-          git -C istoreos rev-parse HEAD > upstream.commit
-          sh scripts/apply-device.sh istoreos
-          sh scripts/selftest.sh istoreos
-
-      - name: 安装编译依赖（容错版）
-        run: |
-          set -uo pipefail
-          PKGS="build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libelf-dev libncurses-dev libssl-dev python3 rsync swig unzip zlib1g-dev file wget curl ca-certificates ccache time python3-pyelftools python3-setuptools python3-dev libgnutls28-dev device-tree-compiler bc bzip2 patch perl cpio xsltproc fakeroot u-boot-tools"
-          apt_ok=0
-          for i in 1 2 3 4 5 6; do
-            echo "== apt 尝试 $i/6 =="
-            if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update -qq 2>/dev/null; then
-              if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $PKGS 2>/dev/null; then apt_ok=1; break; fi
-            fi
-            sleep 20
-          done
-          if [ "$apt_ok" != "1" ]; then
-            echo "::warning::apt 源不可用，改为校验运行器已有工具"
-          fi
-          missing=""
-          for t in gcc make gawk gettext wget unzip python3 swig rsync bc cpio git file bzip2 perl mkimage; do
-            command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
-          done
-          [ -z "$missing" ] || { echo "::error::缺少关键工具:$missing"; exit 1; }
-
-      - name: 更新 feeds
-        run: |
-          cd istoreos
-          ./scripts/feeds update -a >/dev/null
-          sh ../scripts/feed-pin.sh . ../configs/feeds.lock
-          ./scripts/feeds install -a >/dev/null
-          echo "feeds 安装完成"
-
-      - name: 生成最小 config（只选目标设备，不选任何包）
-        run: |
-          set -euo pipefail
-          cd istoreos
-          printf '%s\n' \
-            'CONFIG_TARGET_rockchip=y' \
-            'CONFIG_TARGET_rockchip_armv8=y' \
-            'CONFIG_TARGET_rockchip_armv8_DEVICE_nsy_g68-plus=y' > .config
-          make defconfig
-          grep -q "CONFIG_TARGET_rockchip_armv8_DEVICE_nsy_g68-plus=y" .config || { echo "::error::defconfig 未选中 G68 设备"; exit 1; }
-          echo "最小 config 有效行数: $(grep -c . .config)"
-
-      - name: 打开 initramfs 所需内核选项（INITRD/DEVTMPFS/VFAT/EXFAT）
-        run: |
-          set -euo pipefail
-          python3 device/spi-system/kernel-config-enable.py istoreos
-          grep -cE '^CONFIG_(BLK_DEV_INITRD|DEVTMPFS|VFAT_FS|EXFAT_FS|RD_GZIP)=y' istoreos/target/linux/rockchip/armv8/config-6.6
-
-      - name: 编译内核 Image + dtb（不编 rootfs/包）
-        run: |
-          set -euo pipefail
-          cd istoreos
-          make -j"$(nproc)" tools/install 2>&1 | tail -5
-          make -j"$(nproc)" toolchain/install 2>&1 | tail -10
-          make -j"$(nproc)" target/linux/compile V=s 2>&1 | tee ../kernel-build.log | tail -60
-
-      - name: 核对 RTL8367S 交换驱动已内建（=y，不是 =m）
-        run: |
-          set -euo pipefail
-          CFG=$(ls istoreos/build_dir/target-*/linux-rockchip_armv8/linux-*/.config 2>/dev/null | head -1 || true)
-          # 找不到 .config 不当致命错误：下游 verify-sys.py / verify-luci.py 会直接
-          # 在内核 Image 里查内建锚点，那里才是真正的闸门（这里只是早失败 + 给原因）。
-          [ -n "$CFG" ] || { echo "::warning::找不到内核 .config（build_dir 路径变了？）→ 交给 verify 兜底"; exit 0; }
-          echo "内核 .config: $CFG"
-          grep -E '^CONFIG_(SWCONFIG|RTL8366_SMI|RTL8367B_PHY)=' "$CFG" || true
-          for s in SWCONFIG RTL8366_SMI RTL8367B_PHY; do
-            grep -qx "CONFIG_$s=y" "$CFG" || {
-              echo "::error::CONFIG_$s 不是 =y —— 交换芯片没内建驱动，5 个网口全会不通"; exit 1; }
-          done
-
-      - name: 组装 initramfs + sys.itb
-        run: |
-          set -euo pipefail
-          bash device/spi-system/build-sys.sh istoreos spi-system
-          cat spi-system/meta.txt
-
-      - name: 校验 sys.itb
-        run: python3 device/spi-system/verify-sys.py spi-system/sys.itb
-
-      - name: 上传系统产物
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: SPI-system-${{ github.run_number }}
-          path: |
-            spi-system/sys.itb
-            spi-system/meta.txt
-            spi-system/sys.its
-            spi-system/mkimage.log
-            kernel-build.log
-          if-no-files-found: warn
-          retention-days: 30
-
-
-  # ==========================================================================
-  #  job 2b（B 方案）：OpenWrt + LuCI rootfs → sys-luci.itb（仅 workflow_dispatch 且 with_luci=true）
   # ==========================================================================
   luci:
     name: build OpenWrt+LuCI rescue system (sys-luci.itb)
-    if: github.event_name == 'workflow_dispatch' && inputs.with_luci == true
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -418,7 +271,7 @@ jobs:
             'CONFIG_TARGET_rockchip_armv8_DEVICE_nsy_g68-plus=y' > .config
           make defconfig
           cd ..
-          python3 device/spi-system/kernel-config-enable.py istoreos
+          python3 device/spi-common/kernel-config-enable.py istoreos
 
       - name: 编译内核 Image + dtb
         run: |
@@ -432,7 +285,7 @@ jobs:
         run: |
           set -euo pipefail
           CFG=$(ls istoreos/build_dir/target-*/linux-rockchip_armv8/linux-*/.config 2>/dev/null | head -1 || true)
-          # 找不到 .config 不当致命错误：下游 verify-sys.py / verify-luci.py 会直接
+          # 找不到 .config 不当致命错误：下游 verify-luci.py 会直接
           # 在内核 Image 里查内建锚点，那里才是真正的闸门（这里只是早失败 + 给原因）。
           [ -n "$CFG" ] || { echo "::warning::找不到内核 .config（build_dir 路径变了？）→ 交给 verify 兜底"; exit 0; }
           echo "内核 .config: $CFG"
@@ -467,108 +320,11 @@ jobs:
           retention-days: 30
 
   # ==========================================================================
-  #  job 3：合并 → SPI-full.img（32MiB）+ 发布
-  # ==========================================================================
-  pack:
-    name: merge SPI-full.img (+release)
-    needs: [uboot, system]
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 下载 U-Boot 产物
-        uses: actions/download-artifact@v4
-        with:
-          name: SPI-standalone-${{ github.run_number }}
-          path: uboot-art
-
-      - name: 下载系统产物
-        uses: actions/download-artifact@v4
-        with:
-          name: SPI-system-${{ github.run_number }}
-          path: sys-art
-
-      - name: 合并为整机 32MiB 镜像
-        run: |
-          set -euo pipefail
-          ITB=$(find sys-art -name 'sys.itb' | head -1)
-          [ -n "$ITB" ] || { echo "::error::artifact 里找不到 sys.itb"; find sys-art -maxdepth 4 -type f | head -20; exit 1; }
-          cp -f "$ITB" sys.itb
-          cp -f "$(find sys-art -name 'meta.txt' | head -1)" meta.txt 2>/dev/null || true
-          cp -f uboot-art/SPI.img SPI.img
-          bash device/spi-system/pack-full.sh uboot-art/SPI.img sys.itb SPI-full.img
-          {
-            echo "# SPI-full.img = U-Boot(0x8000/0x60000) + 最小系统 ITB(0x200000)；SPI.img 仅 U-Boot"
-            echo "repo_commit=${GITHUB_SHA}"
-            echo "istoreos_commit=$(cat uboot-art/spi-v2-build/istoreos-commit.txt 2>/dev/null || echo unknown)"
-            sha256sum SPI-full.img SPI.img sys.itb
-          } > sha256sums
-          cat sha256sums
-          ls -lh SPI-full.img sys.itb
-
-      - name: 上传整机产物
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: SPI-full-${{ github.run_number }}
-          path: |
-            SPI-full.img
-            SPI.img
-            sha256sums
-            sys.itb
-            meta.txt
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: 发布独立 SPI Release
-        id: release
-        if: ${{ github.ref_name == 'main' && github.event_name == 'workflow_dispatch' && inputs.publish == true }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          [ -s SPI-full.img ] || { echo "::error::SPI-full.img 缺失，禁止发布"; exit 1; }
-          BASE="spi-$(date +%Y.%m.%d)"
-          TAG="$BASE"; n=1
-          while gh release view "$TAG" >/dev/null 2>&1; do TAG="$BASE-r$n"; n=$((n+1)); done
-          SHA=$(sha256sum SPI-full.img | awk '{print $1}')
-          {
-            echo "## NSY / BDY G68-Plus · G18 Pro —— SPI 引导 + 兜底最小系统 SPI-full.img"
-            echo ""
-            echo "本 Release 由 g68-spi-standalone 产出：U-Boot 引导镜像 + 精简 initramfs 系统（FIT .itb）。"
-            echo ""
-            echo "- 仓库提交: ${GITHUB_SHA}"
-            echo "- iStoreOS 上游: $(cat uboot-art/spi-v2-build/istoreos-commit.txt 2>/dev/null || echo unknown)"
-            echo "- SPI-full.img SHA-256: ${SHA}"
-            echo "- 布局: 0x8000 SPL / 0x60000 U-Boot FIT / 0x200000 系统 ITB / 其余 0xFF（32 MiB）"
-            echo ""
-            echo "### 启动顺序（兜底策略）"
-            echo ""
-            echo "1. SPL 从 SPI 读 U-Boot proper（0x60000，唯一引导通道）"
-            echo "2. proper 扫描 usb → mmc0 → nvme → dhcp（3 轮）"
-            echo "3. 飞牛 fnOS NVMe 兜底（boot.scr / vmlinuz / fnEnv.txt）"
-            echo "4. **SPI 内的最小系统（0x200000）兜底** — 只有前面全部失败才触发"
-            echo "5. 都没有才 5s 重试"
-            echo ""
-            echo "### 刷写"
-            echo ""
-            echo "1. RKDevTool 的 Boot 框先载入 rk356x_spl_loader_v1.21.113.bin 并下载。"
-            echo "2. 切到 SPINOR，先 dd if=/dev/mtd0 备份，再以地址 0x0 写入 SPI-full.img（整片 32MiB）。"
-            echo "3. 首次冷启接 TTL（UART2 1500000 8-N-1）：应看到 Trying to boot from SPI；"
-            echo "   无 U 盘/NVMe 系统时最终落到最小系统 shell。"
-          } > notes.md
-          gh release create "$TAG" SPI-full.img SPI.img sha256sums sys.itb --title "SPI-full.img 独立构建 $TAG" --notes-file notes.md || \
-            gh release upload "$TAG" SPI-full.img SPI.img sha256sums sys.itb --clobber
-          echo "已发布 $TAG"
-          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
-
-  # ==========================================================================
-  #  job 4（B 方案）：合并 SPI-full-luci.img（U-Boot + sys-luci.itb）
+  #  job 3：合并 → SPI-full-luci.img（32MiB）+（main 上 publish=true 时）发布 Release
   # ==========================================================================
   pack-luci:
     name: merge SPI-full-luci.img (OpenWrt+LuCI)
     needs: [uboot, luci]
-    if: github.event_name == 'workflow_dispatch' && inputs.with_luci == true
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -591,7 +347,7 @@ jobs:
           ITB=$(find luci-art -name 'sys-luci.itb' | head -1)
           [ -n "$ITB" ] || { echo "::error::artifact 里找不到 sys-luci.itb"; find luci-art -maxdepth 4 -type f | head -20; exit 1; }
           cp -f "$ITB" sys-luci.itb
-          bash device/spi-system/pack-full.sh uboot-art/SPI.img sys-luci.itb SPI-full-luci.img
+          bash device/spi-common/pack-full.sh uboot-art/SPI.img sys-luci.itb SPI-full-luci.img
           {
             echo "# SPI-full-luci.img = U-Boot(0x8000/0x60000) + OpenWrt+LuCI ITB(0x200000)"
             echo "repo_commit=${GITHUB_SHA}"
@@ -600,7 +356,7 @@ jobs:
           cat sha256sums
           ls -lh SPI-full-luci.img
 
-      - name: 上传整机产物（B 方案）
+      - name: 上传整机产物
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -611,3 +367,47 @@ jobs:
             sys-luci.itb
           if-no-files-found: warn
           retention-days: 30
+
+      - name: 发布 SPI 应急系统 Release（OpenWrt + LuCI）
+        id: release
+        if: ${{ github.ref_name == 'main' && github.event_name == 'workflow_dispatch' && inputs.publish == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          [ -s SPI-full-luci.img ] || { echo "::error::SPI-full-luci.img 缺失，禁止发布"; exit 1; }
+          BASE="spi-luci-$(date +%Y.%m.%d)"
+          TAG="$BASE"; n=1
+          while gh release view "$TAG" >/dev/null 2>&1; do TAG="$BASE-r$n"; n=$((n+1)); done
+          {
+            echo "## NSY / BDY G68-Plus · G18 Pro —— SPI 应急系统（OpenWrt + LuCI）"
+            echo ""
+            echo "SPI 内的兜底救援系统：冷启 U-Boot 扫不到任何盘上的系统时，从 SPI 0x200000 起这个 FIT。"
+            echo ""
+            echo "- 仓库提交: ${GITHUB_SHA}"
+            echo "- iStoreOS 上游: $(cat uboot-art/spi-v2-build/istoreos-commit.txt 2>/dev/null || echo unknown)"
+            echo "- 布局: 0x8000 SPL / 0x60000 U-Boot FIT / 0x200000 应急系统 ITB / 其余 0xFF（32 MiB）"
+            echo ""
+            echo "### 产物"
+            echo ""
+            echo "- \`SPI-full-luci.img\` — 整片 32MiB（U-Boot + 应急系统），RKDevTool/SPINOR 写 0x0"
+            echo "- \`sys-luci.itb\` — 只换应急系统：U-Boot 里 \`fatload usb 0:1 0x00c00800 sys-luci.itb; bootm 0x00c00800\`"
+            echo ""
+            echo "### 起来之后"
+            echo ""
+            echo "- 网页 \`http://<板子IP>/\`（root / \`g68rescue\`）；命令行 \`:8081\`；串口 \`UART2 1500000 8-N-1\`"
+            echo "- 插路由器 LAN 口拿 DHCP；一个都没拿到 → 静态 \`192.168.99.99/24\` + dnsmasq 给直连电脑发地址"
+            echo "- LuCI 侧栏「系统安装」：可把**本应急系统**装到 U 盘/NVMe/eMMC，或把现成 \`.img/.img.gz\` 整盘写入"
+            echo ""
+            echo "### 刷写"
+            echo ""
+            echo "1. RKDevTool 的 Boot 框载入 rk356x_spl_loader_v1.21.113.bin 并下载。"
+            echo "2. 切到 SPINOR，先 \`dd if=/dev/mtd0\` 备份，再以地址 0x0 写入 SPI-full-luci.img（整片 32MiB）。"
+            echo "3. 首次冷启接 TTL（UART2 1500000 8-N-1）；无盘可引导时落到应急系统。"
+          } > notes.md
+          gh release create "$TAG" SPI-full-luci.img sys-luci.itb sha256sums \
+            --title "SPI 应急系统（OpenWrt+LuCI）$TAG" --notes-file notes.md || \
+            gh release upload "$TAG" SPI-full-luci.img sys-luci.itb sha256sums --clobber
+          echo "已发布 $TAG"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+

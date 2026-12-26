@@ -6,6 +6,12 @@
 > [!IMPORTANT]
 > **最新版 SPI 镜像**：[`spi-2026.12.21-r1`](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest)（Release 页标注 Latest），`SPI.img` SHA-256 `6a62c4b351049322bb4a19ce0d8369f643663a6091d1d49bf28352117eb952f4`。该版本由源码 `ddd98d5` 重新编译产出，与真机验证通过的补丁镜像**功能逐字节等价**（差异仅为编译时间戳与 FIT 分量 hash）。**请始终以 `spi-*` Release 的 `SPI.img` 为准**，不要用全量固件 Release 附带的同名旧文件。
 
+> [!IMPORTANT]
+> **SPI 应急系统（OpenWrt + LuCI）v0.6 已于 2026-12-26 真机验证**：SPI 冷启兜底系统能起、
+> 5 个网口可用、LuCI「系统安装」里把现成 `.img.gz` 整盘写进 U 盘 **100% 通过**（NVMe/PCIe 未测）。
+> 入口 → [SPI 应急系统（OpenWrt + LuCI）](#spi-应急系统openwrt--luci) ·
+> Release [`spi-luci-v0.6`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6)。
+
 > [!WARNING]
 > 刷写 SPI 前务必先 `dd if=/dev/mtd0` 备份现有 SPI，并保留可启动的 eMMC 系统或 MaskROM 恢复手段。SPI 引导链按"仅 SPI、不回退"构建：SPL 冷启只从 SPI FIT 取 proper；若 SPI FIT 损坏，SPL 不会自动落到 eMMC，需长按 Reset 进 MaskROM 经 RKDevTool 重刷。首次上电前接好 TTL 串口（`UART2 1500000 8-N-1`）以便判读启动链。注意：SPL 层的"仅 SPI"与 proper 层 bootcmd 的"多介质轮询"是两件事——前者决定 proper 从哪加载，后者决定系统从哪个介质启动。
 
@@ -16,6 +22,7 @@
 
 ## 目录
 
+- [SPI 应急系统（OpenWrt + LuCI）](#spi-应急系统openwrt--luci)
 - [真机验证状态](#真机验证状态)
 - [适用范围](#适用范围)
 - [SPI 引导镜像（主线）](#spi-引导镜像主线)
@@ -28,6 +35,66 @@
 - [完整固件（兼容说明）](#完整固件兼容说明)
 - [常见问题](#常见问题)
 - [进阶文档](#进阶文档)
+
+---
+
+## SPI 应急系统（OpenWrt + LuCI）
+
+SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb → mmc0 → nvme → dhcp`
+全都找不到可引导系统，才落到它。**不动 U-Boot、不动 SPI 分区表**——就是一个 FIT
+（内核 `Image.gz` + dtb + OpenWrt 24.10.1 官方 ipk 拼的最小 rootfs），起来是完整 LuCI。
+
+**当前版本 v0.6（2026-12-26）真机状态**
+
+| 场景 | 结果 |
+| --- | --- |
+| SPI 起 `sys-luci.itb` → LuCI / 串口 shell | ✅ 真机通过 |
+| 5 个物理网口（RTL8367S 交换芯片）→ `eth0` 拿地址 | ✅ v0.6 起（内核内建交换驱动 `=y`，见下） |
+| LuCI「系统安装」→ **写入现成镜像**：http 拉 `immortalwrt-…-sysupgrade.img.gz` 写 U 盘 `/dev/sda` | ✅ **真机 100% 通过（15 GiB U 盘）** |
+| 「写入现成镜像」的来源选 **U 盘里的本地文件** | ⚠ 逻辑已在脚本测试里通过，真机未复测 |
+| 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 脚本测试通过，真机未点过 |
+| NVMe / PCIe 目标盘 | ❌ 未测 |
+| 写完重启从该盘引导 | ❌ 未单独验证 |
+
+**产物**（Release [`spi-luci-v0.6`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6)）
+
+| 文件 | 用途 |
+| --- | --- |
+| `sys-luci-v0.6-g68.itb` | 只换应急系统：`usb reset ; fatload usb 0:1 0x00c00800 sys-luci-v0.6-g68.itb ; bootm 0x00c00800` |
+| `SPI-full-luci-v0.6-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），SPINOR 写 `0x0` |
+
+**起来之后**
+
+- 网页 `http://<板子IP>/`（root / `g68rescue`，构建期 `G68_ROOT_PASS` 可改）；命令行 `:8081`；串口 `UART2 1500000 8-N-1`
+- 插路由器 LAN 口拿 DHCP；一个都没拿到 → 18 s 后静态 `192.168.99.99/24` + 自带 dnsmasq（池 `192.168.99.100-200`），网线直连电脑自动拿 IP
+- 端口表 + 改端口要动哪些文件：[`device/PORTS.md`](device/PORTS.md)
+
+**LuCI「系统安装」里写现成镜像（实操路径，已验证）**
+
+1. 侧栏「系统安装」→ 第 1 步选目标盘（`/dev/sda` = U 盘）
+2. 第 2 步「或者 · 写入现成系统镜像」填 **镜像 URL**（只有 `http://`，板子没有 TLS 库），
+   例如 `http://<你的电脑IP>/immortalwrt-rockchip-armv8-nsy_g68-plus-ext4-sysupgrade.img.gz`
+3. 点「把镜像写到选中磁盘…」→ 弹窗点「确认擦除…」→ 进度条 `1/1 write-image … (100%)`
+4. 也可以先把镜像放进 U 盘，用下拉里的**本地文件**：文件放 U 盘根目录或子目录（≤3 层），
+   扩展名 `.img` / `.img.gz` / `.gz`（**大小写不敏感**，`IMG.GZ` 这类大写名也认）；
+   页面会把 U 盘分区**只读**挂到 `/mnt/media*` 再扫（改完文件点「刷新」重新扫）
+
+> 写现成镜像是**整盘 dd**，不做分区/格式化/引导配置：镜像本身必须自带引导
+> （Rockchip 官方 / immortalwrt / iStoreOS 的 `*-ext4-sysupgrade.img.gz` 都行）。
+
+**v0.6 修了什么：5 个网口全不通（`eth0` RX packets = 0）**
+
+板子 5 个物理口全在 RTL8367S 后面，内核只看到 RK3568 两个 GMAC。而
+`CONFIG_SWCONFIG / RTL8366_SMI / RTL8367B_PHY` 原本是 `=m`（.ko），最小 initramfs 里
+没有任何模块 → **交换芯片从没被初始化**。另外 `rtl8367b_probe()` 把 `cpu_port` 写死成
+`UINT_MAX`（DT 里的 `cpu_port` 根本没人读）→ 每个端口各自一个只有自己的 VLAN。
+修法：三个符号强制 `=y`（内核日志里 `CC drivers/net/phy/rtl8367b.o`，不再是 `CC [M]`）、
+驱动读 DT 的 `cpu_port`、无效时退化成"整片交换机 VLAN1 全口 untag"、DT 改
+`cpu_port = <6>`（SGMII→gmac1/eth0）。`eth1`（RGMII→gmac0）的 `Failed to reset the dma`
+未处理，本方案不依赖它。
+
+> 之前的 **A 方案**（Alpine 最小 initramfs + ttyd + dialog）已于 2026-12-26 停止维护并从仓库删除，
+> 代码与产物存档在 tag/Release `spi-fallback-v0.6`。
 
 ---
 

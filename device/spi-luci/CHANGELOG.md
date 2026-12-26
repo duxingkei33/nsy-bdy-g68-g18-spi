@@ -1,4 +1,31 @@
-# CHANGELOG —— SPI 应急系统 B 方案（OpenWrt + LuCI）
+# CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
+
+## v0.6 之后（2026-12-26，版本号不变）：清理 A 方案 + 烧录页说明 + 本地镜像扫描修复
+
+**真机结论**：v0.6（`sys-luci.itb` sha256 `2248201…bbbdf5`）→ LuCI「系统安装」→ 选
+`/dev/sda`（15GiB U 盘）→ 写入现成镜像（http 拉 `immortalwrt-…-sysupgrade.img.gz`）→ 100% 成功。
+**PCIe / NVMe 未测。**
+
+这一批是**清理 + 文档 + 烧录器易用性**，不改架构、不改版本号：
+
+1. **删掉 A 方案**：`device/spi-system/`（Alpine 最小 initramfs + ttyd + dialog）整体删除，
+   存档 tag/Release `spi-fallback-v0.6`（产物 + 源码状态 `4025e71`）。
+   公共件搬到 **`device/spi-common/`**：`installer.sh`（只留 `install_core` 库，dialog 向导全删）、
+   `cpio-dev-nodes.py`、`kernel-config-enable.py`、`pack-full.sh`。
+2. `spi-release.yml`：去掉 `system`/`pack` 两个 job 与 `with_luci` 输入（现在只有
+   `uboot` → `luci` → `pack-luci` 三个 job）；Release 发布步骤从 `pack` 挪进 `pack-luci`。
+3. **烧录页（LuCI）写明「U 盘里该放什么」**：`.img` / `.img.gz` / `.gz`、大小写都认、
+   放根目录或 ≤3 层子目录、页面会把 U 盘分区只读挂到 `/mnt/media*` 再扫、只支持 `http://`。
+4. **修「U 盘里的镜像扫不到」**（真机反馈）：
+   - 老 `json_images()` 只 glob `/mnt/*.img /mnt/*.img.gz`（**大小写敏感**、只一层目录）→
+     `IMG.GZ`、`sub/xxx.img` 都扫不到；rootfs 又没装 block-mount，插 U 盘 `/mnt` 本来就是空的。
+   - 现在：`mount_media()` 先把 `/dev/sd*[0-9]`、`/dev/nvme*n*p*`、`/dev/mmcblk*p*` **只读**挂到
+     `/mnt/mediaN`（挂不上就跳过），再 `find -iname '*.img' -o -iname '*.gz'`（≤3 层，最多 20 个）。
+   - `run_image()` 的 `.gz` 判断改成 `*.[gG][zZ]` —— 之前 `IMG.GZ` 会被当**裸镜像**直接 dd 出去（写坏盘）。
+   - `test-g68-install.sh` 桩测试 4/4 通过；另加了 `IMG.GZ` + `sub/UPPER.IMG` 两个用例确认都能扫到。
+5. 文档：`README.md` 首页新增「SPI 应急系统（OpenWrt + LuCI）」章节（真机状态 / 产物 / 烧录步骤 /
+   v0.6 网络根因），`device/PORTS.md`、`device/spi-luci/README.md`、`device/spi-common/README.md` 全部按
+   "只剩一个方案"重写。
 
 ## v0.6（2026-12-26）网络：内核内建 RTL8367S 交换驱动（与 A 方案同批修）
 

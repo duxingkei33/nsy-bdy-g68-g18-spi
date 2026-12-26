@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""用 OpenWrt 24.10.1 官方 aarch64 包拼一个最小 rootfs（含 LuCI + ttyd），供 SPI 应急系统 B 方案用。
+"""用 OpenWrt 24.10.1 官方 aarch64 包拼一个最小 rootfs（含 LuCI + ttyd），供 SPI 应急系统（OpenWrt + LuCI）用。
 
 - 只下载官方 downloads.openwrt.org 的 .ipk（rockchip/armv8 目标 + aarch64_cortex-a53 三个 feed）
 - 自动按 Depends 解析依赖（忽略 kmod / libc 这类由我们内建内核提供的虚拟依赖）

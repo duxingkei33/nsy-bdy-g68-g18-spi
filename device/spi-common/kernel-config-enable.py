@@ -80,7 +80,7 @@ def main():
             print(f"[kernel-config] {p.name}: 移除 {len(removed)} 条旧定义")
 
     # 2) 在 target 级 config-6.6 末尾追加显式值（subtarget 配置覆盖 generic）
-    lines = ["", "# --- SPI 兜底最小系统（initramfs）所需内核选项 (device/spi-system) ---"]
+    lines = ["", "# --- SPI 兜底最小系统（initramfs）所需内核选项 (device/spi-common) ---"]
     for sym in ENABLE:
         lines.append(f"CONFIG_{sym}=y")
     for sym, val in STRING_ENABLE.items():

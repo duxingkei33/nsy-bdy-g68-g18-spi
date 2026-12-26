@@ -5,12 +5,13 @@
 #    g68-install list                    磁盘列表（JSON）
 #    g68-install install <盘名> [--bg]   把本应急系统装到该盘（GPT + ext4 + 内核/dtb + extlinux）
 #    g68-install image <url|路径> <盘名> [--bg]   整盘写入现成 .img / .img.gz
-#    g68-install images                  本地能找到的镜像文件（JSON，/mnt /media /root /tmp 里的 *.img*）
+#    g68-install images                  本地能找到的镜像文件（JSON；会把 U 盘分区只读挂到
+#                                        /mnt/mediaN 再扫 *.img / *.img.gz，大小写不敏感）
 #    g68-install status                  上次/当前操作进度（JSON，给网页轮询）
 #    g68-install log [行数]               日志尾部
 #
-#  安装逻辑全部复用 /usr/local/bin/g68-installer.sh 里的 install_core（和 A 方案
-#  的 dialog 向导同一套代码），这里只负责「不需要人点」的编排 + 状态输出。
+#  安装逻辑全部在 /usr/local/bin/g68-installer.sh 的 install_core 里（device/spi-common），
+#  这里只负责「不需要人点」的编排 + 状态输出。
 # =============================================================================
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -84,19 +85,44 @@ status_json() {
 		"$(progress_line | jsq)" "$rc" "$(tail_log 25)"
 }
 
+# 把 U 盘/读卡器上的分区**只读**挂上来 —— B 方案的 rootfs 没装 block-mount，
+# 插上 U 盘 /mnt 是空的（v0.6 上板就是"网页扫不到我 U 盘里的镜像"）。
+# 挂到 /mnt/mediaN，失败就安静跳过（NTFS 之类内核没驱动的文件系统）。
+mount_media() {
+	i=0
+	for d in /dev/sd*[0-9] /dev/nvme*n*p* /dev/mmcblk*p*; do
+		[ -b "$d" ] || continue
+		# 已经挂着的不重复挂
+		awk -v d="$d" '$1==d{f=1} END{exit !f}' /proc/mounts 2>/dev/null && continue
+		m="/mnt/media$i"
+		mkdir -p "$m" 2>/dev/null || continue
+		if mount -o ro,nosuid,nodev "$d" "$m" 2>/dev/null; then
+			i=$((i + 1))
+		else
+			rmdir "$m" 2>/dev/null
+		fi
+	done
+}
+
 # 本地镜像文件（网页里给个下拉选，省得手打路径）
+#   - 大小写不敏感：U 盘上常见 IMG.GZ / xxx.IMG（老版本只认 *.img.gz，扫不到）
+#   - *.img 裸镜像 / *.img.gz、*.gz 压缩镜像都列（.gz 一律当"整盘镜像的 gz"处理）
+#   - /mnt /media /root /tmp 下最多 3 层目录，最多列 20 个
 json_images() {
-	sep=''
-	printf '['
-	for f in /mnt/*.img /mnt/*.img.gz /media/*/*.img /media/*/*.img.gz \
-		/media/*.img /media/*.img.gz /root/*.img /root/*.img.gz /tmp/*.img /tmp/*.img.gz; do
+	mount_media
+	lst=/tmp/g68-images.$$.lst
+	out=/tmp/g68-images.$$.json
+	find /mnt/ /media/ /root/ /tmp/ -maxdepth 3 -type f \
+		\( -iname '*.img' -o -iname '*.gz' \) 2>/dev/null | head -20 > "$lst"
+	: > "$out"
+	while IFS= read -r f; do
 		[ -f "$f" ] || continue
 		sz=$(wc -c < "$f" 2>/dev/null || echo 0)
 		mb=$(awk -v s="$sz" 'BEGIN { printf "%.0f", s / 1048576 }')
-		printf '%s{"path":"%s","size_mb":%s}' "$sep" "$(printf '%s' "$f" | jsq)" "$mb"
-		sep=','
-	done
-	printf ']\n'
+		printf '{"path":"%s","size_mb":%s}\n' "$(printf '%s' "$f" | jsq)" "$mb" >> "$out"
+	done < "$lst"
+	awk 'BEGIN{printf "["} NR>1{printf ","} {printf "%s", $0} END{printf "]\n"}' "$out" 2>/dev/null || echo '[]'
+	rm -f "$out" "$lst"
 }
 
 # ---- install / image 的实际动作（由 --bg 时在后台跑） ----
@@ -130,16 +156,16 @@ run_image() {
 	case "$src" in
 		http://*|https://*)
 			case "$src" in
-				*.gz) wget -q -O - "$src" 2>>"$LOG" | gzip -dc | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
-				*)    wget -q -O - "$src" 2>>"$LOG" | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+				*.[gG][zZ]) wget -q -O - "$src" 2>>"$LOG" | gzip -dc | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+				*)          wget -q -O - "$src" 2>>"$LOG" | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
 			esac
 			rc=$?
 			;;
 		*)
 			[ -f "$src" ] || { echo "找不到本地镜像 $src" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
 			case "$src" in
-				*.gz) gzip -dc "$src" | dd of="$dev" bs=1M >>"$LOG" 2>&1; rc=$? ;;
-				*)    dd if="$src" of="$dev" bs=1M >>"$LOG" 2>&1; rc=$? ;;
+				*.[gG][zZ]) gzip -dc "$src" | dd of="$dev" bs=1M >>"$LOG" 2>&1; rc=$? ;;
+				*)          dd if="$src" of="$dev" bs=1M >>"$LOG" 2>&1; rc=$? ;;
 			esac
 			;;
 	esac

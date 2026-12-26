@@ -1,5 +1,43 @@
 # CHANGELOG —— SPI 兜底最小系统（g68 / g18）
 
+## v0.5（2026-12-26）修上板 `Attempted to kill init! exitcode=0x00000000`
+
+上板（U-Boot 里 `fatload usb 0:1 0x00c00800 sys-v0.4-g68.itb` + `bootm`）串口日志：
+
+```
+[ 2.388816] Run /init as init process
+... （中间 ~12 秒：没有任何一行 /init 自己的输出！）
+[ 14.862822] Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
+[ 14.863577] CPU: 3 PID: 1 Comm: sh
+```
+
+**根因：initramfs 里的 `/dev/console` 不是字符设备，是个空的普通文件**
+
+- 内核 `console_on_rootfs()` 会 `open("/dev/console")` 当作 **PID 1 的 stdin/stdout/stderr**。
+  打开的是一份普通文件时内核**不报错**（所以日志里没有 `Warning: unable to open an initial console.`），
+  于是 `/init` 里几十行 `echo` 全写进那个空文件 → **串口上一条输出都看不到**
+- 最后 `exec sh </dev/console` 的 stdin 是那个空文件 → 立刻 EOF → sh 退出 exit 0 →
+  PID 1 退出 → `Attempted to kill init!`
+- 为什么是普通文件（**CI 上 fakeroot 恰好是装了的**）：`build-sys.sh` 里
+  `fakeroot sh -c "mknod -m 600 $rootfs/dev/console c 5 1"` 只是在 fakeroot 自己的数据库里
+  把节点记成字符设备，**磁盘上留下一个 0 字节普通文件**；紧接着的 `cpio` 是在 fakeroot
+  **之外**跑的，于是 cpio 里记的是 `mode=0100600` 的普通文件。v0.1→v0.4 每一版都是这样，
+  也就是说 **A 方案也从来没在板子上真正起来过**（之前所有"通过"都是静态检查）
+
+修法（三件一起做）：
+
+1. **`device/spi-system/cpio-dev-nodes.py`**：纯 python 重写 newc cpio，把 `dev/console`
+   (c 5 1, 0600) 与 `dev/null` (c 1 3, 0666) 写成**字符设备条目**（不需要 root/fakeroot/mknod）。
+   两个 build 脚本的 `pack_cpio()` 都接上它；B 方案同样缺（OpenWrt rootfs 里根本没有 /dev/console）
+2. **`/init` 加 `log()`**：`echo` 之外再写一份 `/dev/kmsg`（printk 通道，一定出现在 UART2 上）——
+   以后再遇到 stdout 哑掉的情况，也能从串口看出死在哪一步
+3. **`/init` 尾部不允许 PID 1 退出**：`exec sh` 改成子进程 `sh </dev/console`，
+   sh 退了还有 `while :; do sleep 3600; done` 兜底；另加打印 `/dev/console` `/lib/ld-musl*` `/init` 的
+   `ls -l` 三行，开机就知道权限/类型对不对
+4. `sys.its` 的 ramdisk 去掉 `compression = "gzip"`（U-Boot 报 deprecated 警告；内核自己认 gzip 魔数）
+5. `verify-sys.py` 加守卫：`/dev/console`、`/dev/null` 必须是字符设备且设备号正确，
+   否则直接 REJECT（v0.4 产物回归：能精确报出 `mode=0o100600，期望 0o20600`）
+
 ## v0.4（2026-12-25）端口统一：命令行 81 → 8081（与 B 方案一一对应）
 
 - A/B 变成同一张端口表：**80 = Web 后台**（A 的 ttyd 安装向导 / B 的 LuCI），

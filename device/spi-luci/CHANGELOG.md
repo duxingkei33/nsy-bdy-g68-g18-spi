@@ -37,6 +37,15 @@ Kernel panic - not syncing: No working init found
      0644 hotplug 脚本），修完重打 rootfs 后 PASS
 5. `verify-sys.py`（A）也补了 `PT_INTERP` 检查；两个脚本在缺 `mkimage` 的本机上会跳过
    FIT 分量清单检查而不是直接抛异常（CI 里 mkimage 在，照常查）
+6. **`/dev/console` 必须是字符设备**（v0.5 补修，见下）：B 的 OpenWrt rootfs 里根本没有
+   `/dev/console`，内核 `console_on_rootfs()` 打不开它 → PID 1 的 stdio 是废的 →
+   `/init` 的输出全看不到。两个 build 脚本的 `pack_cpio()` 现在都调
+   `device/spi-system/cpio-dev-nodes.py` 写真正的字符设备条目；`verify-luci.py` 加断言
+
+> 顺带修的 A 方案（sys-v0.4）上板日志是另一条死法：`Attempted to kill init! exitcode=0x00000000`
+> —— A 的 `/dev/console` 在 cpio 里是**普通文件**（CI 上 `fakeroot mknod` 只改数据库、磁盘留空文件，
+> 而 `cpio` 在 fakeroot 之外跑），内核把它当 PID 1 的 stdout → `/init` 输出全丢、`exec sh` 立刻 EOF。
+> 同一个 `cpio-dev-nodes.py` 一起修掉了，详见 `device/spi-system/CHANGELOG.md` v0.5。
 
 > 注意：B 方案从 v0.2 起就一直带着这两个 bug（v0.2/v0.3/v0.4 的 `sys-luci.itb` 里
 > `/init` 都是 `0644`、都没有 musl 加载器），也就是说 B **此前从未真正在板子上起来过**，

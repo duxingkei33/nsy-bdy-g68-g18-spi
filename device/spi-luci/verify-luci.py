@@ -89,6 +89,55 @@ def cpio_entries(data: bytes):
     return out
 
 
+def cpio_dev_nodes(data: bytes):
+    """扫 newc cpio，返回 {name: (mode, rdevmajor, rdevminor)}（全条目）。"""
+    out = {}
+    p = 0
+    n = len(data)
+    while p + 110 <= n and data[p:p + 6] == b"070701":
+        h = data[p:p + 110]
+
+        def f(a, b):
+            return int(h[a:b], 16)
+
+        mode, fsize = f(14, 22), f(54, 62)
+        rmaj, rmin = f(78, 86), f(86, 94)
+        nsize = f(94, 102)
+        name = data[p + 110:p + 110 + nsize - 1].decode("utf-8", "replace").lstrip("./")
+        p += 110 + nsize
+        p += (-p) % 4
+        p += fsize
+        p += (-p) % 4
+        if name == "TRAILER!!!":
+            break
+        out[name] = (mode, rmaj, rmin)
+    return out
+
+
+def check_dev_nodes(data: bytes):
+    """内核 console_on_rootfs() 会 open("/dev/console") 当 PID 1 的 stdio。
+
+    它不是字符设备（比如被 mknod 失败留下个空普通文件）时内核**不报错**，
+    PID 1 的所有输出都进那个空文件 → 串口日志看不到 /init 任何一行，
+    最后 `exec sh` 读空文件立刻 EOF → "Attempted to kill init!"。
+    """
+    devs = cpio_dev_nodes(data)
+    problems = []
+    for name, want_mode, maj, minr in (("dev/console", 0o020600, 5, 1),
+                                       ("dev/null", 0o020666, 1, 3)):
+        got = devs.get(name)
+        if got is None:
+            problems.append(f"initramfs 里没有 /{name}（内核打开它当 PID 1 的 stdio → 打不开就全哑）")
+            continue
+        mode, rmaj, rmin = got
+        if mode != want_mode:
+            problems.append(f"/{name} 不是字符设备: mode={oct(mode)}（期望 {oct(want_mode)}；"
+                            f"普通文件会让 /init 输出全丢、sh 立刻 EOF）")
+        elif (rmaj, rmin) != (maj, minr):
+            problems.append(f"/{name} 设备号错: {rmaj}:{rmin}（期望 {maj}:{minr}）")
+    return problems
+
+
 def find_initramfs(raw: bytes):
     """在 FIT 里找 ramdisk：从每个 gzip 头尝试解压，取能解出 cpio 的那一段。"""
     pos = 0
@@ -357,6 +406,7 @@ def main():
         print("[verify-luci] 提示: cpio 里有同名重复条目")
 
     problems, notes = check_entries(entries, str(p))
+    problems = check_dev_nodes(ram_data) + problems
     if problems:
         print("REJECTED: sys-luci.itb 起不来：")
         for x in problems:

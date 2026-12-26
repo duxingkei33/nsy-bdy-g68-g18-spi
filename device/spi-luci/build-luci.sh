@@ -84,6 +84,9 @@ ENV
 pack_cpio() {
 	( cd "$ROOTFS" && find . -print0 | sort -z | cpio --null -o -H newc --owner 0:0 2>/dev/null | gzip -9 ) \
 		> "$out/initramfs.cpio.gz"
+	# OpenWrt 的 rootfs 里根本没有 /dev/console；内核 console_on_rootfs() 打不开它，
+	# PID 1 的 stdin/stdout 就是废的（日志里看不到 /init 任何输出）→ 必须显式写字符设备条目
+	python3 "$here/../spi-system/cpio-dev-nodes.py" "$out/initramfs.cpio.gz"
 }
 
 cat > "$out/sys-luci.its" <<ITS
@@ -121,7 +124,7 @@ cat > "$out/sys-luci.its" <<ITS
 			type = "ramdisk";
 			arch = "arm64";
 			os = "linux";
-			compression = "gzip";
+			# 不写 compression：U-Boot 会警告 deprecated，且内核 initramfs 自己认 gzip 魔数
 			hash-1 { algo = "sha256"; };
 		};
 	};

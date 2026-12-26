@@ -14,6 +14,17 @@
 # =============================================================================
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
+# ---------------------------------------------------------------------------
+#  日志助手：既写串口，也写 /dev/kmsg
+#  v0.4 上板时 /dev/console 在 initramfs 里是个空普通文件 → 内核把 PID 1 的 stdout
+#  指到它上面 → 串口上**一条 /init 的输出都没有**，查不出死在哪。写 /dev/kmsg 走的是
+#  printk 通道，一定会在串口（console=ttyS2）上出现。
+# ---------------------------------------------------------------------------
+log() {
+    echo "$*"
+    { printf 'g68-init: %s\n' "$*" > /dev/kmsg; } 2>/dev/null || true
+}
+
 mkdir -p /proc /sys /dev /tmp /mnt /root /run 2>/dev/null
 
 mount -t proc   proc   /proc 2>/dev/null || true
@@ -27,13 +38,13 @@ mount -t tmpfs tmpfs /tmp -o mode=1777 2>/dev/null || true
 [ -c /dev/console ] || mknod /dev/console c 5 1 2>/dev/null || true
 [ -c /dev/null ]    || mknod /dev/null    c 1 3 2>/dev/null || true
 
-echo
-echo "=========================================================="
-echo "  NSY G68-PLUS minimal initramfs  (SPI flash fallback)"
-echo "=========================================================="
+log
+log "=========================================================="
+log "  NSY G68-PLUS minimal initramfs  (SPI flash fallback)"
+log "=========================================================="
 uname -srm
-echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
-echo
+log "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+log
 
 # ---------------------------------------------------------------------------
 #  网络（网页安装向导/联网装系统靠它）
@@ -54,7 +65,7 @@ for i in /sys/class/net/*; do
     case "$n" in lo|sit0|ip6tnl0|docker*|br-*) continue ;; esac
     IFACES="$IFACES $n"
 done
-echo "[net] 检测到网口: ${IFACES:-无}"
+log "[net] 检测到网口: ${IFACES:-无}"
 
 have_ipv4() { ip addr show "$1" 2>/dev/null | grep -q "inet "; }
 carrier_up() { [ "$(cat "/sys/class/net/$1/carrier" 2>/dev/null)" = "1" ]; }
@@ -85,7 +96,7 @@ if [ "$got" = "0" ] && [ -n "$IFACES" ]; then
     FB=""
     for n in $LINKED; do FB="$n"; break; done
     [ -n "$FB" ] || { for n in $IFACES; do FB="$n"; break; done; }
-    echo "[net] DHCP 没拿到地址 → 静态兜底 $FB = 192.168.99.99/24"
+    log "[net] DHCP 没拿到地址 → 静态兜底 $FB = 192.168.99.99/24"
     ip addr add 192.168.99.99/24 dev "$FB" 2>/dev/null || true
     if command -v dnsmasq >/dev/null 2>&1; then
         mkdir -p /var/lib/misc 2>/dev/null || true
@@ -99,19 +110,19 @@ if [ "$got" = "0" ] && [ -n "$IFACES" ]; then
                 >>/tmp/dnsmasq.log 2>&1 &
         sleep 1
         if pgrep -f "dnsmasq .*192.168.99" >/dev/null 2>&1; then
-            echo "[net] dnsmasq DHCP 服务器已在 $FB 上启动：192.168.99.100-200（网线直连的电脑会自动拿到 IP）"
+            log "[net] dnsmasq DHCP 服务器已在 $FB 上启动：192.168.99.100-200（网线直连的电脑会自动拿到 IP）"
         else
-            echo "[net] dnsmasq 没起来（看 /tmp/dnsmasq.log）；静态地址 192.168.99.99 仍可用"
+            log "[net] dnsmasq 没起来（看 /tmp/dnsmasq.log）；静态地址 192.168.99.99 仍可用"
         fi
     else
-        echo "[net] 没有 dnsmasq —— 直连电脑需要手工设 IP 192.168.99.100/24"
+        log "[net] 没有 dnsmasq —— 直连电脑需要手工设 IP 192.168.99.100/24"
     fi
 fi
 
 # 4) 打印每个有地址的网口
 for n in $IFACES; do
     have_ipv4 "$n" || continue
-    echo "[net] $n: $(ip addr show "$n" 2>/dev/null | awk '/inet /{print $2}' | tr '\n' ' ')"
+    log "[net] $n: $(ip addr show "$n" 2>/dev/null | awk '/inet /{print $2}' | tr '\n' ' ')"
 done
 
 # ---------------------------------------------------------------------------
@@ -126,44 +137,55 @@ if command -v ttyd >/dev/null 2>&1; then
     for n in $IFACES; do
         have_ipv4 "$n" || continue
         for a in $(ip addr show "$n" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1); do
-            echo "[web] http://$a/     (安装向导)"
-            echo "[web] http://$a:8081/  (命令行)"
+            log "[web] http://$a/     (安装向导)"
+            log "[web] http://$a:8081/  (命令行)"
         done
     done
 else
-    echo "[web] 没有 ttyd —— 只能用串口 shell"
+    log "[web] 没有 ttyd —— 只能用串口 shell"
 fi
 
-echo
-echo "--- 块设备 ---"
+log
+log "--- 块设备 ---"
 ls -l /dev/nvme* /dev/sd* /dev/mmcblk* 2>/dev/null || echo "  (暂无；可试 usb reset / pci enum 后重挂)"
-echo "--- 分区 ---"
+log "--- 分区 ---"
 cat /proc/partitions 2>/dev/null
-echo "--- SPI flash (mtd) ---"
+log "--- SPI flash (mtd) ---"
 cat /proc/mtd 2>/dev/null || echo "  (没有 mtd，内核 SPI NOR 没起来)"
-echo
+log
 
 # 自动尝试挂载第一个能找到的分区到 /mnt（只读挂载失败时再尝试读写）
 for d in /dev/sda1 /dev/sda /dev/nvme0n1p1 /dev/mmcblk0p1; do
     [ -b "$d" ] || continue
     if mount "$d" /mnt 2>/dev/null; then
-        echo "已挂载 $d -> /mnt"
+        log "已挂载 $d -> /mnt"
         ls /mnt 2>/dev/null | head -20
         break
     fi
 done
 
-echo
-echo "提示:  g68-installer            网页/串口的安装向导（鼠标可点）"
-echo "       mount /dev/sdX1 /mnt     挂 U 盘"
-echo "       cat /proc/partitions     看分区"
-echo "       cat /proc/mtd            看 SPI flash 分区"
-echo "       poweroff -f              关机"
-echo
+log
+log "提示:  g68-installer            网页/串口的安装向导（鼠标可点）"
+log "       mount /dev/sdX1 /mnt     挂 U 盘"
+log "       cat /proc/partitions     看分区"
+log "       cat /proc/mtd            看 SPI flash 分区"
+log "       poweroff -f              关机"
+log
 
-# 交互 shell，控制台绑定在 /dev/console（UART2 1500000）
-if [ -c /dev/console ] && [ "${G68_NO_SHELL:-0}" != "1" ]; then
-    exec sh </dev/console >/dev/console 2>&1
+# ---------------------------------------------------------------------------
+#  串口交互 shell（UART2 1500000 8-N-1）
+#
+#  **这里绝对不能 exec**：exec 之后 sh 一旦因 stdin 读到 EOF 而退出，PID 1 就没了，
+#  内核立刻 "Kernel panic - not syncing: Attempted to kill init!"（v0.4 上板就这么死的）。
+#  改成子进程跑 sh，sh 退了还有下面的常驻循环兜底。
+# ---------------------------------------------------------------------------
+if [ "${G68_NO_SHELL:-0}" != "1" ] && [ -c /dev/console ]; then
+    log "[init] 串口 shell 就绪（UART2 1500000 8-N-1），直接敲命令即可"
+    sh </dev/console >/dev/console 2>&1
+    log "[init] 串口 shell 退出了（EOF/exit 0）→ PID 1 继续常驻，网页终端仍可用"
+else
+    log "[init] 没有可用的 /dev/console（或 G68_NO_SHELL=1）→ 只跑后台服务"
 fi
-[ "${G68_NO_SHELL:-0}" = "1" ] && { echo "[init] G68_NO_SHELL=1，仅后台跑网页终端"; while :; do sleep 3600; done; }
-exec sh
+
+# PID 1 永不退出（退出 = 内核 panic）。不用 exec，就一直睡。
+while :; do sleep 3600; done

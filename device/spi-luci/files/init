@@ -11,6 +11,14 @@
 # =============================================================================
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
+# 日志助手：既写串口，也写 /dev/kmsg（printk 通道，一定出现在 UART2 上）。
+# 上板排查时别只靠 stdout：initramfs 里 /dev/console 权限/类型不对的话，
+# PID 1 的 stdout 就是个哑文件，日志上什么都看不到（v0.4 踩过）。
+log() {
+    echo "$*"
+    { printf 'g68-init: %s\n' "$*" > /dev/kmsg; } 2>/dev/null || true
+}
+
 mount -t proc   proc   /proc 2>/dev/null
 mount -t sysfs  sysfs  /sys  2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
@@ -21,11 +29,19 @@ mount -t tmpfs  tmpfs  /tmp -o mode=1777 2>/dev/null
 [ -c /dev/console ] || mknod /dev/console c 5 1 2>/dev/null
 [ -c /dev/null ]    || mknod /dev/null    c 1 3 2>/dev/null
 
-echo
-echo "=========================================================="
-echo "  NSY G68-PLUS SPI rescue system  (OpenWrt + LuCI, B)"
-echo "=========================================================="
+log
+log "=========================================================="
+log "  NSY G68-PLUS SPI rescue system  (OpenWrt + LuCI, B)"
+log "=========================================================="
 [ -f /etc/g68-release ] && cat /etc/g68-release
+log "[init] dev/console: $(ls -l /dev/console 2>&1)"
+log "[init] ld-musl: $(ls -l /lib/ld-musl-aarch64.so.1 2>&1)"
+log "[init] /init mode: $(ls -l /init 2>&1)"
 
-# OpenWrt 原生流程：procd 作为 /sbin/init
+# OpenWrt 原生流程：procd 作为 /sbin/init（PID 1 必须是它）
+if [ ! -x /sbin/init ]; then
+    log "[init][FATAL] /sbin/init 不可执行 → 不进 procd，PID 1 常驻等串口"
+    while :; do sleep 3600; done
+fi
+log "[init] 移交 procd：exec /sbin/init"
 exec /sbin/init

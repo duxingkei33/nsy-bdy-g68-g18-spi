@@ -57,6 +57,38 @@ def cpio_names(data: bytes):
     return out
 
 
+def dev_nodes(data: bytes):
+    """{name: (mode, rdevmajor, rdevminor)}（全条目，用来判 /dev/console 是不是真的字符设备）。
+
+    内核 console_on_rootfs() 会 open("/dev/console") 充当 PID 1 的 stdio。
+    initramfs 里 /dev/console 若是**普通文件**（CI 上没有 root/fakeroot，mknod 失败后
+    就是这么个空文件）→ 内核不报错、PID 1 的所有输出全进那个文件（串口日志一片空白）
+    → 最后 `exec sh` 读空文件立刻 EOF → "Attempted to kill init!"。
+    这是 sys-v0.4 上板的真实死因（v0.5 起由 cpio-dev-nodes.py 写字符设备条目）。
+    """
+    out = {}
+    p = 0
+    n = len(data)
+    while p + 110 <= n and data[p:p + 6] == b"070701":
+        hdr = data[p:p + 110]
+
+        def f(a, b):
+            return int(hdr[a:b], 16)
+
+        mode, fsize = f(14, 22), f(54, 62)
+        rmaj, rmin = f(78, 86), f(86, 94)
+        nsize = f(94, 102)
+        name = data[p + 110:p + 110 + nsize - 1].decode("utf-8", "replace").lstrip("./")
+        p += 110 + nsize
+        p += (-p) % 4
+        p += fsize
+        p += (-p) % 4
+        if name == "TRAILER!!!":
+            break
+        out[name] = (mode, rmaj, rmin)
+    return out
+
+
 def find_initramfs(raw: bytes):
     """在 FIT 里找 ramdisk：从每个 gzip 头尝试解压，取能解出 cpio 的那一段。"""
     pos = 0
@@ -87,43 +119,60 @@ def parse_env(text: str):
 
 def main():
     if len(sys.argv) != 2:
-        sys.exit("用法: verify-sys.py <sys.itb>")
+        sys.exit("用法: verify-sys.py <sys.itb | initramfs.cpio.gz>")
     p = Path(sys.argv[1])
     if not p.is_file():
         sys.exit(f"REJECTED: 找不到 {p}")
     raw = p.read_bytes()
     if len(raw) < 64:
         sys.exit("REJECTED: 文件太小")
-    if struct.unpack(">I", raw[:4])[0] != FIT_MAGIC:
-        sys.exit("REJECTED: 开头不是 FIT magic 0xd00dfeed")
+    # 也允许直接喂 initramfs.cpio.gz（本地没 mkimage 时先验 rootfs 内容）
+    is_fit = struct.unpack(">I", raw[:4])[0] == FIT_MAGIC
+    if not is_fit:
+        if raw[:2] != b"\x1f\x8b":
+            sys.exit("REJECTED: 开头既不是 FIT magic 也不是 gzip")
+        raw = gzip.compress(gzip.decompress(raw), 1)  # 只为复用 find_initramfs 的扫描
     if len(raw) > READ_WINDOW:
-        sys.exit(f"REJECTED: {len(raw)} 字节超过 U-Boot 读取窗口 {READ_WINDOW}")
+        sys.exit(f"REJECTED: {len(raw)} 字节超过 U-Boot 读取窗口 {READ_WINDOW}" if is_fit else
+                 "REJECTED: initramfs 太大")
 
-    try:
-        out = subprocess.run(["mkimage", "-l", str(p)], capture_output=True, text=True)
-    except FileNotFoundError:
-        print("[verify-sys] 提示: 本机没有 mkimage，跳过 FIT 分量清单检查（CI 里会查）")
-        out = None
-    if out is not None:
-        if out.returncode != 0:
-            sys.exit(f"REJECTED: mkimage -l 失败: {out.stderr.strip()}")
-        txt = out.stdout
-        need = {
-            "kernel": "Kernel Image" in txt and "Architecture: AArch64" in txt,
-            "fdt": "Flat Device Tree" in txt,
-            "ramdisk": "RAMDisk Image" in txt,
-            "config": ("Init Ramdisk:" in txt or "Ramdisk:" in txt) and "Kernel:" in txt,
-        }
-        missing = [k for k, ok in need.items() if not ok]
-        if missing:
-            print(txt)
-            sys.exit("REJECTED: FIT 缺分量: " + ", ".join(missing))
+    if is_fit:
+        try:
+            out = subprocess.run(["mkimage", "-l", str(p)], capture_output=True, text=True)
+        except FileNotFoundError:
+            print("[verify-sys] 提示: 本机没有 mkimage，跳过 FIT 分量清单检查（CI 里会查）")
+            out = None
+        if out is not None:
+            if out.returncode != 0:
+                sys.exit(f"REJECTED: mkimage -l 失败: {out.stderr.strip()}")
+            txt = out.stdout
+            need = {
+                "kernel": "Kernel Image" in txt and "Architecture: AArch64" in txt,
+                "fdt": "Flat Device Tree" in txt,
+                "ramdisk": "RAMDisk Image" in txt,
+                "config": ("Init Ramdisk:" in txt or "Ramdisk:" in txt) and "Kernel:" in txt,
+            }
+            missing = [k for k, ok in need.items() if not ok]
+            if missing:
+                print(txt)
+                sys.exit("REJECTED: FIT 缺分量: " + ", ".join(missing))
 
     # ---- initramfs 内容 ----
     found = find_initramfs(raw)
     if not found:
         sys.exit("REJECTED: FIT 里找不到 gzip 压缩的 initramfs（cpio）")
     ram_pos, ram_data = found
+    dnodes = dev_nodes(ram_data)
+    for name, want_mode, maj, minr in (("dev/console", 0o020600, 5, 1),
+                                       ("dev/null", 0o020666, 1, 3)):
+        got = dnodes.get(name)
+        if got is None:
+            sys.exit(f"REJECTED: initramfs 里没有 /{name}（内核拿它当 PID 1 的 stdio）")
+        if got[0] != want_mode:
+            sys.exit(f"REJECTED: /{name} 不是字符设备 (mode={oct(got[0])}，期望 {oct(want_mode)})"
+                     " —— 普通文件会让 /init 输出全丢、sh 立刻 EOF 退出")
+        if (got[1], got[2]) != (maj, minr):
+            sys.exit(f"REJECTED: /{name} 设备号 {got[1]}:{got[2]}，期望 {maj}:{minr}")
     entries = {n: (m, b) for n, m, b in cpio_names(ram_data)}
     miss = [n for n in NEED_ENTRIES if n not in entries]
     if miss:
@@ -158,6 +207,10 @@ def main():
             continue
 
     # ---- /etc/g68-fit.env 里的偏移必须真指向 FIT 里的内核/dtb ----
+    if not is_fit:
+        print(f"PASS: initramfs {len(ram_data)/1048576:.2f} MiB (未压缩), 条目 {len(entries)}, "
+              f"设备节点/可执行位/加载器 齐全（仅 rootfs 内容检查，FIT 部分见 CI）")
+        return
     env = parse_env(entries["etc/g68-fit.env"][1].decode("utf-8", "replace"))
     for k in ("KERNEL_POS", "KERNEL_SIZE", "KERNEL_SHA256", "FDT_POS", "FDT_SIZE", "FDT_SHA256", "FDT_NAME"):
         if k not in env or not env[k]:

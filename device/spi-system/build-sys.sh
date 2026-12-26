@@ -130,13 +130,12 @@ printf '%s\n' '127.0.0.1 localhost g68' > "$rootfs/etc/hosts"
 rm -rf "$rootfs/usr/share/man" "$rootfs/usr/share/doc" "$rootfs/usr/share/locale" \
        "$rootfs/var/cache/apk" "$rootfs/lib/apk/db/installed.old" 2>/dev/null || true
 
-# /dev/console 节点（devtmpfs 挂载前的兜底）；无 fakeroot 就用 tar + --owner=0 收尾
-if [ -e "$rootfs/dev/console" ] || true; then :; fi
-if command -v fakeroot >/dev/null 2>&1; then
-    fakeroot sh -c "mkdir -p '$rootfs/dev' && mknod -m 600 '$rootfs/dev/console' c 5 1 2>/dev/null || true; mknod -m 666 '$rootfs/dev/null' c 1 3 2>/dev/null || true"
-else
-    say "警告: 无 fakeroot，/dev/console 由内核 DEVTMPFS_MOUNT 提供"
-fi
+# /dev/console 与 /dev/null：**不要**指望打包机上能 mknod（CI 没有 root/fakeroot，
+# 这里过去只打了个警告，结果 cpio 里 /dev/console 变成空的普通文件 → 内核把它当 PID1 的
+# stdout，/init 的所有输出都看不见，最后 `exec sh` 立刻 EOF 退出 → v0.4 上板
+# "Attempted to kill init! exitcode=0x00000000"）。改由 pack_cpio 里的
+# cpio-dev-nodes.py 直接把这两个条目写成字符设备（纯 python，不需要 root）。
+mkdir -p "$rootfs/dev"
 
 # ---------- 5) 打 cpio.gz + 生成 sys.its ----------
 #  注意 --owner 0:0：initramfs 里的文件必须是 root:root，否则在 CI/本机以普通用户
@@ -144,6 +143,9 @@ fi
 pack_cpio() {
     ( cd "$rootfs" && find . -print0 | sort -z | cpio --null -o -H newc --owner 0:0 2>/dev/null | gzip -9 ) \
         > "$out/initramfs.cpio.gz"
+    # /dev/console(c 5 1) 与 /dev/null(c 1 3) 必须是**字符设备**条目：
+    # 不是的话内核会把一个空普通文件当 PID 1 的 stdout（详见 cpio-dev-nodes.py 头注释）
+    python3 "$here/cpio-dev-nodes.py" "$out/initramfs.cpio.gz"
 }
 
 cat > "$out/sys.its" <<ITS
@@ -185,7 +187,7 @@ cat > "$out/sys.its" <<ITS
 			type = "ramdisk";
 			arch = "arm64";
 			os = "linux";
-			compression = "gzip";
+			# 不写 compression：U-Boot 会警告 deprecated，且内核 initramfs 自己认 gzip 魔数
 			hash-1 {
 				algo = "sha256";
 			};

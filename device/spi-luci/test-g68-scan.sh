@@ -95,5 +95,74 @@ took=$(( $(date +%s) - t0 ))
 ck "--budget 1 生效（${took}s 返回）" "[ \"$took\" -le 5 ]"
 ck "budget 字段=1"                  "[ \"\$(jget 'd[\"budget\"]')\" = 1 ]"
 
+# ---------------------------------------------------------------------------
+#  v0.6.4：真机实测 rootfs 里 **没有 timeout 命令**（busybox 不提供），
+#  所以 v0.6.3 的 `timeout 5 mount …` 是空操作：mount 卡在 D 状态 ⇒ images 永不返回
+#  ⇒ 页面一直 "Loading view…"。下面锁三件事：
+#    7. 脚本不再依赖 timeout 命令，自己实现 tmo_run（到点 kill，绝不 wait）
+#    8. mount 睡 60 秒也不会把 images 拖死（预算内返回 partial=true）
+#    9. 第一轮（已挂载的根目录）扫到镜像就**不再挂盘**（秒回，0 次 mount）
+# ---------------------------------------------------------------------------
+echo "== 7) 不依赖 timeout 命令：脚本自带 tmo_run（到点 kill，不 wait）"
+ck "g68-install 里没有用 timeout 命令"  "! sed 's/#.*//' \"$src\" | grep -qE 'timeout[ \\t]+[0-9\"\$]'"
+ck "installer.sh 里有 tmo_run"          "grep -q 'tmo_run()' \"$ins\""
+(
+  . "$T/installer-test.sh"
+  t0=$(date +%s)
+  tmo_run 1 "$T/tmo.out" sh -c 'echo partial-line; sleep 30'
+  rc=$?
+  took=$(( $(date +%s) - t0 ))
+  [ "$rc" = 1 ] && [ "$took" -le 5 ] && grep -q partial-line "$T/tmo.out"
+); tmo_rc=$?
+ck "tmo_run 1s 到点返回 1、≤5s、已输出的部分结果还在" "[ \"$tmo_rc\" = 0 ]"
+
+echo "== 8) mount 卡住 60s 也不拖死 images（预算内返回 partial=true）"
+mkdir -p "$T/fakedev" "$T/hangbin" "$T/emptyroot"
+: > "$T/fakedev/sda1"
+cat > "$T/hangbin/mount" <<EOF
+#!/bin/sh
+: > "$T/mount-called"
+sleep 60
+EOF
+chmod +x "$T/hangbin/mount"
+sed -e "s#/tmp/g68-#$T/tmp/g68-#g" \
+    -e "s#/usr/local/bin/g68-installer.sh#$T/installer-test.sh#g" \
+    -e "s#/mnt/media\$i#$T/mnt/media\$i#g" \
+    -e "s#for d in /dev/sd\*\[0-9\]#for d in $T/fakedev/sda1#g" \
+    -e "s#\[ -b \"\$d\" \]#[ -e \"\$d\" ]#g" \
+    -e "s#for r in /mnt/media\* /mnt /media /root /tmp#for r in $T/emptyroot#" \
+    "$T/g68-install.src" > "$T/g68-install.mt"
+chmod +x "$T/g68-install.mt"
+rm -f "$T/mount-called"
+t0=$(date +%s)
+( unset G68_IMAGE_ROOTS
+  PATH="$T/hangbin:$PATH" G68_MOUNT_TIMEOUT=2 G68_SCAN_BUDGET=4 \
+    sh "$T/g68-install.mt" images > "$T/out.json" 2>/dev/null )
+took=$(( $(date +%s) - t0 ))
+ck "mount 卡住时 images 仍在预算内返回（${took}s）" "[ \"$took\" -le 8 ]"
+ck "确实尝试过挂载（mount 被调用）"   "[ -f \"$T/mount-called\" ]"
+ck "partial=true"                    "[ \"\$(jget 'd[\"partial\"]')\" = True ]"
+
+echo "== 9) 已挂载根目录里有镜像时，一次 mount 都不做（秒回）"
+mkdir -p "$T/readyroot"
+: > "$T/readyroot/openwrt-x.img.gz"
+sed -e "s#/tmp/g68-#$T/tmp/g68-#g" \
+    -e "s#/usr/local/bin/g68-installer.sh#$T/installer-test.sh#g" \
+    -e "s#/mnt/media\$i#$T/mnt/media\$i#g" \
+    -e "s#for d in /dev/sd\*\[0-9\]#for d in $T/fakedev/sda1#g" \
+    -e "s#\[ -b \"\$d\" \]#[ -e \"\$d\" ]#g" \
+    -e "s#for r in /mnt/media\* /mnt /media /root /tmp#for r in $T/readyroot#" \
+    "$T/g68-install.src" > "$T/g68-install.ready"
+chmod +x "$T/g68-install.ready"
+rm -f "$T/mount-called"
+t0=$(date +%s)
+( unset G68_IMAGE_ROOTS
+  PATH="$T/hangbin:$PATH" G68_SCAN_BUDGET=8 \
+    sh "$T/g68-install.ready" images > "$T/out.json" 2>/dev/null )
+took=$(( $(date +%s) - t0 ))
+ck "扫到 1 个"                        "[ \"\$(jget 'd[\"count\"]')\" = 1 ]"
+ck "没调用 mount"                    "[ ! -f \"$T/mount-called\" ]"
+ck "秒回（${took}s ≤ 3s）"            "[ \"$took\" -le 3 ]"
+
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]

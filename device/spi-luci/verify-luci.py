@@ -442,6 +442,63 @@ def check_install_scan_note(entries):
     return "页面不阻塞(images 在 render 之后后台扫)" if "scanImages" in js else ""
 
 
+def check_v064(entries):
+    """v0.6.4 守卫（真机 bug：v0.6.3 点开页面还是转圈）：
+
+      1. **不许再调用 timeout 命令** —— 板子的 busybox 里没有 timeout，`timeout 5 mount …`
+         在板子上就是裸 mount；mount/blkid/find 卡进 D 状态后 images 永不返回，页面一直
+         "Loading view…"。必须用 installer.sh 里自带的 tmo_run（到点只 kill，不 wait）。
+      2. 不许再用 `wc -c < 镜像文件` 量大小 —— 那是把 GB 级镜像整份读一遍（U 盘上几十秒）。
+      3. 串口 banner 必须带版本号 + build（模板占位符要已被替换），/etc/g68-release 要有 version=。
+      4. 前端每个 rpcd 调用都要有超时（execT）、进度轮询不许叠加（pollBusy）。
+    """
+    problems = []
+    sh = entries.get("usr/sbin/g68-install", (0, b""))[1].decode("utf-8", "replace")
+    lib = entries.get("usr/local/bin/g68-installer.sh", (0, b""))[1].decode("utf-8", "replace")
+    js = entries.get(INSTALL_JS, (0, b""))[1].decode("utf-8", "replace")
+    if not sh or not lib or not js:
+        return ["rootfs 里缺 g68-install / g68-installer.sh / install.js"]
+
+    for name, txt in (("g68-install", sh), ("g68-installer.sh", lib)):
+        for i, line in enumerate(txt.splitlines(), 1):
+            body = line.split("#", 1)[0]
+            if re.search(r"(^|[^a-zA-Z_])timeout[ \t]+[0-9\"$]", body):
+                problems.append(
+                    f"/{name}:{i} 用了 timeout 命令 —— 板子 busybox 没有 timeout，超时是空操作；"
+                    f"改用 tmo_run（会挂死页面）")
+    if "tmo_run()" not in lib:
+        problems.append("/usr/local/bin/g68-installer.sh 里没有 tmo_run（自带超时实现）")
+    if "tmo_run" not in sh:
+        problems.append("/usr/sbin/g68-install 没有用 tmo_run 套超时（mount/blkid/find 会挂死）")
+    if re.search(r"wc -c <\s*\"\$f\"", sh):
+        problems.append("g68-install 还在用 `wc -c < 镜像文件` 量大小（整份读盘，U 盘上几十秒）")
+    if "--nomount" not in sh:
+        problems.append("g68-install images 缺 --nomount（测试/自检用）")
+    if "diag_text" not in sh and "diag)" not in sh:
+        problems.append("g68-install 缺 diag 自检命令")
+
+    for anchor, why in (("execT", "前端没有给 rpcd 调用套超时（rpcd 卡住 → 一直 Loading view…）"),
+                        ("pollBusy", "前端进度轮询会叠加（挂住的请求占满浏览器 6 条连接）"),
+                        ("diagBox", "页面没有诊断区（哪一步超时看不出来）")):
+        if anchor not in js:
+            problems.append(f"install.js 缺锚点 {anchor!r}：{why}")
+
+    banner = entries.get("etc/banner", (0, b""))[1].decode("utf-8", "replace")
+    if not banner:
+        problems.append("rootfs 里没有 /etc/banner")
+    else:
+        if "@VERSION@" in banner or "@BUILD@" in banner:
+            problems.append("/etc/banner 里 @VERSION@/@BUILD@ 没被替换（build-luci.sh 没跑替换？）")
+        if not re.search(r"rescue.*v\d+\.\d+", banner):
+            problems.append("/etc/banner 抬头没有版本号（v0.6.4 起要带 vX.Y.Z）")
+        if "build " not in banner:
+            problems.append("/etc/banner 抬头没有 build 短 sha")
+    rel = entries.get("etc/g68-release", (0, b""))[1].decode("utf-8", "replace")
+    if not re.search(r"^version=\S+", rel, re.M):
+        problems.append("/etc/g68-release 缺 version=（banner/网页标题都读它）")
+    return problems
+
+
 def check_root_pass(entries):
     """root 口令一致性 + 登录页「密码为空」提示锚点（v0.6.2 起默认空口令）。
 
@@ -522,7 +579,8 @@ def main():
 
     problems, notes = check_entries(entries, str(p))
     _rp, _rp_note = check_root_pass(entries)
-    problems = check_dev_nodes(ram_data) + problems + _rp + check_install_scan(entries)
+    problems = check_dev_nodes(ram_data) + problems + _rp + check_install_scan(entries) \
+        + check_v064(entries)
     if _rp_note:
         notes.append(_rp_note)
     _scan_note = check_install_scan_note(entries)

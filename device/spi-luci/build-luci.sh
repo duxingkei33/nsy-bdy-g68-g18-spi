@@ -80,11 +80,29 @@ chmod 755 "$ROOTFS/usr/sbin/g68-install"
 [ -x "$ROOTFS/usr/sbin/dnsmasq" ] || die "rootfs 里缺 dnsmasq（luci-rootfs.py 的 SEEDS 要含 dnsmasq）"
 
 # 版本标记 + 口令提示（串口 banner / 登录提示都用它）
+#   G68_VERSION：源码里的 device/spi-luci/VERSION（发版前改这个数字），环境变量可覆盖；
+#   两边都没有就退回 git tag（spi-luci-v0.6.3 → 0.6.3）。build = 短 sha。
+G68_VER=${G68_VERSION:-$(tr -d ' \t\r\n' < "$here/VERSION" 2>/dev/null || true)}
+if [ -z "${G68_VER:-}" ]; then
+    G68_VER=$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^spi-luci-//; s/^spi-//; s/^v//' || true)
+fi
+[ -n "${G68_VER:-}" ] || G68_VER=unknown
+G68_BUILD=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 {
-    echo "build=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    echo "version=$G68_VER"
+    echo "build=$G68_BUILD"
     echo "openwrt-release=${OPENWRT_RELEASE:-24.10.1}"
     echo "root-pass=$RP"
 } > "$ROOTFS/etc/g68-release"
+
+# 串口登录 banner：把版本号填进模板（files/etc/banner 里是 @VERSION@ / @BUILD@）
+if [ -f "$ROOTFS/etc/banner" ]; then
+    sed -e "s/@VERSION@/$G68_VER/g" -e "s/@BUILD@/$G68_BUILD/g" \
+        "$ROOTFS/etc/banner" > "$ROOTFS/etc/banner.tmp" \
+        && mv "$ROOTFS/etc/banner.tmp" "$ROOTFS/etc/banner"
+    chmod 644 "$ROOTFS/etc/banner"
+fi
+say "版本: v$G68_VER  build $G68_BUILD"
 printf '%s\n' "$RP" > "$ROOTFS/etc/g68-pass"
 chmod 600 "$ROOTFS/etc/g68-pass"
 

@@ -10,6 +10,28 @@ function parseJSON(s, dflt) {
 	try { return JSON.parse(s); } catch (e) { return dflt; }
 }
 
+function errText(e) {
+	return (e && e.message) ? e.message : String(e);
+}
+
+// v0.6.4：**每一次** rpcd 调用都套前端超时。
+//
+// 为什么必须这么做（真机上踩过）：rpcd 的 file.exec 默认要等 120 秒才超时（到点 SIGKILL），
+// 页面在那之前只能转圈；更要命的是挂住的 XHR 会占掉浏览器「每主机 6 条连接」的额度，
+// 攒够 6 条以后连 CSS/JS/别的 rpcd 请求都排队 → 点一下就一直 "Loading view…"。
+// 现在每个调用最多等 ms 毫秒，超时就 reject 成普通错误：页面永远画得出来，
+// 诊断区里写明是哪个命令超时，用户点「重新扫描」重试即可。
+function execT(args, ms) {
+	var limit = ms || 15000;
+	var timer = new Promise(function(resolve, reject) {
+		setTimeout(function() {
+			reject(new Error('g68-install ' + args.join(' ') + ' 超过 ' +
+				Math.round(limit / 1000) + ' 秒没返回'));
+		}, limit);
+	});
+	return Promise.race([ fs.exec(EXEC, args), timer ]);
+}
+
 // meta: { disks: [], status: {}, images: [], imgNote: '', imgScanning: false }
 return view.extend({
 	disks: [],
@@ -17,20 +39,29 @@ return view.extend({
 	status: {},
 	imgNote: null,
 	imgScanning: false,
+	pollBusy: false,
+	diagMsg: '',
 	sel: null,
 	urlInput: null,
 	imgSelect: null,
 	diskBox: null,
 	statusBox: null,
+	diagBox: null,
+	titleEl: null,
 
 	// v0.6.3：load() 里**不再** await 'images' —— 那一步要 mount U 盘 + 扫盘，
 	// U 盘文件多时几十秒，rpcd 的 file.exec 默认 120s 一到就 kill 掉进程，
 	// 于是整页空白两分钟、最后还显示"没扫到本地镜像"（v0.6.2 真机 bug）。
-	// 现在 load 只取快的（磁盘列表 + 进度），镜像扫描放到渲染之后异步做。
+	// v0.6.4：再套 8 秒上限 —— 就算板上 rpcd 卡住（比如某个 exec 挂在 D 状态），
+	// 页面也在 8 秒内画出来，不会一直 "Loading view…"。
 	load: function() {
 		return Promise.all([
-			fs.exec(EXEC, [ 'list' ]).then(function(r) { return parseJSON(r.stdout, []); }).catch(function() { return []; }),
-			fs.exec(EXEC, [ 'status' ]).then(function(r) { return parseJSON(r.stdout, {}); }).catch(function() { return {}; })
+			execT([ 'list' ], 8000)
+				.then(function(r) { return parseJSON(r.stdout, []); })
+				.catch(function() { return []; }),
+			execT([ 'status' ], 8000)
+				.then(function(r) { return parseJSON(r.stdout, {}); })
+				.catch(function() { return {}; })
 		]);
 	},
 
@@ -39,9 +70,17 @@ return view.extend({
 		this.status = (data && data[1]) || {};
 		this.sel = null;
 		this.imgScanning = false;
+		this.pollBusy = false;
+		this.diagMsg = '';
 
 		this.diskBox = E('div', {});
 		this.statusBox = E('div', {});
+		// 诊断区：把"哪一步慢/卡/失败"直接写在页面上（不用开着 F12 才看得到）
+		this.diagBox = E('div', {
+			'style': 'font-size:.9em; opacity:.85; margin:.3em 0 .8em 0; line-height:1.6; ' +
+				'white-space:pre-wrap; font-family:monospace'
+		}, '');
+		this.titleEl = E('h2', {}, '系统安装 · G68 应急系统');
 
 		this.urlInput = E('input', {
 			'type': 'text', 'class': 'cbi-input-text',
@@ -54,7 +93,7 @@ return view.extend({
 		this.imgNote = E('span', { 'style': 'margin-left:.6em; opacity:.8' }, '');
 
 		var out = E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, '系统安装 · G68 应急系统'),
+			this.titleEl,
 			E('div', { 'class': 'cbi-map-descr' },
 				'把本应急系统装到 U 盘 / NVMe / eMMC，装完 U-Boot 会按 usb → mmc0 → nvme 自动从盘上引导；' +
 				'也可以把现成的 .img（OpenWrt / iStoreOS 类）整盘写进去。'),
@@ -104,8 +143,10 @@ return view.extend({
 				'U 盘里放什么：整盘镜像文件，扩展名 `.img` 或 `.gz`（`.img.gz` 也可以；大小写都认，' +
 				'`IMG.GZ` 这类大写名也扫得到）。**默认只扫 U 盘根目录**（秒出，最多等 8 秒），' +
 				'放在子目录里的要点「深扫 3 层」。'
-				+ '\n本页会把这些分区**只读**挂到 /mnt/media*（不写 U 盘）—— 插上 U 盘后点「重新扫描镜像」即可，'
-				+ '**不用刷新整个页面**（页面不会卡住，扫描在后台做，扫到什么就立刻列出来）。'
+				+ '\n先扫**已经挂好**的目录（自己 mount 的 /mnt/0、上次扫过留下的 /mnt/mediaN）：这种是秒回、'
+				+ '完全不碰盘；一个镜像都没扫到才去只读挂 U 盘分区（/mnt/media*，每个分区最多等 5 秒）。'
+				+ '\n本页只**读**不写 U 盘 —— 插上 U 盘后点「重新扫描镜像」即可，' +
+				'**不用刷新整个页面**（页面不会卡住，扫描在后台做，扫到什么就立刻列出来）。'
 				+ '\n压缩包会边解压边写盘，不用手工解压。'
 				+ '\n**本地文件会先整份拷到内存 /tmp 再写盘**（/tmp 是内存盘，镜像太大时会提示放不下）'
 				+ '—— 所以就算你把装着镜像的那块 U 盘自己选成目标盘，也不会边读边写把自己写坏。'
@@ -116,18 +157,43 @@ return view.extend({
 			}, '把镜像写到选中磁盘…')),
 
 			E('h3', {}, '进度 / 日志'),
-			this.statusBox
+			this.statusBox,
+			this.diagBox
 		]);
 
 		this.renderDisks();
 		this.renderStatus();
+		this.readVersion();
 		poll.add(L.bind(this.pollStatus, this), 3);
 		// 先拿上次的缓存秒填下拉框，再后台重扫一遍。两步都不 await，页面立刻可用。
 		this.loadCachedImages().then(function() { return this.scanImages(false); }.bind(this));
 		return out;
 	},
 
-	// ---------- 本地镜像扫描（v0.6.3：不阻塞页面） ----------
+	// 诊断区：把「哪一步慢/超时/失败」写在页面上，省得用户开 F12
+	setDiag: function(text) {
+		if (!text || text === this.diagMsg) return;
+		this.diagMsg = text;
+		if (this.diagBox) this.diagBox.textContent = text;
+	},
+
+	// 标题上带版本号 + build（来自 /etc/g68-release），出问题时一眼知道刷的是哪一版
+	readVersion: function() {
+		var self = this;
+		Promise.race([
+			fs.read('/etc/g68-release'),
+			new Promise(function(resolve) { setTimeout(function() { resolve(''); }, 4000); })
+		]).then(function(s) {
+			var v = /(^|\n)version=([^\n]+)/.exec(s || '');
+			var b = /(^|\n)build=([^\n]+)/.exec(s || '');
+			if (self.titleEl && (v || b)) {
+				self.titleEl.textContent = '系统安装 · G68 应急系统' +
+					(v ? ' v' + v[2].trim() : '') + (b ? ' · build ' + b[2].trim() : '');
+			}
+		}).catch(function() { /* 读不到版本不影响页面 */ });
+	},
+
+	// ---------- 本地镜像扫描（v0.6.3：不阻塞页面；v0.6.4：全部带前端超时） ----------
 	setImgNote: function(text) {
 		if (this.imgNote) this.imgNote.textContent = text || '';
 	},
@@ -156,12 +222,15 @@ return view.extend({
 		if (d && d.partial) note += ' · ⚠ 扫描超时被截断，只列了已扫到的（把镜像放 U 盘根目录，或点「深扫 3 层」）';
 		if (fromCache) note += ' · 上次结果';
 		this.setImgNote(note);
+
+		if (d && d.roots && !fromCache)
+			this.setDiag('扫描根目录: ' + String(d.roots).replace(/\s+/g, ' ') + '  ·  找到 ' + items.length + ' 个');
 	},
 
 	// 上次扫描的缓存（/tmp/g68-images.json）：秒回，纯为让页面立刻有内容
 	loadCachedImages: function() {
 		var self = this;
-		return fs.exec(EXEC, [ 'images', '--cached' ]).then(function(r) {
+		return execT([ 'images', '--cached' ], 6000).then(function(r) {
 			var d = parseJSON(r.stdout, null);
 			if (d && d.items && d.items.length) self.applyImages(d, true);
 		}).catch(function() { /* 缓存拿不到不影响 */ });
@@ -175,12 +244,15 @@ return view.extend({
 		}
 		this.imgScanning = true;
 		this.setImgNote(deep ? '正在深扫（最多 3 层，8 秒预算）…' : '正在扫描 U 盘根目录…');
-		return fs.exec(EXEC, deep ? [ 'images', '--deep' ] : [ 'images' ]).then(function(r) {
+		// 后端预算 8 秒；前端最多等到 20 秒（预算 + 挂载/JSON 的余量），
+		// 超时就当失败处理，绝不把页面吊死
+		return execT(deep ? [ 'images', '--deep' ] : [ 'images' ], 20000).then(function(r) {
 			var d = parseJSON(r.stdout, null);
 			if (!d) throw new Error('g68-install images 返回的不是 JSON');
 			self.applyImages(d, false);
 		}).catch(function(e) {
-			self.setImgNote('扫描失败/超时：' + (e && e.message ? e.message : e) + ' —— 可点「重新扫描镜像」再试');
+			self.setImgNote('扫描失败/超时：' + errText(e) + ' —— 可点「重新扫描镜像」再试');
+			self.setDiag('扫描失败：' + errText(e));
 		}).then(function() {
 			self.imgScanning = false;
 		});
@@ -250,12 +322,20 @@ return view.extend({
 		}
 	},
 
+	// 每 3 秒查一次进度。**上一次没回来就跳过这一拍**：
+	// 否则 rpcd 一卡，挂住的请求会越攒越多，把浏览器每主机的 6 条连接占满。
 	pollStatus: function() {
 		var self = this;
-		return fs.exec(EXEC, [ 'status' ]).then(function(r) {
+		if (this.pollBusy) return Promise.resolve();
+		this.pollBusy = true;
+		return execT([ 'status' ], 8000).then(function(r) {
 			self.status = parseJSON(r.stdout, {});
 			self.renderStatus();
-		}).catch(function() { /* 忽略：下一轮再试 */ });
+		}).catch(function(e) {
+			self.setDiag('进度查询失败：' + errText(e) + '（页面其它功能不受影响）');
+		}).then(function() {
+			self.pollBusy = false;
+		});
 	},
 
 	handleRefresh: function() {
@@ -304,10 +384,11 @@ return view.extend({
 	startInstall: function(dev) {
 		var self = this;
 		ui.addNotification(null, E('p', {}, '已开始安装 /dev/' + dev + '，进度看下面'), 'info');
-		return fs.exec(EXEC, [ 'install', dev, '--bg' ]).then(function() {
+		return execT([ 'install', dev, '--bg' ], 15000).then(function() {
 			return self.pollStatus();
 		}).catch(function(e) {
-			ui.addNotification(null, E('p', {}, '启动安装失败: ' + (e && e.message ? e.message : e)), 'error');
+			ui.addNotification(null, E('p', {}, '启动安装失败: ' + errText(e)), 'error');
+			self.setDiag('启动安装失败：' + errText(e));
 		});
 	},
 
@@ -348,10 +429,11 @@ return view.extend({
 	startImage: function(src, dev) {
 		var self = this;
 		ui.addNotification(null, E('p', {}, '已开始写镜像到 /dev/' + dev), 'info');
-		return fs.exec(EXEC, [ 'image', src, dev, '--bg' ]).then(function() {
+		return execT([ 'image', src, dev, '--bg' ], 15000).then(function() {
 			return self.pollStatus();
 		}).catch(function(e) {
-			ui.addNotification(null, E('p', {}, '启动写镜像失败: ' + (e && e.message ? e.message : e)), 'error');
+			ui.addNotification(null, E('p', {}, '启动写镜像失败: ' + errText(e)), 'error');
+			self.setDiag('启动写镜像失败：' + errText(e));
 		});
 	},
 
@@ -366,7 +448,7 @@ return view.extend({
 					'click': ui.createHandlerFn(this, function() {
 						ui.hideModal();
 						return fs.exec('/sbin/reboot', []).catch(function(e) {
-							ui.addNotification(null, E('p', {}, '重启失败: ' + (e && e.message ? e.message : e)), 'error');
+							ui.addNotification(null, E('p', {}, '重启失败: ' + errText(e)), 'error');
 						});
 					})
 				}, '确认重启')

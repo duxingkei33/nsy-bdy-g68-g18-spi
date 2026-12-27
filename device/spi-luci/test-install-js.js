@@ -49,6 +49,12 @@ function makeEnv(behaviour) {
 			if (h === 'hang') return new Promise(function() {});
 			if (h === 'reject') return Promise.reject(new Error('TimeoutError'));
 			return Promise.resolve({ stdout: JSON.stringify(h), stderr: '', code: 0 });
+		},
+		// /etc/g68-release（标题上的版本号）
+		read: function(path) {
+			if (path === '/etc/g68-release')
+				return Promise.resolve('version=0.6.4\nbuild=deadbee\nopenwrt-release=24.10.1\nroot-pass=\n');
+			return Promise.reject(new Error('NotFoundError'));
 		}
 	};
 	const ui = {
@@ -208,6 +214,72 @@ function flush(n) {
 		await flush(4);
 		await env.v.scanImages(true);
 		ck('发出了 images --deep', env.calls.some(function(c) { return /images --deep/.test(c); }));
+	}
+
+	console.log('== 8) 标题带版本号 + build（/etc/g68-release）');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(4);
+		ck('标题显示 v0.6.4', env.v.titleEl.textContent.indexOf('v0.6.4') >= 0);
+		ck('标题显示 build deadbee', env.v.titleEl.textContent.indexOf('deadbee') >= 0);
+	}
+
+	console.log('== 9) rpcd 卡住（exec 永不返回）→ load() 也会超时降级，页面画得出来');
+	{
+		const env = makeEnv(function(cmd, args) {
+			return 'hang';                      // list / status 全部卡住
+		});
+		const t0 = Date.now();
+		const data = await env.v.load();
+		const dt = Date.now() - t0;
+		ck('load() 在 10 秒内 resolve（' + Math.round(dt / 1000) + 's）', dt <= 10000);
+		ck('降级成空磁盘列表 + 空进度', Array.isArray(data[0]) && data[0].length === 0 &&
+			typeof data[1] === 'object');
+		const node = env.v.render(data);
+		ck('页面照样渲染（不卡在 Loading view…）', !!node && node.children.length > 0);
+	}
+
+	console.log('== 10) 进度轮询不叠加（上一次没回来就跳过这一拍）');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'status') return 'hang';
+			if (args[0] === 'images') return CACHE_EMPTY;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		env.calls.length = 0;
+		env.v.pollStatus();
+		env.v.pollStatus();
+		env.v.pollStatus();
+		await flush(4);
+		const n = env.calls.filter(function(c) { return / status$/.test(c); }).length;
+		ck('3 次轮询只发出 1 个 status（否则会占满浏览器 6 条连接）', n === 1);
+		ck('pollBusy 置位中（等它自己复位）', env.v.pollBusy === true);
+	}
+
+	console.log('== 11) 诊断区：把"扫了哪些根目录/找到几个"写在页面上');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images' && args[1] === '--cached') return CACHE_EMPTY;
+			if (args[0] === 'images') return IMAGES;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(6);
+		ck('诊断区有扫描根目录', env.v.diagMsg.indexOf('/mnt/media0') >= 0);
+		ck('诊断区有找到数量', env.v.diagMsg.indexOf('找到 2 个') >= 0);
 	}
 
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');

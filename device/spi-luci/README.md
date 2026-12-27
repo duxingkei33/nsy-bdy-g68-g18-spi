@@ -23,6 +23,35 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 逻辑与脚本测试通过，**未真机点过** |
 | NVMe / PCIe 目标盘 | ❌ 未测 |
 
+### 2026-12-27 v0.6.4：抬头带版本 + 页面还是转圈（三个真 bug，已修）
+
+真机反馈：切到「系统安装」还是转圈 `Loading view…`，而且 U 盘明明已经挂在 `/mnt/0` 里、gz 镜像就在那。
+
+拆 v0.6.3 的 ITB 逐条核出来的三个原因（都是硬错，不是"扫得慢"）：
+
+1. **`timeout` 命令在板子上不存在** —— rootfs 里 `bin/ sbin/ usr/bin/ usr/sbin/` 没有 `timeout`
+   （busybox 1.36.1 没编它）。v0.6.3 写的 `timeout 5 mount …` 在板上就是裸 `mount`，
+   那个"5 秒超时"是空操作；mount/blkid/find 卡进 D 状态 ⇒ `images` 永不返回 ⇒ 一直转圈。
+2. **挂住的 rpcd 调用没人收** —— rpcd `file.exec` 默认等 120 秒，前端 `fs.exec` 无超时；
+   挂住的 XHR 会占满浏览器每主机 6 条连接，之后连 CSS/JS/别的 rpcd 请求都排队 → 整页卡在
+   `Loading view…`。
+3. **量大小用 `wc -c < 镜像文件`** —— 那是把 1~2GB 整份读一遍，U 盘上几十秒；而且每开一次页面
+   都无条件遍历 `/dev/sd*` 重新 mount（即使镜像已经挂在 `/mnt/0`），还会把 eMMC/NVMe 也挂上。
+
+修法：
+- `installer.sh` 里自带 `tmo_run`（到点只 kill **不 wait**；子进程 stdout 一律重定向到文件，
+  免得卡住的孤儿进程攥着 rpcd 的 stdout 管道）→ mount 超时才是真的超时；`blkid` 也套 2s 超时；
+- `images` 改成**两轮**：先扫**已经挂好**的根目录（`/mnt/0`、`/mnt/mediaN`）——0 挂载开销、秒回；
+  一个都没扫到才只读挂 U 盘分区（只挂 `sd*`，不动 eMMC/NVMe），每个分区 5s 超时，超时算 `partial`；
+  大小改用 `ls -ln`；新增 `--nomount` 与 `g68-install diag` 一键自检；
+- 前端：**每次** rpcd 调用都套超时（`load` 8s / 扫描 20s / 进度 8s），进度轮询上一次没回来就跳过这一拍，
+  页面上有诊断区（扫了哪些根目录、找到几个、哪个命令超时），标题带 `v0.6.4 · build xxxxxxx`；
+- 串口 banner 抬头加版本号 + build（`device/spi-luci/VERSION` → `/etc/g68-release` 的 `version=`）；
+- 回归测试 `test-g68-scan.sh` **29** 项（含"mount 睡 60s 也不拖死 images""已挂载目录有镜像时 0 次 mount"）
+  + `test-install-js.js` **29** 项（含"rpcd 全卡住 8 秒内降级渲染""轮询不叠加"）全过；
+  `verify-luci.py` 新增守卫：再出现 `timeout N` 调用、`wc -c < 镜像`、banner 缺版本、缺 `execT/pollBusy/diagBox`
+  一律 REJECTED（拿 v0.6.3 的 ITB 实测被拦下来）。
+
 ### 2026-12-27 v0.6.3：页面卡死 = 扫盘阻塞 + rpcd 120 秒超时（已修）
 
 - 现象：切到「系统安装」页就卡住，U 盘一直闪，等很久也列不出镜像。
@@ -33,6 +62,7 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
   **只扫挂载点根目录**（`-maxdepth 1`）+ **8 秒预算**，超时返回已扫到的（`partial:true`）；
   `mount` 也套 5 秒超时；结果有缓存，页面秒开先显示上次的；新增「重新扫描镜像」「深扫 3 层」按钮。
   回归测试 `test-g68-scan.sh`(20) + `test-install-js.js`(20) 全过，`verify-luci.py` 会拦回退。
+  ⚠ 注意：这里说的"mount 套 5 秒超时"在 v0.6.3 是**假的**（板子没有 `timeout` 命令），v0.6.4 才真生效。
 
 ### 2026-12-26 真机验证记录（用户实测）
 1. 取 Release 里的 `SPI-full-luci-v0.6-g68-32MiB.img.gz` → 解压得 32 MiB `.img`；

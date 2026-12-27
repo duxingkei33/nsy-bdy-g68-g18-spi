@@ -1,5 +1,43 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-27 · v0.6.4：抬头带版本号 + 「点开系统安装页还是转圈」的三个真 bug
+
+真机反馈（v0.6.3 上板）：页面还是转圈 `Loading view…`；而且 U 盘镜像早就挂在 `/mnt/0` 了，理应秒开。
+
+**拆 v0.6.3 的 ITB 逐条核出来的原因（都是硬错）：**
+
+| # | 问题 | 后果 |
+|---|---|---|
+| 1 | rootfs 里**没有 `timeout` 命令**（busybox 1.36.1 没编；`bin/ sbin/ usr/bin/ usr/sbin/` 逐个查过） | `timeout 5 mount …` 在板上就是裸 `mount`，那个"5 秒超时"是空操作 → mount/blkid/find 卡在 D 状态 ⇒ `images` 永不返回 |
+| 2 | 前端 `fs.exec` 无超时、rpcd `file.exec` 默认 120 秒 | 挂住的 XHR 占满浏览器每主机 6 条连接 → 连 CSS/JS/别的 rpcd 请求一起排队 ⇒ 整页卡在 `Loading view…` |
+| 3 | 量大小用 `wc -c < 镜像文件`；每开一次页面都无条件重挂 `/dev/sd*`（还含 mmcblk/nvme） | 1~2GB 整份读一遍（U 盘几十秒）；镜像已挂在 `/mnt/0` 也照样重新挂一遍 |
+
+**修法：**
+
+- `device/spi-common/installer.sh`：新增 `tmo_run <秒> <输出文件> <命令…>`（busybox 没 `timeout`，
+  只能自己实现）——到点只 kill **绝不 wait**（D 状态进程 kill 不掉，wait 会把主进程一起卡死），
+  子进程 stdout/stderr 一律重定向到文件（别让孤儿进程攥着 rpcd 的 stdout 管道）；
+  `blkid_type` 给 blkid 套 2s 超时（坏盘上 blkid 能卡住 `list` 本身）。
+- `g68-install`：
+  - `mount_ro` 走 `tmo_run`（真 5 秒超时）；`mount_media` **只挂 `sd*`**，不再碰 eMMC/NVMe；
+  - `images` 改**两轮**：① 只扫**已经挂好**的根目录（`/mnt/0`、`/mnt/mediaN`、block-mount 挂的）
+    → 0 挂载开销、秒回；② 一个都没扫到才挂 U 盘分区再扫（每分区 5s 超时，挂载失败/超时算 `partial`）；
+  - 大小改用 `ls -ln`（不读文件内容）；新增 `--nomount`；
+  - 新增 `g68-install diag` 一键自检（块设备/挂载点/各根目录条目数/`list`·`status` 耗时，全部带超时）；
+  - 写盘前 umount 所有外接挂载（`/mnt/media*` + 用户自己挂的 `/mnt/0` 之类）。
+- `install.js`：**每次** rpcd 调用都套前端超时 `execT`（`load` 8s / 扫描 20s / 进度 8s / 写盘 15s）；
+  `pollStatus` 上一次没回来就跳过这一拍（`pollBusy`）；新增页面诊断区（扫了哪些根目录、找到几个、
+  哪个命令超时）；标题显示 `v0.6.4 · build xxxxxxx`（读 `/etc/g68-release`，ACL 已加 read）。
+- **抬头版本号**：`device/spi-luci/VERSION`（0.6.4）→ `build-luci.sh` 写 `/etc/g68-release` 的 `version=`
+  并把 `files/etc/banner` 里的 `@VERSION@/@BUILD@` 替换成 `v0.6.4 / 短 sha`；
+  串口 banner 第一行变成 `NSY G68-PLUS SPI rescue (OpenWrt + LuCI) v0.6.4  build b3faae1`。
+- 测试：`test-g68-scan.sh` 20 → **29** 项（新增 tmo_run 语义 / mount 睡 60s 不拖死 images /
+  已挂载目录有镜像时 0 次 mount）；`test-install-js.js` 20 → **29** 项（标题版本号 / rpcd 全卡住 8s 内
+  降级渲染 / 轮询不叠加 / 诊断区）。
+- 守卫：`verify-luci.py` 新增 `check_v064()` —— 再出现 `timeout N` 调用、`wc -c < 镜像`、
+  banner 占位符没替换/没版本号、`g68-release` 没 `version=`、install.js 缺 `execT/pollBusy/diagBox`
+  一律 REJECTED（**拿 v0.6.3 的 ITB 实测被拦下 12 条**）。
+
 ## 2026-12-27 · v0.6.3：修「点开系统安装页就卡死」—— 页面不再等扫盘
 
 真机反馈：切到「系统安装」那一页就卡住，U 盘一直闪（在扫盘），等很久也扫不到 U 盘里的镜像。

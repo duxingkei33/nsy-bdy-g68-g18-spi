@@ -29,6 +29,49 @@ LOG=/tmp/g68-installer.log
 log() { echo "$(date '+%H:%M:%S' 2>/dev/null) $*" >> "$LOG"; }
 
 # ---------------------------------------------------------------------------
+#  带超时的子命令（busybox 里**没有 timeout 命令**，别用 timeout）
+#
+#  为什么非得自己实现：rootfs 里实测 `command -v timeout` 是空的 —— v0.6.3 写的
+#  `timeout 5 mount …` 在板上就是裸 `mount …`。U 盘/坏盘上 mount 或 blkid 卡进 D 状态
+#  时脚本再也走不下去（rpcd file.exec 只能等 120 秒再 SIGKILL），网页那边看到的就是
+#  「一直转圈 / Loading view…」。
+#
+#  三条规矩（都是踩过的坑，别改）：
+#    · 子进程 stdout/stderr **一律重定向到文件或 /dev/null** —— 不能让卡住的孤儿进程
+#      攥着 rpcd 的 stdout 管道，那样脚本就算退出了 rpcd 也读不到 EOF，一样卡死；
+#    · 到点只 kill，**绝不 wait**（D 状态的进程 kill 不掉，wait 会把主进程一起卡死）；
+#    · 返回 0 = 正常结束且退出码 0；1 = 超时或失败（输出文件里是已经拿到的部分结果）。
+# ---------------------------------------------------------------------------
+tmo_run() {   # tmo_run <超时秒> <输出文件> <命令...>
+    _tt="$1"; _to="$2"; shift 2
+    "$@" </dev/null >"$_to" 2>/dev/null &
+    _tp=$!
+    _ts=$(date +%s 2>/dev/null || echo 0)
+    while kill -0 "$_tp" 2>/dev/null; do
+        if [ $(( $(date +%s 2>/dev/null || echo 0) - _ts )) -ge "$_tt" ]; then
+            kill "$_tp" 2>/dev/null
+            sleep 0.2 2>/dev/null || true
+            kill -9 "$_tp" 2>/dev/null
+            return 1
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    wait "$_tp" 2>/dev/null
+    _trc=$?
+    [ "$_trc" = 0 ] || return 1
+    return 0
+}
+
+# blkid 也要设超时：坏盘/半挂的 U 盘上 blkid 读块设备会卡住，`list` 跟着卡 → 页面转圈
+blkid_type() {   # blkid_type <设备> → 文件系统类型（超时/读不出返回空）
+    _bo=/tmp/g68-blkid.$$
+    if tmo_run "${G68_BLKID_TIMEOUT:-2}" "$_bo" blkid "$1"; then
+        sed -n 's/.*TYPE="\([^"]*\)".*/\1/p' "$_bo" 2>/dev/null | head -1
+    fi
+    rm -f "$_bo"
+}
+
+# ---------------------------------------------------------------------------
 #  块设备枚举（只认 sd* / nvme*n* / mmcblk*）
 # ---------------------------------------------------------------------------
 disk_desc() {
@@ -45,7 +88,7 @@ disk_desc() {
         pn=${p##*/}
         psz=$(cat "$p/size" 2>/dev/null || echo 0)
         pgb=$(awk -v s="$psz" 'BEGIN { if (s/2048 >= 1024) printf "%.0fG", s/2097152; else printf "%.0fM", s/2048 }')
-        pfst=$(blkid "/dev/$pn" 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')
+        pfst=$(blkid_type "/dev/$pn")
         parts="$parts ${pn}(${pgb},${pfst:-未知})"
     done
     if [ "$np" = 0 ]; then tbl="空盘/无分区表"; else tbl="$np 个分区:$parts"; fi

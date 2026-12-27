@@ -520,6 +520,52 @@ def check_v064(entries):
     return problems
 
 
+def check_v067(entries):
+    """v0.6.7 守卫：烧完镜像自动提示「盘尾还有 N GiB 未分配」+ 一键扩容 / 新建 Docker 分区。
+
+    真机（v0.6.6）：页面把 immortalwrt 的 sysupgrade 镜像 dd 到 NVMe 后，最后分区 rootfs_data
+    只有 2 GiB，盘尾 235 GiB 空着；rescue 里**连 resize2fs 都没有**（只有 e2fsprogs 的 e2fsck/mkfs），
+    用户只能自己 e2fsck + mkfs 折腾。锁四件事：
+
+      1. rootfs 里必须有 /usr/sbin/resize2fs（来自单独的 resize2fs 包）
+      2. g68-install 有 space / grow 两条命令 + sysfs 取数（不读盘）
+      3. grow 只用 sfdisk -N + e2fsck -p + resize2fs；必须有回读校验 / 在用就拒 / GPT 保留扇区按块大小算
+         （v0.6.7 只做「扩最后一个分区」；Docker 之类的新分区让用户进系统后自己划）
+      4. install.js 有入口（detectSpace / renderSpace / handleGrow / 'grow' / spaceBox）
+    """
+    problems = []
+    sh = entries.get("usr/sbin/g68-install", (0, b""))[1].decode("utf-8", "replace")
+    js = entries.get(INSTALL_JS, (0, b""))[1].decode("utf-8", "replace")
+    if not sh or not js:
+        return ["rootfs 里缺 g68-install / install.js"]
+
+    if "usr/sbin/resize2fs" not in entries:
+        problems.append("rootfs 里没有 /usr/sbin/resize2fs —— luci-rootfs.py 的 SEEDS 要加 \"resize2fs\""
+                        "（e2fsprogs 包里没有它；缺了「一键扩容」必失败）")
+    for anchor, why in (
+        ("space_json", "g68-install 缺 space 命令（页面靠它检测未分配空间）"),
+        ("run_grow", "g68-install 缺 grow 命令（扩到最大 / 新建 Docker 分区）"),
+        ("G68_SYSFS", "g68-install 的 space/grow 要从 sysfs 取分区表（G68_SYSFS 前缀给测试用）"),
+        ("size=+", "grow 没有用 sfdisk -N 的 size=+ 把最后一个分区扩到最大"),
+        ("dev_in_use", "grow 没有「分区在用就拒绝」的检查（挂载着 resize2fs 会撞 EINVAL，且 BLKRRPART 必失败）"),
+        ("内核未重读分区表", "grow 缺少回读校验（sfdisk 2.40 整表重读失败也返回 0 → 假成功）"),
+        ("gpt_rsv", "GPT 盘尾保留扇区没按逻辑块大小算（硬编码 33 在 4K 盘上会错）"),
+        ("e2fsck -p", "grow 扩分区前没有 e2fsck -p"),
+        ("resize2fs", "grow 没有调 resize2fs（分区变大但文件系统没跟上）"),
+    ):
+        if anchor not in sh:
+            problems.append(f"g68-install 缺锚点 {anchor!r}：{why}")
+    for anchor, why in (
+        ("spaceBox", "安装页没有「未分配空间」那一块"),
+        ("detectSpace", "页面没有自动检测未分配空间（space）"),
+        ("handleGrow", "页面没有扩容入口（把最后一个分区扩到最大）"),
+        ("'grow'", "页面没有调用 g68-install grow"),
+    ):
+        if anchor not in js:
+            problems.append(f"install.js 缺锚点 {anchor!r}：{why}")
+    return problems
+
+
 def check_root_pass(entries):
     """root 口令一致性 + 登录页「密码为空」提示锚点（v0.6.2 起默认空口令）。
 
@@ -601,7 +647,7 @@ def main():
     problems, notes = check_entries(entries, str(p))
     _rp, _rp_note = check_root_pass(entries)
     problems = check_dev_nodes(ram_data) + problems + _rp + check_install_scan(entries) \
-        + check_v064(entries)
+        + check_v064(entries) + check_v067(entries)
     if _rp_note:
         notes.append(_rp_note)
     _scan_note = check_install_scan_note(entries)

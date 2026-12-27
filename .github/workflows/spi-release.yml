@@ -63,6 +63,82 @@ jobs:
         run: bash device/spi-common/preflight.sh
 
   # ==========================================================================
+  #  job 0.5：grow 真盘路径（v0.6.7）—— loop device 上真跑 sfdisk -N / 回读 / e2fsck / resize2fs
+  #   桩测试覆盖不到两件事：内核到底有没有重读分区表、分区被挂载时会不会被拒。
+  #   Ubuntu runner 的 util-linux 与板子上的 sfdisk 2.40 同走整表 BLKRRPART，能覆到真风险。
+  # ==========================================================================
+  growtest:
+    name: grow 真盘路径（loop device）
+    needs: preflight
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: loop device 真跑（sfdisk -N → 回读 → e2fsck → resize2fs）
+        run: |
+          set -euo pipefail
+          T=$(mktemp -d)
+          truncate -s 4G "$T/disk.img"
+          DEV=$(sudo losetup --find --show --partscan "$T/disk.img")
+          echo "loop device: $DEV"
+          # MBR：p1 100M / p2 500M，盘尾留空（模拟「镜像只用掉小半个盘」）
+          printf 'label: dos\n,100M,L\n,500M,L\n' | sudo sfdisk --force "$DEV" >/dev/null
+          sudo partprobe "$DEV" || true
+          sleep 1
+          sudo mkfs.ext4 -q -F -L rootfs_data "${DEV}p2"
+          sudo install -D -m 755 device/spi-common/installer.sh /usr/local/bin/g68-installer.sh
+          sudo install -D -m 755 device/spi-luci/files/usr/sbin/g68-install /usr/local/bin/g68-install
+          DISK=$(basename "$DEV")
+          GI() { sudo sh /usr/local/bin/g68-install "$@"; }
+
+          echo "--- 1) space"
+          GI space "$DISK" > "$T/space.json"; cat "$T/space.json"
+          python3 - "$T/space.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          assert d["status"] == "ok", d
+          assert d["last_part"].endswith("p2"), d
+          assert d["growable"] is True, d
+          assert d["free_mb"] > 3000, d
+          print("OK space: free_mb=%s last=%s" % (d["free_mb"], d["last_part"]))
+          PY
+
+          echo "--- 2) 挂载着 p2 时必须被拒（脚本不主动 umount 别人的分区）"
+          sudo mkdir -p "$T/mnt"; sudo mount "${DEV}p2" "$T/mnt"
+          set +e; GI grow "$DISK"; rc=$?; set -e
+          sudo umount "$T/mnt"
+          if [ "$rc" != 2 ]; then echo "::error::挂载时 grow 应 FAIL(rc=2)，实际 rc=$rc"; cat /tmp/g68-install.log; exit 1; fi
+          grep -q '正在使用' /tmp/g68-install.log
+          echo "OK: 挂载时被拒（rc=2）"
+
+          echo "--- 3) 真扩：sfdisk -N → 回读 sysfs → e2fsck → resize2fs"
+          before=$(cat "/sys/class/block/${DISK}p2/size")
+          GI grow "$DISK"
+          after=$(cat "/sys/class/block/${DISK}p2/size")
+          total=$(cat "/sys/class/block/${DISK}/size")
+          echo "p2: $before → $after 扇区（整盘 $total）"
+          if [ "$after" -le "$before" ]; then echo "::error::p2 没变大"; cat /tmp/g68-install.log; exit 1; fi
+          if [ "$after" != "$(( total - 2048 ))" ]; then echo "::error::p2 没扩到盘尾（GPT 之外的 MBR 应正好到 total-2048）"; exit 1; fi
+          FSINFO=$(sudo dumpe2fs -h "${DEV}p2" 2>/dev/null | awk -F': *' '/^Block count/{c=$2} /^Block size/{b=$2} END{print c*b}')
+          PARTBYTES=$(( after * 512 ))
+          echo "fs_bytes=$FSINFO part_bytes=$PARTBYTES"
+          if [ "$FSINFO" -le "$PARTBYTES" ] && [ "$FSINFO" -ge "$(( PARTBYTES * 95 / 100 ))" ]; then
+            echo "OK: 文件系统跟着分区一起变大了（resize2fs 真生效）"
+          else
+            echo "::error::文件系统大小和分区不匹配（$FSINFO vs $PARTBYTES）"; cat /tmp/g68-install.log; exit 1
+          fi
+
+          echo "--- 4) 幂等：再跑一次 → noop 成功、表不变"
+          GI grow "$DISK"
+          after2=$(cat "/sys/class/block/${DISK}p2/size")
+          if [ "$after2" != "$after" ]; then echo "::error::重复跑把分区表改了"; exit 1; fi
+          grep -q '已经是最大' /tmp/g68-install.log
+          echo "OK: 幂等"
+
+          sudo losetup -d "$DEV"
+          echo "growtest PASS"
+
+  # ==========================================================================
   #  job 1：U-Boot 编译 → 32MiB SPI.img（0x8000 SPL + 0x60000 FIT）
   # ==========================================================================
   uboot:
@@ -339,7 +415,7 @@ jobs:
   # ==========================================================================
   pack-luci:
     name: merge SPI-full-luci.img (OpenWrt+LuCI)
-    needs: [preflight, uboot, luci]
+    needs: [preflight, uboot, luci, growtest]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

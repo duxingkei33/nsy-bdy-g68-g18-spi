@@ -37,10 +37,35 @@ function El(tag, attrs, children) {
 	return el;
 }
 const E = function(tag, attrs, children) { return El(tag, attrs, children); };
+
+// 把节点树（或数组/字符串）里的文字拼起来
+function collect(n) {
+	if (n == null) return '';
+	if (typeof n === 'string') return n;
+	if (Array.isArray(n)) return n.map(collect).join('');
+	let out = n.textContent || '';
+	(n.children || []).forEach(function(c) { out += collect(c); });
+	return out;
+}
+
+// 在节点树里按按钮文字找按钮（返回 {attrs} 的节点，或 null）
+function findButton(n, text) {
+	if (n == null) return null;
+	if (Array.isArray(n)) {
+		for (const c of n) { const r = findButton(c, text); if (r) return r; }
+		return null;
+	}
+	if (typeof n === 'string') return null;
+	if (n.tag === 'button' && collect(n).indexOf(text) >= 0) return n;
+	for (const c of (n.children || [])) { const r = findButton(c, text); if (r) return r; }
+	return null;
+}
 const L = { bind: function(fn, self) { return fn.bind(self); } };
 
 function makeEnv(behaviour, srcOverride) {
 	const calls = [];
+	const notes = [];          // addNotification 的内容（v0.6.7 起用来断言提示语）
+	const mref = { modal: null, count: 0 };
 	const fsStub = {
 		exec: function(cmd, args) {
 			const key = [cmd].concat(args || []).join(' ');
@@ -58,8 +83,8 @@ function makeEnv(behaviour, srcOverride) {
 		}
 	};
 	const ui = {
-		addNotification: function() { return Promise.resolve(); },
-		showModal: function() { return Promise.resolve(); },
+		addNotification: function(a, b) { notes.push(collect(b)); return Promise.resolve(); },
+		showModal: function(t, c) { mref.modal = { title: t, content: c }; mref.count++; return Promise.resolve(); },
 		hideModal: function() {},
 		createHandlerFn: function(ctx, fn) {
 			// 与 LuCI 一致：字符串取方法名，回调里 this === view 实例
@@ -77,7 +102,7 @@ function makeEnv(behaviour, srcOverride) {
 	};
 	const wrapped = new Function('view', 'fs', 'ui', 'poll', 'E', 'L', srcOverride || src);
 	const v = wrapped(view, fsStub, ui, poll, E, L);
-	return { v: v, calls: calls, poll: poll };
+	return { v: v, calls: calls, poll: poll, notes: notes, modal: mref };
 }
 
 const DISKS = [ { dev: 'sda', model: 'DataTraveler', size_gib: 1.9, desc: 'x', parts: [] } ];
@@ -380,6 +405,184 @@ function flush(n) {
 		env.v.render(data);
 		await flush(4);
 		ck('build 一致时不误报旧缓存', env.v.diagMsg.indexOf('旧缓存') < 0);
+	}
+
+	console.log('== 16) 未分配空间：开页面自动探测 + 只给一个「全部并入」入口（不再有 Docker 输入框）');
+	{
+		const BIG = [ { dev: 'nvme0n1', model: 'SK hynix BC501', size_gib: 238.5, desc: 'x',
+			parts: [ { name: 'nvme0n1p1', size: '16M' }, { name: 'nvme0n1p3', size: '2G' } ] } ];
+		const SPACE = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_in_use: '', growable: true, parts: [] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		ck('render 之后就自动探测了（space nvme0n1）', env.calls.some(function(c) { return / space nvme0n1$/.test(c); }));
+		ck('没选盘时也提示「还有 … 未分配」', collect(env.v.spaceBox).indexOf('未分配') >= 0);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const txt = collect(env.v.spaceBox);
+		ck('选中后显示最后分区 + 大小', txt.indexOf('nvme0n1p3') >= 0 && txt.indexOf('2048') >= 0);
+		ck('有「全部并入 nvme0n1p3」按钮', !!findButton(env.v.spaceBox, '全部并入'));
+		ck('没有 Docker 分区输入框（v0.6.7 简化：只扩最后分区）', !env.v.dockerInput && txt.indexOf('GiB 全部并入') >= 0);
+		ck('提示里写明「分区在用会被拒绝」', txt.indexOf('unmount') >= 0);
+	}
+
+	console.log('== 17) 点「全部并入」→ 确认弹窗 → grow <盘> --bg（不再带 mode/大小）');
+	{
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const SPACE = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_in_use: '', growable: true, parts: [] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const btn = findButton(env.v.spaceBox, '全部并入');
+		await btn.attrs.click();
+		await flush(4);
+		ck('弹出了确认窗（标题带扩容）', env.modal.modal && env.modal.modal.title.indexOf('扩容') >= 0);
+		ck('弹窗里写了 sfdisk / e2fsck / resize2fs', collect(env.modal.modal.content).indexOf('resize2fs') >= 0);
+		ck('确认前没发 grow', !env.calls.some(function(c) { return / grow /.test(c); }));
+		const ok = findButton(env.modal.modal.content, '确认扩容');
+		await ok.attrs.click();
+		await flush(6);
+		ck('确认后发了 `grow nvme0n1 --bg`（没有多余参数）',
+			env.calls.some(function(c) { return /grow nvme0n1 --bg$/.test(c); }));
+	}
+
+	console.log('== 18) 不可扩（f2fs / 分区在用）→ 只说明原因，不发 grow');
+	{
+		const BIG = [ { dev: 'sda', model: 'x', size_gib: 8, desc: 'x', parts: [] } ];
+		const SPACE = { status: 'ok', disk: 'sda', table: 'dos', total_mb: 8192, free_mb: 4096,
+			free_sectors: 8388608, last_num: 1, last_part: 'sda1', last_fs: 'f2fs',
+			last_size_mb: 4096, last_in_use: '', growable: false, parts: [] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'sda';
+		env.v.renderSpace();
+		ck('页面写了只支持 ext2/3/4', collect(env.v.spaceBox).indexOf('ext2/3/4') >= 0);
+		ck('没有「全部并入」按钮', !findButton(env.v.spaceBox, '全部并入'));
+		const before = env.modal.count;
+		await env.v.handleGrow();
+		ck('handleGrow 直接拒绝（不弹窗）', env.modal.count === before);
+		ck('没发 grow', !env.calls.some(function(c) { return / grow /.test(c); }));
+	}
+	{
+		// 分区在用：growable=false 且页面写明「正在使用 + unmount」
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const SPACE = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_in_use: '挂载在 /mnt/0', growable: false, parts: [] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const txt = collect(env.v.spaceBox);
+		ck('写明分区在用（挂载点）', txt.indexOf('正在使用') >= 0 && txt.indexOf('/mnt/0') >= 0);
+		ck('提示先 unmount', txt.indexOf('unmount') >= 0);
+		ck('按钮不出现', !findButton(env.v.spaceBox, '全部并入'));
+	}
+
+	console.log('== 19) 写镜像跑完 → **自动**把最后一个分区扩到最大（用户：默认就扩开）');
+	{
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const SPACE_FREE = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_in_use: '', growable: true, parts: [] };
+		const SPACE_DONE = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 0, free_sectors: 0, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 243200, last_in_use: '', growable: false, parts: [] };
+		let phase = 'running', grown = false;
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return grown ? SPACE_DONE : SPACE_FREE;
+			if (args[0] === 'status') return phase === 'running'
+				? { running: true, exit: '0', percent: 100, progress: '1/1 write-image', log_tail: '' }
+				: { running: false, exit: '0', percent: 100, progress: '1/1 done', log_tail: '' };
+			if (args[0] === 'grow') { grown = true; return { started: true, pid: 7 }; }
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		env.v.sel = 'nvme0n1';
+		await flush(8);
+		env.v.lastOp = 'image';            // 模拟「刚点完写镜像」
+		await env.v.pollStatus();          // running=true
+		phase = 'done';
+		await env.v.pollStatus();          // 写完了
+		await flush(12);
+		ck('写完后自动发了 grow nvme0n1 --bg',
+			env.calls.some(function(c) { return /grow nvme0n1 --bg$/.test(c); }));
+		ck('提示里说明「正在自动扩到最大」', env.notes.join('|').indexOf('自动') >= 0);
+		// 扩容跑完 → 再 poll 一次（running true→false）
+		phase = 'running';
+		await env.v.pollStatus();
+		phase = 'done';
+		await env.v.pollStatus();
+		await flush(10);
+		ck('扩容跑完给出完成提示（剩余 0 GiB）', env.notes.join('|').indexOf('分区扩容完成') >= 0);
+	}
+
+	console.log('== 20) 不用自动扩的场合：普通「安装本应急系统」跑完只提示可扩，不擅自改分区表');
+	{
+		const BIG = [ { dev: 'sda', model: 'x', size_gib: 16, desc: 'x', parts: [] } ];
+		const SPACE = { status: 'ok', disk: 'sda', table: 'dos', total_mb: 16384,
+			free_mb: 8192, free_sectors: 16777216, last_num: 2, last_part: 'sda2',
+			last_fs: 'ext4', last_size_mb: 8192, last_in_use: '', growable: true, parts: [] };
+		let phase = 'running';
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE;
+			if (args[0] === 'status') return phase === 'running'
+				? { running: true, exit: '0', percent: 50, progress: '3/6 copy-rootfs', log_tail: '' }
+				: { running: false, exit: '0', percent: 100, progress: '6/6 done', log_tail: '' };
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		env.v.sel = 'sda';
+		await flush(8);
+		env.v.lastOp = 'install';
+		await env.v.pollStatus();
+		phase = 'done';
+		await env.v.pollStatus();
+		await flush(10);
+		ck('install 跑完不自动 grow', !env.calls.some(function(c) { return /grow sda/.test(c); }));
+		ck('只提示「点上面按钮扩容」', env.notes.join('|').indexOf('全部并入') >= 0);
 	}
 
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');

@@ -102,6 +102,8 @@ jobs:
           assert d["free_mb"] > 3000, d
           print("OK space: free_mb=%s last=%s" % (d["free_mb"], d["last_part"]))
           PY
+          P2START=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["parts"][-1]["start"])' "$T/space.json")
+          echo "p2 start = $P2START 扇区"
 
           echo "--- 2) 挂载着 p2 时必须被拒（脚本不主动 umount 别人的分区）"
           sudo mkdir -p "$T/mnt"; sudo mount "${DEV}p2" "$T/mnt"
@@ -118,7 +120,7 @@ jobs:
           total=$(cat "/sys/class/block/${DISK}/size")
           echo "p2: $before → $after 扇区（整盘 $total）"
           if [ "$after" -le "$before" ]; then echo "::error::p2 没变大"; cat /tmp/g68-install.log; exit 1; fi
-          if [ "$after" != "$(( total - 2048 ))" ]; then echo "::error::p2 没扩到盘尾（GPT 之外的 MBR 应正好到 total-2048）"; exit 1; fi
+          if [ "$after" != "$(( total - P2START ))" ]; then echo "::error::p2 没扩到盘尾（MBR 期望 size = 整盘 - p2 起点 = $(( total - P2START ))，实际 $after）"; cat /tmp/g68-install.log; exit 1; fi
           FSINFO=$(sudo dumpe2fs -h "${DEV}p2" 2>/dev/null | awk -F': *' '/^Block count/{c=$2} /^Block size/{b=$2} END{print c*b}')
           PARTBYTES=$(( after * 512 ))
           echo "fs_bytes=$FSINFO part_bytes=$PARTBYTES"
@@ -135,7 +137,26 @@ jobs:
           grep -q '已经是最大' /tmp/g68-install.log
           echo "OK: 幂等"
 
+          echo "--- 5) GPT 盘：扩到盘尾时要扣掉盘尾保留（512B 逻辑块 → 33 扇区）"
           sudo losetup -d "$DEV"
+          truncate -s 3G "$T/gpt.img"
+          GD=$(sudo losetup --find --show --partscan "$T/gpt.img")
+          printf 'label: gpt\n,100M,L\n,500M,L\n' | sudo sfdisk --force "$GD" >/dev/null
+          sudo partprobe "$GD" || true
+          sleep 1
+          sudo mkfs.ext4 -q -F "${GD}p2"
+          GDISK=$(basename "$GD")
+          set -- $(sudo sh /usr/local/bin/g68-install space "$GDISK" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["growable"], d["table"], d["parts"][-1]["start"])')
+          if [ "$1" != "True" ] || [ "$2" != "gpt" ]; then echo "::error::GPT 盘 space 判错（growable=$1 table=$2）"; exit 1; fi
+          GSTART=$3
+          if ! sudo sh /usr/local/bin/g68-install grow "$GDISK"; then echo "::error::GPT 盘 grow 失败"; cat /tmp/g68-install.log; exit 1; fi
+          GA=$(cat "/sys/class/block/${GDISK}p2/size")
+          GT=$(cat "/sys/class/block/${GDISK}/size")
+          echo "GPT p2: $GA 扇区（整盘 $GT，start $GSTART）"
+          if [ "$GA" != "$(( GT - 33 - GSTART ))" ]; then echo "::error::GPT 期望 $(( GT - 33 - GSTART ))，实际 $GA"; cat /tmp/g68-install.log; exit 1; fi
+          sudo losetup -d "$GD"
+          echo "OK: GPT 扩到盘尾（已扣 33 扇区保留）"
+
           echo "growtest PASS"
 
   # ==========================================================================

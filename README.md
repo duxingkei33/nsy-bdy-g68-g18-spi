@@ -7,14 +7,16 @@
 > **最新版 SPI 镜像**：[`spi-2026.12.21-r1`](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest)（Release 页标注 Latest），`SPI.img` SHA-256 `6a62c4b351049322bb4a19ce0d8369f643663a6091d1d49bf28352117eb952f4`。该版本由源码 `ddd98d5` 重新编译产出，与真机验证通过的补丁镜像**功能逐字节等价**（差异仅为编译时间戳与 FIT 分量 hash）。**请始终以 `spi-*` Release 的 `SPI.img` 为准**，不要用全量固件 Release 附带的同名旧文件。
 
 > [!IMPORTANT]
-> **SPI 应急系统（OpenWrt + LuCI）v0.6 已于 2026-12-26 真机验证**：
-> RKDevTool 强制按地址写 `SPI-full-luci-v0.6-g68-32MiB.img`（解压后 32 MiB）到 SPI `0x0` → 成功；
+> **SPI 应急系统（OpenWrt + LuCI）已真机验证，当前版 v0.6.6（2026-12-27）**：
+> RKDevTool 强制按地址写 `SPI-full-luci-…-32MiB.img`（解压后 32 MiB）到 SPI `0x0` → 成功；
 > 冷启自动循环扫描各启动介质，**找不到外部可引导盘时落到 SPI 里的应急系统** → 成功；
-> 起来后自动 DHCP 拿 IP、LuCI 后台能登录；LuCI「系统安装」用 **http://** 把现成 `.img.gz` 整盘写进
-> U 盘 → **写入成功且重启能从 U 盘启动**。
-> （**U 盘本地文件**作镜像来源、NVMe/PCIe 目标盘：尚未真机走通/未测。）
+> 起来后自动 DHCP 拿 IP、LuCI 后台能登录（`root` / 空口令）；LuCI「系统安装」用 **http://** 把现成 `.img.gz` 整盘写进
+> U 盘 → **写入成功且重启能从 U 盘启动**；5 个网口任意插都能自动拿 IP。
+> （**U 盘本地文件**写盘、NVMe/PCIe 目标盘：尚未真机走通/未测。）
+> 使用说明（怎么接网线、IP 怎么拿、烧录为什么有一段像卡住）见
+> [`device/spi-luci/README.md`](device/spi-luci/README.md#完整使用说明上电--进后台--刷固件）。
 > 入口 → [SPI 应急系统（OpenWrt + LuCI）](#spi-应急系统openwrt--luci） ·
-> Release [`spi-luci-v0.6`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6)。
+> Release [`spi-luci-v0.6.6`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6.6)。
 
 > [!WARNING]
 > 刷写 SPI 前务必先 `dd if=/dev/mtd0` 备份现有 SPI，并保留可启动的 eMMC 系统或 MaskROM 恢复手段。SPI 引导链按"仅 SPI、不回退"构建：SPL 冷启只从 SPI FIT 取 proper；若 SPI FIT 损坏，SPL 不会自动落到 eMMC，需长按 Reset 进 MaskROM 经 RKDevTool 重刷。首次上电前接好 TTL 串口（`UART2 1500000 8-N-1`）以便判读启动链。注意：SPL 层的"仅 SPI"与 proper 层 bootcmd 的"多介质轮询"是两件事——前者决定 proper 从哪加载，后者决定系统从哪个介质启动。

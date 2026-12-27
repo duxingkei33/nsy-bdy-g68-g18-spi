@@ -61,6 +61,10 @@ return view.extend({
 	srcNote: null,
 	imgSelect: null,
 	diskBox: null,
+	spaceBox: null,
+	spaceMap: {},
+	lastRunning: false,
+	lastOp: '',
 	statusBox: null,
 	diagBox: null,
 	titleEl: null,
@@ -91,6 +95,11 @@ return view.extend({
 		this.diagMsg = '';
 
 		this.diskBox = E('div', {});
+		// v0.6.7：未分配空间检测 + 一键扩容（只把最后一个分区扩到最大；Docker 分区用户自己进系统里搞）
+		this.spaceBox = E('div', { 'style': 'margin:.5em 0 .2em 0' });
+		this.spaceMap = {};
+		this.lastRunning = false;
+		this.lastOp = '';
 		this.statusBox = E('div', {});
 		// 诊断区：把"哪一步慢/卡/失败"直接写在页面上（不用开着 F12 才看得到）
 		this.diagBox = E('div', {
@@ -135,6 +144,7 @@ return view.extend({
 
 			E('h3', {}, '第 1 步 · 选目标磁盘'),
 			this.diskBox,
+			this.spaceBox,
 			E('p', {}, E('button', {
 				'class': 'cbi-button cbi-button-neutral',
 				'click': ui.createHandlerFn(this, 'handleRefresh')
@@ -194,11 +204,20 @@ return view.extend({
 			}, '把镜像写到选中磁盘…')),
 
 			E('h3', {}, '进度 / 日志'),
+			// v0.6.7：把「写盘那一段会像卡住」直接写在页面上（用户反馈最多的疑惑）
+			E('div', { 'class': 'alert-message warning', 'style': 'font-size:.92em' }, [
+				'⚠ 真正写盘（dd）那一段会停在 100% 不动、日志也不动 —— 这是正常的，不是卡死：'
+				+ '解压后 ~600 MB 约 30 秒~2 分钟（U 盘 15~30 MB/s），1.6 GB 约 2~5 分钟，之后 sync 再 5~30 秒。',
+				E('strong', {}, '不要断电、不要拔盘'),
+				'；跑完会变成「上次执行：完成」+「重启进入新系统」按钮。'
+				+ '还在写的话串口里 ps | grep dd / g68-install status 能看出来。'
+			]),
 			this.statusBox,
 			this.diagBox
 		]);
 
 		this.renderDisks();
+		this.detectAllSpaces();          // v0.6.7：开页面就报「哪块盘还有未分配空间」
 		this.renderStatus();
 		this.readVersion();
 		poll.add(L.bind(this.pollStatus, this), 3);
@@ -329,13 +348,15 @@ return view.extend({
 		if (!this.disks.length) {
 			box.appendChild(E('p', {}, '没扫到磁盘（/sys/block 里没有 sd* / nvme*n* / mmcblk*）。' +
 				'插上 U 盘或确认 NVMe 识别后再点「重新扫描磁盘」。'));
+			this.renderSpace();
 			return;
 		}
 
 		this.disks.forEach(function(d) {
 			var radio = E('input', {
 				'type': 'radio', 'name': 'g68disk', 'value': d.dev,
-				'click': function() { self.sel = d.dev; }
+				// v0.6.7：选中就顺手检测这块盘有没有未分配空间（只读 sysfs，< 100ms）
+				'click': function() { self.sel = d.dev; self.detectSpace(d.dev); self.renderSpace(); }
 			});
 			var plist = (d.parts || []).map(function(p) {
 				return p.name + '(' + p.size + (p.fstype ? ',' + p.fstype : '') + ')';
@@ -348,6 +369,132 @@ return view.extend({
 				E('div', { 'style': 'margin-left:1.8em; opacity:.75' },
 					(d.parts && d.parts.length) ? ('分区: ' + plist) : '空盘/无分区表')
 			]));
+		});
+		this.renderSpace();
+	},
+
+	// ---------- v0.6.7：未分配空间 → 一键扩容 / 新建 Docker 分区 ----------
+	// 真机场景：页面把镜像 dd 到 NVMe 之后，镜像自带的最后一个分区（rootfs_data）只有 2 GiB，
+	// 盘尾还空着 235 GiB。`g68-install space <盘>` 读 sysfs（只读、< 100ms）报空余，这里自动提示，
+	// 只做一件事：把最后一个分区扩到盘尾（extend）。单独划 Docker 分区让用户进系统后自己在磁盘管理里搞。
+	// 写镜像成功后**自动**跑一次；也可以点按钮手动扩。
+	detectSpace: function(dev, quiet) {
+		var self = this;
+		if (!dev) return Promise.resolve(null);
+		return execT([ 'space', dev ], 8000).then(function(r) {
+			var d = parseJSON(r.stdout, null);
+			if (!d || d.status !== 'ok') return null;
+			self.spaceMap[dev] = d;
+			if (!quiet) self.renderSpace();
+			return d;
+		}).catch(function() { return null; });
+	},
+
+	// 页面一打开就把每块盘的空余探一遍（后端只读 sysfs，几十毫秒）
+	// 这样"刷完镜像再刷新页面"也能立刻看到「还有 235 GiB 未分配」的提示，不用先去点单选框。
+	detectAllSpaces: function() {
+		var self = this, ps = [];
+		(this.disks || []).slice(0, 6).forEach(function(d) {
+			ps.push(self.detectSpace(d.dev, true));
+		});
+		return Promise.all(ps).then(function() { self.renderSpace(); });
+	},
+
+	renderSpace: function() {
+		var box = this.spaceBox, self = this, dev = this.sel;
+		if (!box) return;
+		while (box.firstChild)
+			box.removeChild(box.firstChild);
+
+		if (!dev) {
+			box.appendChild(E('p', { 'style': 'opacity:.85; font-size:.92em' },
+				'↑ 选一块磁盘：这里会自动显示盘尾还有多少未分配空间，可以一键并进最后一个分区，' +
+				'或者先划一个 Docker 分区。'));
+			Object.keys(this.spaceMap).forEach(function(k) {
+				var sd = self.spaceMap[k];
+				if (sd && sd.status === 'ok' && sd.free_mb >= 1024) {
+					box.appendChild(E('p', { 'style': 'font-size:.92em' }, [
+						E('strong', {}, '⚠ /dev/' + k + ' 盘尾还有 ' + (sd.free_mb / 1024).toFixed(1) + ' GiB 未分配'),
+						' —— 选上它就能一键扩容（或先划 Docker 分区）'
+					]));
+				}
+			});
+			return;
+		}
+		var d = this.spaceMap[dev];
+		if (!d) {
+			box.appendChild(E('p', { 'style': 'opacity:.85' }, '正在检测 /dev/' + dev + ' 的未分配空间…'));
+			return;
+		}
+		var freeGiB = (d.free_mb / 1024).toFixed(1);
+		if (!d.free_sectors || d.free_mb < 1) {
+			box.appendChild(E('p', { 'style': 'opacity:.85' },
+				'/dev/' + dev + '（' + d.table + '）：盘尾没有未分配空间（最后分区 /dev/' + d.last_part + '）。'));
+			return;
+		}
+
+		box.appendChild(E('p', {}, [
+			E('strong', {}, '未分配空间：'),
+			'/dev/' + dev + ' 盘尾还有 ' + E('strong', {}, freeGiB + ' GiB'),
+			' 没分区（最后分区 ', E('code', {}, '/dev/' + d.last_part),
+			' 是 ' + (d.last_fs || '未知') + ' / ' + d.last_size_mb + ' MiB）'
+		]));
+
+		if (!d.growable) {
+			var why = d.last_in_use ? ('目标分区正在使用：' + d.last_in_use + ' —— 先 unmount 再扩')
+				: '（最后一个分区不是 ext2/3/4，或盘尾空余太小 —— 一键扩容只支持 ext2/3/4）';
+			box.appendChild(E('p', { 'style': 'opacity:.85' }, why));
+			return;
+		}
+
+		box.appendChild(E('p', {}, [
+			E('button', {
+				'class': 'cbi-button cbi-button-action important',
+				'click': ui.createHandlerFn(this, function() { return self.handleGrow(); })
+			}, '把 ' + freeGiB + ' GiB 全部并入 /dev/' + d.last_part)
+		]));
+		box.appendChild(E('div', { 'style': 'opacity:.8; font-size:.9em' },
+			'扩容 = 改分区表（sfdisk）→ e2fsck -p + resize2fs，ext4 就地扩、数据保留，别断电。'
+			+ '目标分区必须先 unmount（脚本会检查，在用就拒绝，不会去卸别人的分区）。'
+			+ '要单独的 Docker 分区请在系统里用磁盘管理自己划 —— 这里只负责把最后一个分区扩到最大。'));
+	},
+
+	handleGrow: function() {
+		var self = this, dev = this.sel;
+		if (!dev) return Promise.resolve();
+		var d = this.spaceMap[dev] || {};
+		if (!d.growable) {
+			ui.addNotification(null, E('p', {}, '这块盘现在不能扩容（最后分区不是 ext2/3/4 / 没有空余 / 分区在用）'), 'warning');
+			return Promise.resolve();
+		}
+		return ui.showModal('分区扩容 /dev/' + dev, [
+			E('p', {}, '把 /dev/' + d.last_part + ' 从 ' + d.last_size_mb + ' MiB 扩到最大（吃掉 '
+				+ (d.free_mb / 1024).toFixed(1) + ' GiB）'),
+			E('ul', {}, [
+				E('li', {}, '改分区表（sfdisk -N ' + d.last_num + '）→ e2fsck -p → resize2fs'),
+				E('li', {}, 'ext4 扩容就地做、数据保留；', E('strong', {}, '过程中不要断电')),
+				E('li', {}, '分区在用会被拒绝（脚本不会去卸载别人的分区）')
+			]),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, '返回（不做任何改动）'),
+				' ',
+				E('button', { 'class': 'btn cbi-button-negative', 'click': ui.createHandlerFn(self, function() {
+					ui.hideModal();
+					return self.startGrow(dev);
+				}) }, '确认扩容')
+			])
+		]);
+	},
+
+	startGrow: function(dev) {
+		var self = this;
+		this.lastOp = 'grow';
+		ui.addNotification(null, E('p', {}, '已开始扩容 /dev/' + dev + '，进度看下面'), 'info');
+		return execT([ 'grow', dev, '--bg' ], 15000).then(function() {
+			return self.pollStatus();
+		}).catch(function(e) {
+			ui.addNotification(null, E('p', {}, '启动扩容失败: ' + errText(e)), 'error');
+			self.setDiag('启动扩容失败：' + errText(e));
 		});
 	},
 
@@ -392,8 +539,41 @@ return view.extend({
 		if (this.pollBusy) return Promise.resolve();
 		this.pollBusy = true;
 		return execT([ 'status' ], 8000).then(function(r) {
-			self.status = parseJSON(r.stdout, {});
+			var st = parseJSON(r.stdout, {});
+			var wasRunning = self.lastRunning;
+			self.status = st;
+			self.lastRunning = !!st.running;
 			self.renderStatus();
+			// v0.6.7：后台任务跑完 → 重新看一眼空余空间
+			//   写镜像成功 → **自动**把最后一个分区扩到最大（用户要求：默认就扩开）
+			//   扩容成功/失败 / 其它失败 → 给明确提示
+			if (wasRunning && !st.running) {
+				var op = self.lastOp;
+				if (st.exit === '0' && self.sel) {
+					self.detectSpace(self.sel).then(function(d) {
+						if (op === 'image' && d && d.growable) {
+							ui.addNotification(null, E('p', {},
+								'镜像写完，正在自动把 /dev/' + d.last_part + ' 扩到最大（+' +
+								(d.free_mb / 1024).toFixed(1) + ' GiB）…'), 'info');
+							return self.startGrow(self.sel);
+						}
+						if (op === 'grow' && d) {
+							ui.addNotification(null, E('p', {},
+								'分区扩容完成：/dev/' + d.last_part + ' 现在 ' + d.last_size_mb + ' MiB，'
+								+ '盘尾还剩 ' + (d.free_mb / 1024).toFixed(1) + ' GiB'), 'info');
+						} else if (d && d.growable) {
+							ui.addNotification(null, E('p', {},
+								'检测到 /dev/' + self.sel + ' 还有 ' + (d.free_mb / 1024).toFixed(1) +
+								' GiB 未分配 —— 点上面的「全部并入 /dev/' + d.last_part + '」扩容'), 'info');
+						} else if (d && d.last_in_use) {
+							ui.addNotification(null, E('p', {},
+								'/dev/' + d.last_part + ' 正在使用（' + d.last_in_use + '），扩容被跳过'), 'warning');
+						}
+					});
+				} else if (st.exit && st.exit !== '0' && st.exit !== '-') {
+					self.setDiag('上一次操作失败（退出码 ' + st.exit + '）—— 看下面的日志尾部');
+				}
+			}
 		}).catch(function(e) {
 			self.setDiag('进度查询失败：' + errText(e) + '（页面其它功能不受影响）');
 		}).then(function() {
@@ -446,6 +626,7 @@ return view.extend({
 
 	startInstall: function(dev) {
 		var self = this;
+		this.lastOp = 'install';
 		ui.addNotification(null, E('p', {}, '已开始安装 /dev/' + dev + '，进度看下面'), 'info');
 		return execT([ 'install', dev, '--bg' ], 15000).then(function() {
 			return self.pollStatus();
@@ -527,6 +708,7 @@ return view.extend({
 
 	startImage: function(src, dev) {
 		var self = this;
+		this.lastOp = 'image';
 		ui.addNotification(null, E('p', {}, '已开始写镜像到 /dev/' + dev), 'info');
 		return execT([ 'image', src, dev, '--bg' ], 15000).then(function() {
 			return self.pollStatus();

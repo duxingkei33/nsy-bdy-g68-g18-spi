@@ -11,6 +11,8 @@
 #                                        默认只扫挂载点根目录 + 8 秒预算，超时返回已扫到的）
 #    g68-install status                  上次/当前操作进度（JSON，给网页轮询）
 #    g68-install probe <路径>             本地文件在不在/多大（JSON；页面输入框失焦核对用）
+#    g68-install space <盘名>             盘尾还有多少未分配空间（JSON，只读；页面自动检测用）
+#    g68-install grow <盘名> [--bg]       把最后一个分区扩到盘尾（幂等；分区在用 → FAIL，不 umount）
 #    g68-install diag                     一键自检（纯文本；"页面转圈/扫不到镜像"先跑它）
 #    g68-install log [行数]               日志尾部
 #
@@ -409,6 +411,231 @@ probe_json() {   # probe_json <路径>
 	fi
 }
 
+# =============================================================================
+#  v0.6.7：未分配空间检测 + 把最后一个分区扩到最大
+#
+#  真机场景：页面把 immortalwrt 的 sysupgrade 整盘镜像 dd 到 NVMe 之后，
+#  镜像自带的最后一个分区（rootfs_data）只有 2 GiB，盘尾还剩 235 GiB 没分区；
+#  v0.6.6 之前只能自己 e2fsck + resize2fs（rescue 里连 resize2fs 都没有）甚至重来一遍。
+#
+#  现在（v0.6.7 只做「扩到最后分区」，Docker 之类的新分区让用户进系统后自己在设置里搞）：
+#    space <盘>                读 sysfs 报空余空间 + 能不能扩（JSON，只读，几十毫秒）
+#    grow <盘> [--bg]          sfdisk -N <最后分区> size=+ → e2fsck -p → resize2fs
+#
+#  四条真机坑（都是豆包评审 + 真机反馈指出的，别再改回去）：
+#   1) **分区表写完必须回读 sysfs 校验**：sfdisk 2.40 走整表 BLKRRPART，盘上有挂载/占用时
+#      内核拒绝重读但 sfdisk 照样返回 0；那样 e2fsck/resize2fs 看到的是旧尺寸，
+#      resize2fs 会 "already N blocks long" 后退出 0 → 页面报「已扩到 235 GiB」而一个字节没多。
+#      所以判据只有一个：/sys/class/block/<分区>/size == 期望值，不等就 FAIL。
+#   2) **目标分区在用就拒绝，不主动 umount**（别人的数据盘/overlay upperdir 不能被我们卸载）：
+#      一边挂载一边 resize2fs 会走内核在线扩容路径（撞 reserved GDT/EINVAL，真机踩过），
+#      而且 BLKRRPART 也必然失败。要么 unmount 干净、要么 FAIL 让人去处理。
+#   3) **幂等**：最后分区已经在盘尾（空余 < 2 MiB）→ 直接 noop 成功返回，重复点不会重复动表。
+#   4) GPT 盘尾保留扇区按逻辑块大小算（512B → 33；4K → 5 = 1 个头 + 4 个表扇区）。
+#
+#  取数全走 sysfs（/sys/block/<盘>/size、<盘>/<分区>/start|size、queue/logical_block_size）；
+#  G68_SYSFS 是给测试用的 sysfs 前缀（默认 /sys）。
+# =============================================================================
+SYS=${G68_SYSFS:-/sys}
+
+disk_sectors() { cat "$SYS/block/$1/size" 2>/dev/null || echo 0; }
+
+part_bn() {   # part_bn <盘名> <分区号> → sysfs 里的分区目录名（nvme0n1p3 / sda3）
+	case "$1" in
+		nvme*|mmcblk*) printf '%sp%s\n' "$1" "$2" ;;
+		*)             printf '%s%s\n' "$1" "$2" ;;
+	esac
+}
+
+part_sectors() {   # part_sectors <盘名> <分区号> → 分区大小（512B 扇区）
+	cat "$SYS/block/$1/$(part_bn "$1" "$2")/size" 2>/dev/null || echo 0
+}
+
+lbs_of() {   # 逻辑块大小（512 / 4096）
+	_lb=$(cat "$SYS/block/$1/queue/logical_block_size" 2>/dev/null || echo 512)
+	case "$_lb" in ''|*[!0-9]*) _lb=512 ;; esac
+	printf '%s\n' "$_lb"
+}
+
+gpt_rsv() {   # GPT 盘尾保留扇区（按 512B 扇区计）：1 个头 + 16384/lbs 个表扇区
+	_lb=$(lbs_of "$1")
+	_r=$(( 1 + 16384 / _lb ))
+	printf '%s\n' "$_r"
+}
+
+parts_lines() {   # parts_lines <盘名> → "num:start:size" 每行，按分区号升序
+	_pd=$1
+	for _pp in "$SYS/block/$_pd/${_pd}p"* "$SYS/block/$_pd/${_pd}"[0-9]*; do
+		[ -d "$_pp" ] || continue
+		_pn=${_pp##*/}
+		case "$_pn" in
+			"${_pd}p"*) _num=${_pn#"${_pd}p"} ;;
+			*)          _num=${_pn#"${_pd}"} ;;
+		esac
+		case "$_num" in ''|*[!0-9]*) continue ;; esac
+		_ps=$(cat "$_pp/start" 2>/dev/null || echo 0)
+		_pz=$(cat "$_pp/size" 2>/dev/null || echo 0)
+		case "$_ps" in ''|*[!0-9]*) _ps=0 ;; esac
+		case "$_pz" in ''|*[!0-9]*) _pz=0 ;; esac
+		printf '%s:%s:%s\n' "$_num" "$_ps" "$_pz"
+	done | sort -t: -k1,1n
+}
+
+table_of() {   # 分区表类型：dos / gpt（sfdisk --dump 第一行 label:）
+	sfdisk --dump "/dev/$1" 2>/dev/null | sed -n 's/^label: *//p' | head -1
+}
+
+dev_in_use() {   # dev_in_use <设备全路径> → 有挂载/swap 就打印原因（空 = 没在用）
+	_dv=$1
+	awk -v d="$_dv" '$1==d{print "挂载在 "$2}' "$PROCMOUNTS" 2>/dev/null
+	[ -r /proc/swaps ] && awk -v d="$_dv" 'NR>1 && $1==d{print "被用作 swap"}' /proc/swaps 2>/dev/null
+	return 0
+}
+
+free_sectors() {   # free_sectors <盘名> <表类型> → 盘尾未分配扇区数（已扣 GPT 保留）
+	_ft=$(disk_sectors "$1")
+	_fe=0
+	for _l in $(parts_lines "$1"); do
+		_p1=${_l%%:*}; _p2=${_l#*:}
+		_pst=${_p2%%:*}; _psz=${_p2#*:}
+		_pe=$(( _pst + _psz ))
+		[ "$_pe" -gt "$_fe" ] && _fe=$_pe
+	done
+	_fr=$(( _ft - _fe ))
+	[ "$2" = gpt ] && _fr=$(( _fr - $(gpt_rsv "$1") ))
+	[ "$_fr" -lt 0 ] && _fr=0
+	printf '%s\n' "$_fr"
+}
+
+space_json() {   # space_json <盘名>
+	_sd="${1:-}"
+	if [ -z "$_sd" ] || [ ! -d "$SYS/block/$_sd" ]; then
+		printf '{"status":"error","disk":"%s","error":"没有这块盘"}\n' "$(printf '%s' "$_sd" | jsq)"
+		return 1
+	fi
+	_tot=$(disk_sectors "$_sd")
+	_tbl=$(table_of "$_sd"); [ -n "$_tbl" ] || _tbl=unknown
+	_pl=$(parts_lines "$_sd")
+	_last=$(printf '%s\n' "$_pl" | tail -1)
+	_lnum=$(printf '%s' "$_last" | cut -d: -f1)
+	_lst=$(printf '%s' "$_last" | cut -d: -f2)
+	_lsz=$(printf '%s' "$_last" | cut -d: -f3)
+	case "$_lnum" in ''|*[!0-9]*) _lnum=0 ;; esac
+	case "$_lst" in ''|*[!0-9]*) _lst=0 ;; esac
+	case "$_lsz" in ''|*[!0-9]*) _lsz=0 ;; esac
+	_free=$(free_sectors "$_sd" "$_tbl")
+	_lfs=""; _lpart=""; _luse=""
+	if [ "$_lnum" -gt 0 ]; then
+		_lpart=$(part_bn "$_sd" "$_lnum")
+		_lfs=$(blkid_type "$(part_dev "$_sd" "$_lnum")")
+		_luse=$(dev_in_use "$(part_dev "$_sd" "$_lnum")")
+	fi
+	# 能不能扩：盘尾有空余（≥ 2 MiB）+ 最后分区 ext2/3/4 + 没被挂载/占用
+	_grow=false
+	case "$_lfs" in
+		ext2|ext3|ext4) [ "$_free" -ge 4096 ] && [ -z "$_luse" ] && _grow=true ;;
+	esac
+
+	_pj=''; _psep=''
+	for _l in $_pl; do
+		_pn=$(printf '%s' "$_l" | cut -d: -f1)
+		_pst=$(printf '%s' "$_l" | cut -d: -f2)
+		_psz=$(printf '%s' "$_l" | cut -d: -f3)
+		_pbn=$(part_bn "$_sd" "$_pn")
+		_pfs=$(blkid_type "/dev/$_pbn")
+		_pj="${_pj}${_psep}{\"num\":${_pn},\"part\":\"$(printf '%s' "$_pbn" | jsq)\",\"start\":${_pst},\"size\":${_psz},\"size_mb\":$(( _psz / 2048 )),\"fs\":\"$(printf '%s' "$_pfs" | jsq)\"}"
+		_psep=','
+	done
+
+	printf '{"status":"ok","disk":"%s","table":"%s","total_mb":%s,"free_mb":%s,"free_sectors":%s,"last_num":%s,"last_part":"%s","last_fs":"%s","last_size_mb":%s,"last_in_use":"%s","growable":%s,"parts":[%s]}\n' \
+		"$(printf '%s' "$_sd" | jsq)" "$_tbl" "$(( _tot / 2048 ))" "$(( _free / 2048 ))" "$_free" \
+		"$_lnum" "$_lpart" "$_lfs" "$(( _lsz / 2048 ))" "$(printf '%s' "$_luse" | jsq)" "$_grow" "$_pj"
+}
+
+run_grow() {   # run_grow <盘名>   —— 把最后一个分区扩到盘尾（幂等；在用就拒）
+	_gd="${1:-}"
+	: > "$LOG"
+	[ -n "$_gd" ] || { echo "用法: grow <盘名>" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
+	[ -b "/dev/$_gd" ] || { echo "没有 /dev/$_gd" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
+
+	_tot=$(disk_sectors "$_gd")
+	_tbl=$(table_of "$_gd"); [ -n "$_tbl" ] || _tbl=unknown
+	_pl=$(parts_lines "$_gd")
+	_last=$(printf '%s\n' "$_pl" | tail -1)
+	_lnum=$(printf '%s' "$_last" | cut -d: -f1)
+	_lst=$(printf '%s' "$_last" | cut -d: -f2)
+	_lsz=$(printf '%s' "$_last" | cut -d: -f3)
+	_free=$(free_sectors "$_gd" "$_tbl")
+	log "grow: disk=$_gd table=$_tbl last=p$_lnum start=$_lst size=$_lsz free=$_free lbs=$(lbs_of "$_gd")"
+
+	if [ "${_lnum:-0}" -lt 1 ]; then
+		log "FAIL: $_gd 上没有任何分区（先用「安装本应急系统」重新分区）"; echo 2 > "$STAT"; exit 2
+	fi
+	_pdev=$(part_dev "$_gd" "$_lnum")
+
+	# 幂等：已经到盘尾了就直接成功（重复点 / 写完镜像自动扩一次后又点一次都不会动表）
+	if [ "$_free" -lt 4096 ]; then
+		progress "1/1 noop"
+		log "OK: /dev/$_gd 已经是最大（最后分区 $(part_bn "$_gd" "$_lnum") = $(( _lsz / 2048 )) MiB，没有可扩空间）"
+		echo 0 > "$STAT"; return 0
+	fi
+
+	_lfs=$(blkid_type "$_pdev")
+	case "$_lfs" in
+		ext2|ext3|ext4) ;;
+		*) log "FAIL: 最后分区 $(part_bn "$_gd" "$_lnum") 是「${_lfs:-未知}」文件系统，只支持 ext2/3/4（f2fs 没有 resize 工具）"
+		   echo 2 > "$STAT"; exit 2 ;;
+	esac
+
+	# 在用就拒绝（不主动卸载别人的分区；挂载着做 resize2fs 会走在线路径撞 reserved GDT/EINVAL，
+	# 而且 BLKRRPART 必然失败 → 假成功）
+	_use=$(dev_in_use "$_pdev")
+	if [ -n "$_use" ]; then
+		log "FAIL: 目标分区 $_pdev 正在使用（$_use）—— 请先 unmount（或在没挂载它的环境里跑），"
+		log "      挂着 resize2fs 会走在线扩容路径（reserved GDT / EINVAL），内核也不会重读分区表"
+		echo 2 > "$STAT"; exit 2
+	fi
+
+	_rsv=0; [ "$_tbl" = gpt ] && _rsv=$(gpt_rsv "$_gd")
+	_want=$(( _tot - _rsv - _lst ))     # 扩完后 p$_lnum 期望的扇区数
+
+	progress "1/3 sfdisk -N $_lnum"
+	log "扩分区 $(part_bn "$_gd" "$_lnum"): size=+（填到盘尾，期望 $(( _want / 2048 )) MiB）"
+	if ! printf 'size=+\n' | sfdisk --force -N "$_lnum" "/dev/$_gd" >>"$LOG" 2>&1; then
+		log "FAIL: sfdisk -N $_lnum 扩容失败（看上面的输出）"; echo 2 > "$STAT"; exit 2
+	fi
+
+	# ---- 唯一的判据：内核里的分区尺寸（sysfs）必须等于期望值 ----
+	_c=0; _got=0
+	while [ "$_c" -lt 12 ]; do
+		_got=$(part_sectors "$_gd" "$_lnum")
+		[ "$_got" = "$_want" ] && break
+		sleep 0.5; _c=$(( _c + 1 ))
+	done
+	if [ "$_got" != "$_want" ]; then
+		log "FAIL: 内核未重读分区表（got=$_got want=$_want）—— 分区表已写入，重启后重跑 grow；"
+		log "      常见原因：这块盘上还有分区被挂载/占用（umount 全部后再来）"
+		echo 2 > "$STAT"; exit 2
+	fi
+	log "回读校验通过：sysfs 里 $(part_bn "$_gd" "$_lnum") = $_got 扇区（$(( _got / 2048 )) MiB）"
+
+	progress "2/3 e2fsck -p $_pdev"
+	e2fsck -p "$_pdev" >>"$LOG" 2>&1; _frc=$?
+	if [ "$_frc" -ge 4 ]; then
+		log "FAIL: e2fsck $_pdev 报错 rc=$_frc（看上面的输出）"; echo 2 > "$STAT"; exit 2
+	fi
+
+	progress "3/3 resize2fs $_pdev"
+	if ! resize2fs "$_pdev" >>"$LOG" 2>&1; then
+		log "FAIL: resize2fs $_pdev 失败（看上面的输出）"; echo 2 > "$STAT"; exit 2
+	fi
+	sync
+	progress "3/3 done"
+	log "OK: /dev/$_gd 已扩到最大（$(part_bn "$_gd" "$_lnum") $(( _lsz / 2048 )) → $(( _want / 2048 )) MiB）"
+	echo 0 > "$STAT"
+	return 0
+}
+
 # 一键自检（纯文本，串口/ttyd 里直接看）：
 #   g68-install diag   —— 页面转圈、扫不到 U 盘镜像这类问题，先跑它把现场记下来
 #   每一步都套了超时，任何一步卡住都会打印「超时」而不是把整个自检挂住。
@@ -463,6 +690,15 @@ case "$cmd" in
 	images)       json_images "$@" ;;
 	status)       status_json ;;
 	probe)        probe_json "${1:-}" ;;
+	space)        space_json "${1:-}" ;;
+	grow)
+		gd="${1:-}"
+		[ -n "$gd" ] || { echo '{"error":"用法: g68-install grow <盘名> [--bg]"}'; exit 2; }
+		case "${2:-}" in
+			--bg) echo 0 > "$STAT"; spawn_bg grow "$gd" ;;
+			*)    run_grow "$gd" ;;
+		esac
+		;;
 	diag)         diag_text ;;
 	log)          tail -n "${1:-40}" "$LOG" 2>/dev/null ;;
 	install)
@@ -481,7 +717,7 @@ case "$cmd" in
 		esac
 		;;
 	*)
-		echo "用法: g68-install {list|images [--deep] [--cached] [--nomount] [--budget N]|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|status|probe <路径>|diag|log [n]}"
+		echo "用法: g68-install {list|images [--deep] [--cached] [--nomount] [--budget N]|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|space <盘名>|grow <盘名> [--bg]|status|probe <路径>|diag|log [n]}"
 		exit 2
 		;;
 esac

@@ -30,7 +30,9 @@ SEEDS = [
     "luci-lua-runtime", "luci-theme-bootstrap", "luci-compat", "luci-i18n-base-zh-cn",
     "luci-app-ttyd", "ttyd",
     # 分区/格式化工具（安装器用）
-    "e2fsprogs", "sfdisk", "blkid", "lsblk", "fdisk",
+    # resize2fs 单独一个包（v0.6.7）：真机上 e2fsprogs 里**没有** resize2fs，
+    # 用户烧完镜像只能自己 e2fsck/mkfs 折腾 —— 「把分区扩到最大」这个功能靠它。
+    "e2fsprogs", "resize2fs", "sfdisk", "blkid", "lsblk", "fdisk",
     # 网线直连笔记本时自己当 DHCP 服务器（g68-fallback 起它）
     "dnsmasq",
     # wget：给 g68-install image <url> 下载镜像用（OpenWrt 的 busybox 没编 wget）

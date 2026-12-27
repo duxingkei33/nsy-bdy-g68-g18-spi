@@ -440,10 +440,13 @@ SYS=${G68_SYSFS:-/sys}
 
 disk_sectors() { cat "$SYS/block/$1/size" 2>/dev/null || echo 0; }
 
-part_bn() {   # part_bn <盘名> <分区号> → sysfs 里的分区目录名（nvme0n1p3 / sda3）
+part_bn() {   # part_bn <盘名> <分区号> → sysfs 里的分区目录名（nvme0n1p3 / sda3 / loop3p2）
+	# 内核的规则很简单：盘名末尾是数字就加 p（nvme0n1p3 / mmcblk0p1 / loop3p2 / nbd0p1），
+	# 不然直接接（sda3）。以前只写了 nvme*/mmcblk*，loop 盘就拼成 loop32 这种不存在的名字
+	# → blkid 读不到 fs → space 永远 growable=false（CI loop 真跑第一把就撞上了）。
 	case "$1" in
-		nvme*|mmcblk*) printf '%sp%s\n' "$1" "$2" ;;
-		*)             printf '%s%s\n' "$1" "$2" ;;
+		*[0-9]) printf '%sp%s\n' "$1" "$2" ;;
+		*)      printf '%s%s\n' "$1" "$2" ;;
 	esac
 }
 

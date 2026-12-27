@@ -95,10 +95,10 @@ disk_desc() {
     echo "${gib} GiB · ${model} · ${tbl}"
 }
 
-part_dev() {    # part_dev <盘名> <分区号> → /dev/xxx
+part_dev() {    # part_dev <盘名> <分区号> → 内核的命名规则：盘名末尾是数字才加 p
     case "$1" in
-        nvme*|mmcblk*) echo "/dev/${1}p$2" ;;
-        *)             echo "/dev/${1}$2" ;;
+        *[0-9]) echo "/dev/${1}p$2" ;;
+        *)      echo "/dev/${1}$2" ;;
     esac
 }
 

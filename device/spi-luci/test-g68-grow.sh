@@ -72,6 +72,11 @@ case "$1" in
   *p3) echo "$1: LABEL=\"rootfs_data\" TYPE=\"${FAKE_FS:-ext4}\"" ;;
   *p2) echo "$1: LABEL=\"/opt/docker\" TYPE=\"ext4\"" ;;
   *p1) echo "$1: TYPE=\"vfat\"" ;;
+  *) case "$1" in
+       *3) echo "$1: LABEL=\"rootfs_data\" TYPE=\"${FAKE_FS:-ext4}\"" ;;
+       *2) echo "$1: TYPE=\"ext4\"" ;;
+       *1) echo "$1: TYPE=\"vfat\"" ;;
+     esac ;;
 esac
 exit 0
 EOS
@@ -195,6 +200,22 @@ echo "== 9) 不存在的盘：space 给合法 JSON 的 error"
 sh "$T/g68-install" space nosuchdisk > "$T/out.json" 2>/dev/null
 ck "合法 JSON"                      "python3 -c 'import json;json.load(open(\"$T/out.json\"))'"
 ck "status=error"                   "[ \"\$(jget 'd[\"status\"]')\" = error ]"
+
+echo "== 10) 分区名拼法：内核的规则是盘名末尾为数字才加 p（loop3p2 / sdap？→ sdb2）"
+#  真机/CI 撞过的坑：以前只认 nvme*/mmcblk*，loop3 被拼成 loop32 → blkid 读不到 fs → 永远不可扩
+mkdisk loop3 "$TOTAL" "$P3"
+FAKE_DISK=loop3 sh "$T/g68-install" space loop3 > "$T/out.json" 2>/dev/null
+ck "loop3：last_part=loop3p3（不是 loop33）" "[ \"\$(jget 'd[\"last_part\"]')\" = loop3p3 ]"
+ck "loop3：last_fs=ext4（blkid 读得到 → growable）" "[ \"\$(jget 'd[\"growable\"]')\" = True ]"
+# sdb（末尾不是数字）→ 不加 p
+rm -rf "$T/sys/block/sdb"; mkdir -p "$T/sys/block/sdb/sdb1" "$T/sys/block/sdb/sdb2" "$T/sys/block/sdb/queue"
+echo "$TOTAL" > "$T/sys/block/sdb/size"; echo 512 > "$T/sys/block/sdb/queue/logical_block_size"
+echo 2048 > "$T/sys/block/sdb/sdb1/start"; echo 32768 > "$T/sys/block/sdb/sdb1/size"
+echo 34816 > "$T/sys/block/sdb/sdb2/start"; echo 1024000 > "$T/sys/block/sdb/sdb2/size"
+: > "$T/dev/sdb"; : > "$T/dev/sdb1"; : > "$T/dev/sdb2"
+FAKE_DISK=sdb sh "$T/g68-install" space sdb > "$T/out.json" 2>/dev/null
+ck "sdb：last_part=sdb2（不加 p）" "[ \"\$(jget 'd[\"last_part\"]')\" = sdb2 ]"
+ck "sdb：growable=True"            "[ \"\$(jget 'd[\"growable\"]')\" = True ]"
 
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]

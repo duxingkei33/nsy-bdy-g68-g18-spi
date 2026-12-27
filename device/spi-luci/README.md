@@ -23,6 +23,17 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 逻辑与脚本测试通过，**未真机点过** |
 | NVMe / PCIe 目标盘 | ❌ 未测 |
 
+### 2026-12-27 v0.6.6：页面「没扫到镜像」的真凶 = 浏览器缓存了旧 install.js
+
+- 真机 `diag` 证明后端 1 秒返回 4 个镜像，页面却仍显示"没扫到" → 页面跑的是**旧 JS**。
+- 原因：`luci.js?v=` 的缓存键里只有 `{{ pkgs_update_time }}`（= `/usr/lib/opkg/status` mtime），
+  我们的 rootfs 里没这个文件 → 恒为 `0`，cpio mtime 又是 1970 → **每版 URL 一模一样**，
+  浏览器永远用第一次打开的那份 JS。
+- 修：覆盖 `header.ut` 把 `-v@VERSION@-@BUILD@` 拼进 `?v=`（每版都会变）；
+  `install.js` 自带 `VIEW_BUILD`，和 `/etc/g68-release` 的 `build=` 比对，不一致就红字提示
+  「旧缓存，请 Ctrl+Shift+R」；`diag` 打印 `resource_version` + install.js 的 md5；
+  `applyImages` 兼容旧后端的裸数组形状。
+
 ### 2026-12-27 v0.6.5：镜像地址栏（http 或本地全路径）+ 下拉框自动同步
 
 - 「镜像 URL」改成 **「镜像地址」**：一格同时吃 `http://` 链接和本地全路径（`/mnt/0/xxx.img.gz`）。

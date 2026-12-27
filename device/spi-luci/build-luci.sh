@@ -95,13 +95,20 @@ G68_BUILD=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
     echo "root-pass=$RP"
 } > "$ROOTFS/etc/g68-release"
 
-# 串口登录 banner：把版本号填进模板（files/etc/banner 里是 @VERSION@ / @BUILD@）
-if [ -f "$ROOTFS/etc/banner" ]; then
+# 串口 banner + header.ut + install.js 都要把 @VERSION@ / @BUILD@ 换成真值：
+#   install.js —— 页面自己带着 build，和 /etc/g68-release 一比就能发现"浏览器缓存了旧 JS"
+#   banner —— 抬头显示版本号；
+#   header.ut —— luci.js?v=… 这个缓存参数带上版本+build，**每发一版 URL 就变**，
+#     否则浏览器会一直用第一次打开的旧 install.js（上游的 v 值只有 pkgs_update_time，
+#     我们 rootfs 里没有 /usr/lib/opkg/status → 恒为 0 → URL 永不变化）。
+for _tpl in "$ROOTFS/etc/banner" \
+            "$ROOTFS/usr/share/ucode/luci/template/header.ut" \
+            "$ROOTFS/www/luci-static/resources/view/g68/install.js"; do
+    [ -f "$_tpl" ] || continue
     sed -e "s/@VERSION@/$G68_VER/g" -e "s/@BUILD@/$G68_BUILD/g" \
-        "$ROOTFS/etc/banner" > "$ROOTFS/etc/banner.tmp" \
-        && mv "$ROOTFS/etc/banner.tmp" "$ROOTFS/etc/banner"
-    chmod 644 "$ROOTFS/etc/banner"
-fi
+        "$_tpl" > "$_tpl.tmp" && mv "$_tpl.tmp" "$_tpl"
+done
+[ -f "$ROOTFS/etc/banner" ] && chmod 644 "$ROOTFS/etc/banner"
 say "版本: v$G68_VER  build $G68_BUILD"
 printf '%s\n' "$RP" > "$ROOTFS/etc/g68-pass"
 chmod 600 "$ROOTFS/etc/g68-pass"

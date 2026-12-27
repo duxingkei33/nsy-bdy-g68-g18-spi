@@ -501,6 +501,22 @@ def check_v064(entries):
     rel = entries.get("etc/g68-release", (0, b""))[1].decode("utf-8", "replace")
     if not re.search(r"^version=\S+", rel, re.M):
         problems.append("/etc/g68-release 缺 version=（banner/网页标题都读它）")
+
+    # v0.6.6：页面 JS 的缓存键（luci.js?v=…）必须带版本+build。
+    # 不带的话 URL 每版都一样（上游只拼 pkgs_update_time，我们 rootfs 里没有 opkg status → 0），
+    # 浏览器会一直用第一次打开的旧 install.js —— v0.6.3/v0.6.4 前端怎么改都不生效就是它。
+    hdr = entries.get("usr/share/ucode/luci/template/header.ut", (0, b""))[1].decode("utf-8", "replace")
+    if not hdr:
+        problems.append("rootfs 里缺 /usr/share/ucode/luci/template/header.ut（页面 JS 缓存键靠它）")
+    else:
+        if "@VERSION@" in hdr or "@BUILD@" in hdr:
+            problems.append("header.ut 里 @VERSION@/@BUILD@ 没被替换 → luci.js?v= 每版相同 → 浏览器缓存旧 install.js")
+        if not re.search(r"luci\.js\?v=[^\"]*-v\d+\.\d+", hdr):
+            problems.append("header.ut 的 luci.js?v= 没带版本号（浏览器会一直用旧 install.js，前端改了看不到）")
+    if "@VERSION@" in js or "@BUILD@" in js:
+        problems.append("install.js 里 @VERSION@/@BUILD@ 没被替换（页面自查旧缓存就失效了）")
+    if "resource_version" not in sh:
+        problems.append("g68-install diag 里没打印 resource_version（排查缓存问题要它）")
     return problems
 
 

@@ -448,6 +448,9 @@ diag_text() {
 	done
 	echo "-- images（不挂载，只扫已挂载的）--"
 	echo "  $(json_images --nomount --budget 4 2>/dev/null | cut -c1-300)"
+	echo "-- 页面 JS / 缓存键 --"
+	echo "  resource_version=$(sed -n 's/.*luci\.js?v=\([^\"]*\)\".*/\1/p' /usr/share/ucode/luci/template/header.ut 2>/dev/null | head -1)"
+	echo "  install.js: $(ls -ln /www/luci-static/resources/view/g68/install.js 2>/dev/null | awk '{print $5" 字节  "$6" "$7" "$8}')  md5=$(md5sum /www/luci-static/resources/view/g68/install.js 2>/dev/null | cut -c1-8)"
 	echo "-- 计时 --"
 	_t=$(date +%s); json_disks >/dev/null 2>&1; echo "  list: $(( $(date +%s) - _t ))s"
 	_t=$(date +%s); status_json >/dev/null 2>&1; echo "  status: $(( $(date +%s) - _t ))s"

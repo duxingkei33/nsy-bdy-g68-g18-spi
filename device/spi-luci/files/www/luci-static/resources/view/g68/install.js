@@ -6,12 +6,27 @@
 
 var EXEC = '/usr/sbin/g68-install';
 
+// build-luci.sh 会把这两个占位符换成真值（v0.6.6 起）。
+// 用途：浏览器可能缓存了**旧版 install.js**（上游的 luci.js?v= 里没有我们的版本号时，
+// 每版 URL 完全一样 → 页面行为永远停在第一次打开的那一版）。加载后用它们和
+// /etc/g68-release 里的 build 比一下，不一致就在页面上红字提示"请 Ctrl+Shift+R 硬刷新"。
+var VIEW_VERSION = '@VERSION@';
+var VIEW_BUILD = '@BUILD@';
+
 function parseJSON(s, dflt) {
 	try { return JSON.parse(s); } catch (e) { return dflt; }
 }
 
 function errText(e) {
 	return (e && e.message) ? e.message : String(e);
+}
+
+// 页面 JS 自带的 build 与系统 /etc/g68-release 的 build 不一致 → 基本就是浏览器缓存了旧 JS。
+// 占位符（@BUILD@，开发态没替换）或读不到 build 时一律不算不一致。
+function vmBuildMismatch(viewBuild, sysBuild) {
+	if (!viewBuild || viewBuild.charAt(0) === '@') return false;
+	if (!sysBuild) return false;
+	return viewBuild !== sysBuild;
 }
 
 // v0.6.4：**每一次** rpcd 调用都套前端超时。
@@ -212,6 +227,17 @@ return view.extend({
 				self.titleEl.textContent = '系统安装 · G68 应急系统' +
 					(v ? ' v' + v[2].trim() : '') + (b ? ' · build ' + b[2].trim() : '');
 			}
+			// 浏览器缓存了旧 JS？（页面带的 build ≠ 系统里的 build）
+			var sysBuild = b ? b[2].trim() : '';
+			if (vmBuildMismatch(VIEW_BUILD, sysBuild)) {
+				self.setDiag('⚠ 这个页面的 JS 是旧缓存（页面 build ' + VIEW_BUILD +
+					' ≠ 系统 build ' + sysBuild + '）—— 请按 Ctrl+Shift+R 硬刷新；' +
+					'下面的扫描/烧录仍是旧逻辑，可能扫不到镜像。');
+				if (ui.addNotification)
+					ui.addNotification(null, E('p', {},
+						'页面 JS 是旧缓存（' + VIEW_BUILD + ' ≠ ' + sysBuild + '），请 Ctrl+Shift+R 硬刷新'),
+						'warning');
+			}
 		}).catch(function() { /* 读不到版本不影响页面 */ });
 	},
 
@@ -221,7 +247,8 @@ return view.extend({
 	},
 
 	applyImages: function(d, fromCache) {
-		var items = (d && d.items) || [];
+		// 兼容老后端的输出形状（v0.6.2 是裸数组）—— 页面被缓存成旧 JS 时至少还能列出镜像
+		var items = (d && d.items) || (Array.isArray(d) ? d : []) || [];
 		this.images = items;
 		if (!this.imgSelect) return;
 		while (this.imgSelect.firstChild)

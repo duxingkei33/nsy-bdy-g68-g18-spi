@@ -39,7 +39,7 @@ function El(tag, attrs, children) {
 const E = function(tag, attrs, children) { return El(tag, attrs, children); };
 const L = { bind: function(fn, self) { return fn.bind(self); } };
 
-function makeEnv(behaviour) {
+function makeEnv(behaviour, srcOverride) {
 	const calls = [];
 	const fsStub = {
 		exec: function(cmd, args) {
@@ -75,7 +75,7 @@ function makeEnv(behaviour) {
 			return o;   // 直接把对象当 view 用
 		}
 	};
-	const wrapped = new Function('view', 'fs', 'ui', 'poll', 'E', 'L', src);
+	const wrapped = new Function('view', 'fs', 'ui', 'poll', 'E', 'L', srcOverride || src);
 	const v = wrapped(view, fsStub, ui, poll, E, L);
 	return { v: v, calls: calls, poll: poll };
 }
@@ -349,6 +349,37 @@ function flush(n) {
 		ck('http:// 链接不 probe，只标注类型', env.v.srcNote.textContent.indexOf('http') >= 0);
 		ck('http:// 链接没有被当成本地路径去 probe',
 			!env.calls.some(function(c) { return c.indexOf('probe http') >= 0; }));
+	}
+
+	console.log('== 15) 页面 JS 的 build ≠ 系统 build → 提示「旧缓存，请硬刷新」');
+	{
+		// 模拟"浏览器缓存了旧 JS"：把页面里带的 build 改成 abc1234，系统里是 deadbee
+		const stale = src.replace("@BUILD@", "abc1234");
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			return {};
+		}, stale);
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(4);
+		ck('诊断区写了「旧缓存」', env.v.diagMsg.indexOf('旧缓存') >= 0);
+		ck('提示里让用户 Ctrl+Shift+R', env.v.diagMsg.indexOf('Ctrl+Shift+R') >= 0);
+	}
+	{
+		// 反过来：build 一致 → 不许误报
+		const fresh = src.replace("@BUILD@", "deadbee");
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			return {};
+		}, fresh);
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(4);
+		ck('build 一致时不误报旧缓存', env.v.diagMsg.indexOf('旧缓存') < 0);
 	}
 
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');

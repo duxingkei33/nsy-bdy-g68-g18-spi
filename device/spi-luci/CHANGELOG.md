@@ -1,5 +1,35 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-27 · v0.6.6：真机「后端 1 秒扫到 4 个镜像、页面却说没有」的根因 = **浏览器缓存了旧 install.js**
+
+真机 `g68-install diag`（v0.6.4）打脸：后端 1 秒、`images` 返回 4 个 165~600MB 的镜像，
+但页面下拉框还是「没扫到本地镜像」—— 说明**页面根本没跑我们改的新 JS**。
+
+查下去是 LuCI 的静态资源缓存键永远不会变：
+
+- `luci.js` 用它自己的 `?v=` 拼所有模块 URL：`view/g68/install.js?v=26.356.51056~b8921dd-0`
+  （`0` 来自 `usr/share/ucode/luci/template/header.ut` 里的 `{{ pkgs_update_time }}`）。
+- `pkgs_update_time` = `/usr/lib/opkg/status` 的 mtime；**我们拼的 rootfs 里压根没有这个文件**
+  （也没有 apk 库）→ 恒为 0；cpio 里所有 mtime 又被归一化成 1 → URL 每版一字不差。
+- uhttpd 发静态文件只带 Last-Modified（1970-01-01），浏览器按"很旧 → 永远新鲜"处理 →
+  **一直用第一次打开的那份 install.js**。所以 v0.6.3 / v0.6.4 前端怎么改，板子上都看不到；
+  v0.6.2 时代的旧 JS 拿新后端返回的对象（`{items:[…]}`）当数组解析 → 永远是"没扫到镜像"。
+
+修法（三重保险）：
+
+1. **覆盖 `luci-base` 的 `header.ut`**（`files/usr/share/ucode/luci/template/header.ut`），把
+   `?v=` 拼上 `-v@VERSION@-@BUILD@` → 每发一版 URL 都变，浏览器必须重新下载；
+   `build-luci.sh` 在打 rootfs 时替换占位符（和 banner 同一个循环）。
+2. **页面自查旧缓存**：`install.js` 自带 `VIEW_BUILD`（同样被替换），加载后与
+   `/etc/g68-release` 的 `build=` 比对，不一致就在诊断区红字 + 弹一条提示
+   「页面 JS 是旧缓存，请 Ctrl+Shift+R」，以后再遇到同类问题一眼看出。
+3. `g68-install diag` 增加两行：`resource_version=…` 和 `install.js: 字节数 + md5 前 8 位`。
+4. 顺手兼容：`applyImages` 同时吃 `{items:[…]}` 和旧的裸数组形状。
+
+测试/守卫：`test-install-js.js` 41 → **44** 项（旧 build → 提示硬刷新；一致时不误报）；
+`verify-luci.py` 增守卫：`header.ut` 必须存在、占位符已替换、`luci.js?v=` 带 `-vX.Y`；
+`install.js` 不许残留 `@VERSION@/@BUILD@`；`diag` 必须打印 `resource_version`。
+
 ## 2026-12-27 · v0.6.5：镜像地址栏 = 唯一入口（http 链接 或 本地全路径）+ 下拉框自动同步
 
 需求（用户）：平时都是填 http:// 链接下 gz 固件来烧；现在也想**直接手打本地文件全路径**烧。

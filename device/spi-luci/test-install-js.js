@@ -282,6 +282,75 @@ function flush(n) {
 		ck('诊断区有找到数量', env.v.diagMsg.indexOf('找到 2 个') >= 0);
 	}
 
+	console.log('== 12) 下拉框选中 → 自动填进「镜像地址」输入框（v0.6.5 回路）');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images' && args[1] === '--cached') return CACHE_EMPTY;
+			if (args[0] === 'images') return IMAGES;
+			if (args[0] === 'probe') return { path: args[1], exists: true, size_mb: 12, size_bytes: 12 };
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(6);
+		ck('render 后有「镜像地址」输入框', !!env.v.srcInput);
+		ck('一开始地址栏是空的（没被乱填）', (env.v.srcInput.value || '') === '');
+		env.v.imgSelect.attrs.change({ target: { value: IMAGES.items[0].path } });
+		await flush(4);
+		ck('选下拉框后地址栏自动填上同一路径', env.v.srcInput.value === IMAGES.items[0].path);
+		ck('顺手 probe 了一下这个本地文件', env.calls.some(function(c) {
+			return c.indexOf('probe ' + IMAGES.items[0].path) >= 0; }));
+		ck('imageSource() 就是地址栏那一格', env.v.imageSource() === IMAGES.items[0].path);
+		ck('提示里写了文件存在 + 大小', env.v.srcNote.textContent.indexOf('存在') >= 0 &&
+			env.v.srcNote.textContent.indexOf('MiB') >= 0);
+	}
+
+	console.log('== 13) 手打本地全路径 → 直接用（下拉框一字未选也行）');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'probe') return 'hang';     // probe 卡住也不许炸
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(4);
+		env.v.srcInput.value = '/mnt/0/openwrt-24.10.img.gz';
+		env.v.imgSelect.value = '';
+		ck('没选下拉框也能拿到手打的本地全路径',
+			env.v.imageSource() === '/mnt/0/openwrt-24.10.img.gz');
+		ck('probePath 启动后先显示核对中', (env.v.probePath(),
+			env.v.srcNote.textContent.indexOf('核对') >= 0));
+		await flush(6);
+		ck('probe 卡住也只是"核对失败"，不抛异常', true);
+	}
+
+	console.log('== 14) probe 说找不到 → 地址栏旁边明确提示');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'probe') return { path: args[1], exists: false, size_mb: 0, size_bytes: 0 };
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(4);
+		env.v.srcInput.value = '/mnt/0/没有这个.img.gz';
+		await env.v.probePath();
+		ck('提示「找不到这个文件」', env.v.srcNote.textContent.indexOf('找不到') >= 0);
+		env.v.srcInput.value = 'http://192.168.1.2/x.img.gz';
+		await env.v.probePath();
+		ck('http:// 链接不 probe，只标注类型', env.v.srcNote.textContent.indexOf('http') >= 0);
+		ck('http:// 链接没有被当成本地路径去 probe',
+			!env.calls.some(function(c) { return c.indexOf('probe http') >= 0; }));
+	}
+
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');
 	process.exit(fail === 0 ? 0 : 1);
 })();

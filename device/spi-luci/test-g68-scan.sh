@@ -164,5 +164,15 @@ ck "扫到 1 个"                        "[ \"\$(jget 'd[\"count\"]')\" = 1 ]"
 ck "没调用 mount"                    "[ ! -f \"$T/mount-called\" ]"
 ck "秒回（${took}s ≤ 3s）"            "[ \"$took\" -le 3 ]"
 
+echo "== 10) probe：本地路径在不在 / 多大（只 stat，不读文件内容）"
+head -c 3145728 /dev/zero > "$T/probe-3m.img.gz"
+: > "$T/probe-chk.sh"
+sh "$T/g68-install" probe "$T/probe-3m.img.gz" > "$T/out.json" 2>/dev/null
+ck "存在的文件 exists=true"         "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"exists\"] is True'"
+ck "size_mb=3"                      "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"size_mb\"]==3, d'"
+sh "$T/g68-install" probe "$T/nope-不存在.img.gz" > "$T/out.json" 2>/dev/null
+ck "不存在的文件 exists=false"      "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"exists\"] is False'"
+ck "不存在的路径也返回合法 JSON"    "python3 -c 'import json;json.load(open(\"$T/out.json\"))'"
+
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]

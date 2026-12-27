@@ -474,12 +474,17 @@ def check_v064(entries):
         problems.append("g68-install 还在用 `wc -c < 镜像文件` 量大小（整份读盘，U 盘上几十秒）")
     if "--nomount" not in sh:
         problems.append("g68-install images 缺 --nomount（测试/自检用）")
+    if "probe_json" not in sh:
+        problems.append("g68-install 缺 probe 命令（页面地址栏失焦核对本地文件用）")
     if "diag_text" not in sh and "diag)" not in sh:
         problems.append("g68-install 缺 diag 自检命令")
 
     for anchor, why in (("execT", "前端没有给 rpcd 调用套超时（rpcd 卡住 → 一直 Loading view…）"),
                         ("pollBusy", "前端进度轮询会叠加（挂住的请求占满浏览器 6 条连接）"),
-                        ("diagBox", "页面没有诊断区（哪一步超时看不出来）")):
+                        ("diagBox", "页面没有诊断区（哪一步超时看不出来）"),
+                        ("srcInput", "「镜像地址」输入框没了（v0.6.5：http 链接或本地全路径都在这一格）"),
+                        ("probePath", "地址栏失焦没有核对本地文件（是否存在/多大）"),
+                        ("imageSource", "写盘没走「镜像地址」输入框这一个来源")):
         if anchor not in js:
             problems.append(f"install.js 缺锚点 {anchor!r}：{why}")
 

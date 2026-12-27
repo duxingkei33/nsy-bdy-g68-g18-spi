@@ -42,7 +42,8 @@ return view.extend({
 	pollBusy: false,
 	diagMsg: '',
 	sel: null,
-	urlInput: null,
+	srcInput: null,
+	srcNote: null,
 	imgSelect: null,
 	diskBox: null,
 	statusBox: null,
@@ -66,6 +67,7 @@ return view.extend({
 	},
 
 	render: function(data) {
+		var self = this;
 		this.disks = (data && data[0]) || [];
 		this.status = (data && data[1]) || {};
 		this.sel = null;
@@ -82,13 +84,29 @@ return view.extend({
 		}, '');
 		this.titleEl = E('h2', {}, '系统安装 · G68 应急系统');
 
-		this.urlInput = E('input', {
+		// 唯一来源：镜像地址（http:// 链接 或 本地文件全路径）。
+		// 下拉框选中、手打路径、写盘全走这一个输入框（v0.6.5）。
+		this.srcInput = E('input', {
 			'type': 'text', 'class': 'cbi-input-text',
 			'style': 'width:60%; min-width:22em',
-			'placeholder': 'http://192.168.1.10/openwrt-24.10-rockchip-armv8.img.gz'
+			'placeholder': 'http://192.168.1.10/openwrt-24.10-rockchip-armv8.img.gz   或   /mnt/0/openwrt-24.10-rockchip-armv8.img.gz',
+			// 手打完本地全路径 → 失焦就探一下在不在（不阻塞：超时 5 秒当"查不到"）
+			'blur': function() { self.probePath(); }
 		});
+		this.srcNote = E('span', { 'style': 'margin-left:.6em; opacity:.8' }, '');
 
-		this.imgSelect = E('select', { 'class': 'cbi-input-select' });
+		this.imgSelect = E('select', {
+			'class': 'cbi-input-select',
+			// 下拉框选了 → 自动同步到上面那个「镜像地址」输入框（v0.6.5 的回路）
+			'change': function(ev) {
+				var el = (ev && ev.target) ? ev.target : self.imgSelect;
+				var v = (el && el.value || '').trim();
+				if (v && self.srcInput) {
+					self.srcInput.value = v;
+					self.probePath();
+				}
+			}
+		});
 		this.imgSelect.appendChild(E('option', { 'value': '' }, '正在扫描 U 盘…'));
 		this.imgNote = E('span', { 'style': 'margin-left:.6em; opacity:.8' }, '');
 
@@ -119,9 +137,13 @@ return view.extend({
 			E('h3', {}, '或者 · 写入现成系统镜像'),
 			E('div', { 'class': 'cbi-map-descr' },
 				'整盘 dd 写进去（不做分区/格式化/引导配置，镜像本身得自带引导）。' +
-				'可以用 URL 在线下（仅 http，板子没有 TLS 库），也可以先把镜像拷到 U 盘再选。'),
-			E('p', {}, [ E('label', {}, '镜像 URL：'), this.urlInput ]),
-			E('p', {}, [ E('label', {}, '或本地文件（U 盘里的）：'), this.imgSelect, this.imgNote ]),
+				'下面这一个输入框就是**唯一的镜像来源**：填 http:// 链接（板子没有 TLS 库，只能是 http），' +
+				'或直接手打本地文件的全路径（例如 /mnt/0/openwrt.img.gz）。'),
+			E('p', {}, [ E('label', {}, '镜像地址：'), this.srcInput, this.srcNote ]),
+			E('p', {}, [ E('label', {}, '或从扫到的本地镜像里选：'), this.imgSelect, this.imgNote ]),
+			E('div', { 'class': 'cbi-map-descr', 'style': 'margin:-.3em 0 .6em 0' },
+				'选了下拉框会自动把它的路径填进上面的「镜像地址」；反过来你在地址栏手打本地全路径也直接生效' +
+				'（失焦会核对文件在不在、多大）。点「把镜像写到选中磁盘…」时**只读地址栏那一格**。'),
 			E('p', {}, [
 				E('button', {
 					'class': 'cbi-button cbi-button-neutral',
@@ -214,6 +236,20 @@ return view.extend({
 				this.imgSelect.appendChild(E('option', { 'value': it.path },
 					it.path + '  (' + it.size_mb + ' MiB)'));
 			}.bind(this));
+		}
+
+		// 下拉框 ↔ 地址栏 双向同步（v0.6.5）
+		if (this.srcInput) {
+			var cur = (this.srcInput.value || '').trim();
+			if (cur) {
+				for (var i = 0; i < items.length; i++) {
+					if (items[i].path === cur) { this.imgSelect.value = cur; break; }
+				}
+			} else if (items.length === 1) {
+				// 只扫到一个镜像、地址栏还空着 → 直接填上，省一次点选
+				this.srcInput.value = items[0].path;
+				this.imgSelect.value = items[0].path;
+			}
 		}
 
 		var note = '找到 ' + items.length + ' 个';
@@ -392,23 +428,59 @@ return view.extend({
 		});
 	},
 
+	// v0.6.5：镜像来源只有「镜像地址」输入框这一个地方（http:// 链接 或 本地全路径）。
+	// 下拉框选中会自动填进这一格，所以这里**只读 srcInput**；imgSelect 仅作兜底。
+	imageSource: function() {
+		var v = (this.srcInput && this.srcInput.value || '').trim();
+		if (v) return v;
+		return (this.imgSelect && this.imgSelect.value || '').trim();
+	},
+
+	// 填完本地路径核对一下在不在、多大（只读 stat，不读文件内容；5 秒超时当查不到）
+	probePath: function() {
+		var self = this;
+		var p = (this.srcInput && this.srcInput.value || '').trim();
+		if (!this.srcNote) return Promise.resolve();
+		if (!p) { this.srcNote.textContent = ''; return Promise.resolve(); }
+		if (/^https?:\/\//i.test(p)) {
+			this.srcNote.textContent = '（http 链接）';
+			return Promise.resolve();
+		}
+		if (p.charAt(0) !== '/') {
+			this.srcNote.textContent = '（既不是 http:// 链接，也不是以 / 开头的本地全路径）';
+			return Promise.resolve();
+		}
+		this.srcNote.textContent = '（核对中…）';
+		return execT([ 'probe', p ], 5000).then(function(r) {
+			var d = parseJSON(r.stdout, null);
+			if (!d) throw new Error('probe 返回的不是 JSON');
+			if (d.exists) {
+				self.srcNote.textContent = '（本地文件存在，' + d.size_mb + ' MiB）';
+			} else {
+				self.srcNote.textContent = '（⚠ 板子上找不到这个文件 —— 路径/挂载点再看一下，或点「重新扫描镜像」）';
+			}
+		}).catch(function(e) {
+			self.srcNote.textContent = '（核对失败：' + errText(e) + '）';
+		});
+	},
+
 	handleImage: function() {
 		var self = this, dev = this.sel;
 		if (!dev) {
 			ui.addNotification(null, E('p', {}, '先在第 1 步选一块目标磁盘'), 'warning');
 			return Promise.resolve();
 		}
-		var url = (this.urlInput && this.urlInput.value || '').trim();
-		var local = (this.imgSelect && this.imgSelect.value || '').trim();
-		var src = url || local;
+		var src = this.imageSource();
 		if (!src) {
-			ui.addNotification(null, E('p', {}, '镜像来源没填：写个 http:// 地址，或选一个本地镜像文件'), 'warning');
+			ui.addNotification(null, E('p', {}, '镜像来源没填：在「镜像地址」里写 http:// 链接或本地全路径（也可以从下拉框选一个）'), 'warning');
 			return Promise.resolve();
 		}
+		var isUrl = /^https?:\/\//i.test(src);
+		var kind = isUrl ? 'http 链接' : (src.charAt(0) === '/' ? '本地文件' : '⚠ 既不是 http:// 也不是 / 开头，写盘会失败');
 
 		return ui.showModal('确认整盘写入 /dev/' + dev, [
 			E('p', {}, '下面把镜像整盘 dd 到 /dev/' + dev + '，该盘所有数据/分区表都会被覆盖。'),
-			E('p', {}, [ E('strong', {}, '镜像来源：'), E('code', {}, src) ]),
+			E('p', {}, [ E('strong', {}, '镜像来源：'), E('code', {}, src), E('span', {}, '  （' + kind + '）') ]),
 			E('p', { 'class': 'cbi-map-descr' },
 				'写入完成后按镜像自带的引导方式启动；若该镜像没有 U-Boot 可识别的引导配置，' +
 				'就要靠它自己的内核/引导（extlinux.conf / boot.scr）—— 写完后点「重启进入新系统」试。'),

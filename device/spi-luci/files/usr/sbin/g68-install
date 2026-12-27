@@ -10,6 +10,7 @@
 #                                        一个都没扫到才把 U 盘分区只读挂到 /mnt/mediaN 再扫；
 #                                        默认只扫挂载点根目录 + 8 秒预算，超时返回已扫到的）
 #    g68-install status                  上次/当前操作进度（JSON，给网页轮询）
+#    g68-install probe <路径>             本地文件在不在/多大（JSON；页面输入框失焦核对用）
 #    g68-install diag                     一键自检（纯文本；"页面转圈/扫不到镜像"先跑它）
 #    g68-install log [行数]               日志尾部
 #
@@ -393,6 +394,21 @@ spawn_bg() {
 	printf '{"started":true,"pid":%s}\n' "$(cat "$PIDF" 2>/dev/null || echo 0)"
 }
 
+# 探一个本地路径在不在、多大（给页面「镜像地址」输入框失焦核对用）
+#   只 stat，不读文件内容（用 ls -ln 拿大小）—— 1~2GB 的镜像也不会卡
+probe_json() {   # probe_json <路径>
+	_p="$1"
+	if [ -n "$_p" ] && [ -f "$_p" ]; then
+		_sz=$(ls -ln "$_p" 2>/dev/null | awk '{print $5}')
+		case "$_sz" in ''|*[!0-9]*) _sz=0 ;; esac
+		printf '{"path":"%s","exists":true,"size_mb":%s,"size_bytes":%s}\n' \
+			"$(printf '%s' "$_p" | jsq)" "$(( _sz / 1048576 ))" "$_sz"
+	else
+		printf '{"path":"%s","exists":false,"size_mb":0,"size_bytes":0}\n' \
+			"$(printf '%s' "$_p" | jsq)"
+	fi
+}
+
 # 一键自检（纯文本，串口/ttyd 里直接看）：
 #   g68-install diag   —— 页面转圈、扫不到 U 盘镜像这类问题，先跑它把现场记下来
 #   每一步都套了超时，任何一步卡住都会打印「超时」而不是把整个自检挂住。
@@ -443,6 +459,7 @@ case "$cmd" in
 	list|disks)   json_disks ;;
 	images)       json_images "$@" ;;
 	status)       status_json ;;
+	probe)        probe_json "${1:-}" ;;
 	diag)         diag_text ;;
 	log)          tail -n "${1:-40}" "$LOG" 2>/dev/null ;;
 	install)
@@ -461,7 +478,7 @@ case "$cmd" in
 		esac
 		;;
 	*)
-		echo "用法: g68-install {list|images [--deep] [--cached] [--nomount] [--budget N]|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|status|diag|log [n]}"
+		echo "用法: g68-install {list|images [--deep] [--cached] [--nomount] [--budget N]|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|status|probe <路径>|diag|log [n]}"
 		exit 2
 		;;
 esac

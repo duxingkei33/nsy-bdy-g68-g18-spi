@@ -605,7 +605,15 @@ run_grow() {   # run_grow <盘名>   —— 把最后一个分区扩到盘尾（
 	progress "1/3 sfdisk -N $_lnum"
 	log "扩分区 $(part_bn "$_gd" "$_lnum"): size=+（填到盘尾，期望 $(( _want / 2048 )) MiB）"
 	if ! printf 'size=+\n' | sfdisk --force -N "$_lnum" "/dev/$_gd" >>"$LOG" 2>&1; then
-		log "FAIL: sfdisk -N $_lnum 扩容失败（看上面的输出）"; echo 2 > "$STAT"; exit 2
+		# 版本差异兜底：老一点的 util-linux 不认 named-fields 里的 size=+，
+		# 就写显式绝对值（start 不动，size = 期望扇区数），效果一样。
+		_param="start=$_lst, size=$_want"
+		log "size=+ 被拒，改试显式值：$_param"
+		if ! printf 'start=%s, size=%s\n' "$_lst" "$_want" | sfdisk --force -N "$_lnum" "/dev/$_gd" >>"$LOG" 2>&1; then
+			log "FAIL: sfdisk -N $_lnum 扩容失败（看上面的输出）"
+			sfdisk --dump "/dev/$_gd" >>"$LOG" 2>&1
+			echo 2 > "$STAT"; exit 2
+		fi
 	fi
 
 	# ---- 唯一的判据：内核里的分区尺寸（sysfs）必须等于期望值 ----

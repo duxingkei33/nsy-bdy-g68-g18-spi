@@ -54,14 +54,21 @@ case "$*" in
       diskm="${FAKE_DISK:-}"
       p="$G68_SYSFS/block/$diskm/${diskm}p$num"
       [ -d "$p" ] || { echo "sfdisk: no such partition p$num" >&2; exit 1; }
+      # 读 stdin：必须是显式 start=/size=（不准再用 size=+，util-linux 2.37 不认）
+      line=""; IFS= read -r line || true
+      case "$line" in *size=+) echo "sfdisk: size=+ 不被接受（2.37 会报 unsupported command）" >&2; exit 1;; esac
+      want=$(printf '%s' "$line" | sed -n 's/.*size=\([0-9][0-9]*\).*/\1/p')
+      [ -n "$want" ] || { echo "sfdisk: 输入里没解析到 size=：[$line]" >&2; exit 1; }
       # FAKE_NOUPDATE=1：模拟「分区表写了但内核没重读」（sfdisk 照样返回 0）
       [ "${FAKE_NOUPDATE:-0}" = 1 ] && { echo "sfdisk: (模拟) 未重读分区表" >&2; exit 0; }
       st=$(cat "$p/start")
       tot=$(cat "$G68_SYSFS/block/$diskm/size")
       rsv=0
       [ "${FAKE_TABLE:-dos}" = gpt ] && rsv=${FAKE_RSV:-33}
-      echo $(( tot - rsv - st )) > "$p/size"
-      echo "sfdisk: grew p$num to $(( tot - rsv - st )) sectors" >&2
+      exp=$(( tot - rsv - st ))
+      [ "$want" = "$exp" ] || { echo "sfdisk: 传的 size=$want 与预期 $exp 不符" >&2; exit 1; }
+      echo "$want" > "$p/size"
+      echo "sfdisk: grew p$num to $want sectors" >&2
       ;;
 esac
 exit 0
@@ -165,7 +172,7 @@ ck "noop 退出码 0"                  "[ \"\$(tail -1 \"$T/tmp/g68-install.stat
 ck "日志写「已经是最大」"           "grep -q '已经是最大' \"$T/tmp/g68-install.log\""
 ck "幂等：没调 sfdisk -N"           "! grep -q -- '-N ' \"$SHIMLOG\""
 
-echo "== 6) grow：sfdisk -N 3 传 size=+ → 回读 sysfs 校验 → e2fsck -p → resize2fs"
+echo "== 6) grow：sfdisk -N 3 传显式 start/size → 回读 sysfs 校验 → e2fsck -f -p → resize2fs"
 mkdisk nvme0n4 "$TOTAL" "$P3"
 : > "$SHIMLOG"; : > "$T/tmp/g68-install.log"; echo 0 > "$T/tmp/g68-install.state"
 FAKE_DISK=nvme0n4 sh "$T/g68-install" grow nvme0n4 >/dev/null 2>&1
@@ -174,7 +181,7 @@ ck "sfdisk --force -N 3 被调用"     "grep -q 'sfdisk --force -N 3' \"$SHIMLOG
 ck "回读校验：p3 扩到盘尾（$(( TOTAL - 204800 )) 扇区）" \
    "[ \"\$(cat \"$T/sys/block/nvme0n4/nvme0n4p3/size\")\" = $(( TOTAL - 204800 )) ]"
 ck "日志有「回读校验通过」"         "grep -q '回读校验通过' \"$T/tmp/g68-install.log\""
-ck "e2fsck -p 在 p3 上跑过"         "grep -q 'e2fsck -p .*nvme0n4p3' \"$SHIMLOG\""
+ck "e2fsck -f -p 在 p3 上跑过（不带 -f 时 resize2fs 会拒绝干活）" "grep -q 'e2fsck -f -p .*nvme0n4p3' \"$SHIMLOG\""
 ck "resize2fs 在 p3 上跑过"         "grep -q 'resize2fs .*nvme0n4p3' \"$SHIMLOG\""
 ck "日志有 OK"                      "grep -q 'OK: .*nvme0n4' \"$T/tmp/g68-install.log\""
 ck "progress 写到 3/3 done"         "grep -q 'PROGRESS 3/3 done' \"$T/tmp/g68-install.log\""

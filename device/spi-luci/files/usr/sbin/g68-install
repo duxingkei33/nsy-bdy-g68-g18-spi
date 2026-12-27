@@ -603,17 +603,14 @@ run_grow() {   # run_grow <盘名>   —— 把最后一个分区扩到盘尾（
 	_want=$(( _tot - _rsv - _lst ))     # 扩完后 p$_lnum 期望的扇区数
 
 	progress "1/3 sfdisk -N $_lnum"
-	log "扩分区 $(part_bn "$_gd" "$_lnum"): size=+（填到盘尾，期望 $(( _want / 2048 )) MiB）"
-	if ! printf 'size=+\n' | sfdisk --force -N "$_lnum" "/dev/$_gd" >>"$LOG" 2>&1; then
-		# 版本差异兜底：老一点的 util-linux 不认 named-fields 里的 size=+，
-		# 就写显式绝对值（start 不动，size = 期望扇区数），效果一样。
-		_param="start=$_lst, size=$_want"
-		log "size=+ 被拒，改试显式值：$_param"
-		if ! printf 'start=%s, size=%s\n' "$_lst" "$_want" | sfdisk --force -N "$_lnum" "/dev/$_gd" >>"$LOG" 2>&1; then
-			log "FAIL: sfdisk -N $_lnum 扩容失败（看上面的输出）"
-			sfdisk --dump "/dev/$_gd" >>"$LOG" 2>&1
-			echo 2 > "$STAT"; exit 2
-		fi
+	log "扩分区 $(part_bn "$_gd" "$_lnum"): 显式 start=$_lst size=$_want（期望 $(( _want / 2048 )) MiB）"
+	# 写显式绝对值，不用 named-fields 的 `size=+`：util-linux 2.37 会报
+	# 「line 1: unsupported command」（CI loop 真跑实测），2.40 才认。显式值和 size=+ 等价，
+	# 而且和我们下面的回读期望值完全一致，可校验。
+	if ! printf 'start=%s, size=%s\n' "$_lst" "$_want" | sfdisk --force -N "$_lnum" "/dev/$_gd" >>"$LOG" 2>&1; then
+		log "FAIL: sfdisk -N $_lnum 扩容失败（看上面的输出）"
+		sfdisk --dump "/dev/$_gd" >>"$LOG" 2>&1
+		echo 2 > "$STAT"; exit 2
 	fi
 
 	# ---- 唯一的判据：内核里的分区尺寸（sysfs）必须等于期望值 ----
@@ -630,8 +627,10 @@ run_grow() {   # run_grow <盘名>   —— 把最后一个分区扩到盘尾（
 	fi
 	log "回读校验通过：sysfs 里 $(part_bn "$_gd" "$_lnum") = $_got 扇区（$(( _got / 2048 )) MiB）"
 
-	progress "2/3 e2fsck -p $_pdev"
-	e2fsck -p "$_pdev" >>"$LOG" 2>&1; _frc=$?
+	progress "2/3 e2fsck -f -p $_pdev"
+	# 必须 -f：`e2fsck -p` 对干净的文件系统是空操作，resize2fs 随后会报
+	# 「Please run 'e2fsck -f /dev/xxx' first.」直接失败（CI loop 真跑实测）。
+	e2fsck -f -p "$_pdev" >>"$LOG" 2>&1; _frc=$?
 	if [ "$_frc" -ge 4 ]; then
 		log "FAIL: e2fsck $_pdev 报错 rc=$_frc（看上面的输出）"; echo 2 > "$STAT"; exit 2
 	fi

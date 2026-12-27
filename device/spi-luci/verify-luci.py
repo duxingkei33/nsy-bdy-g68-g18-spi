@@ -529,7 +529,7 @@ def check_v067(entries):
 
       1. rootfs 里必须有 /usr/sbin/resize2fs（来自单独的 resize2fs 包）
       2. g68-install 有 space / grow 两条命令 + sysfs 取数（不读盘）
-      3. grow 只用 sfdisk -N + e2fsck -p + resize2fs；必须有回读校验 / 在用就拒 / GPT 保留扇区按块大小算
+      3. grow 只用 sfdisk -N（显式 start/size）+ e2fsck -f -p + resize2fs；必须有回读校验 / 在用就拒 / GPT 保留扇区按块大小算
          （v0.6.7 只做「扩最后一个分区」；Docker 之类的新分区让用户进系统后自己划）
       4. install.js 有入口（detectSpace / renderSpace / handleGrow / 'grow' / spaceBox）
     """
@@ -546,11 +546,11 @@ def check_v067(entries):
         ("space_json", "g68-install 缺 space 命令（页面靠它检测未分配空间）"),
         ("run_grow", "g68-install 缺 grow 命令（扩到最大 / 新建 Docker 分区）"),
         ("G68_SYSFS", "g68-install 的 space/grow 要从 sysfs 取分区表（G68_SYSFS 前缀给测试用）"),
-        ("size=+", "grow 没有用 sfdisk -N 的 size=+ 把最后一个分区扩到最大"),
+        ("start=%s, size=%s", "grow 没用 sfdisk -N 写显式 start/size（size=+ 在 util-linux 2.37 会 unsupported command）"),
         ("dev_in_use", "grow 没有「分区在用就拒绝」的检查（挂载着 resize2fs 会撞 EINVAL，且 BLKRRPART 必失败）"),
         ("内核未重读分区表", "grow 缺少回读校验（sfdisk 2.40 整表重读失败也返回 0 → 假成功）"),
         ("gpt_rsv", "GPT 盘尾保留扇区没按逻辑块大小算（硬编码 33 在 4K 盘上会错）"),
-        ("e2fsck -p", "grow 扩分区前没有 e2fsck -p"),
+        ("e2fsck -f -p", "grow 扩分区前没有 e2fsck -f -p（-p 对干净 fs 是空操作，resize2fs 会拒绝）"),
         ("resize2fs", "grow 没有调 resize2fs（分区变大但文件系统没跟上）"),
     ):
         if anchor not in sh:

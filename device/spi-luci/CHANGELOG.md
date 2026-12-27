@@ -45,8 +45,15 @@ Docker 之类的单独分区不进这里 —— 用户需要的话进系统后�
     建 ext4 → 挂载时 grow 必须 rc=2 → umount 后 grow 真扩 → 回读 sysfs → dumpe2fs 对比 fs 字节 →
     再跑一次幂等`，之后另开一块 3 GiB GPT 盘再走一遍（断言 size = 整盘 − 33 − 起始）。
     Ubuntu runner 的 util-linux 与板子 sfdisk 2.40 同走整表 BLKRRPART。
-    **第一把就抓出真 bug**：`part_bn`/`part_dev` 只认 `nvme*`/`mmcblk*`，`loop3` 被拼成 `loop32`
-    → `blkid` 读不到 fs → `space` 永远 `growable=false`；已改成内核规则「盘名末尾是数字才加 p」。
+    **这个真跑前后抓出三个真 bug（桩测试一个都测不出来）**：
+    1. `part_bn`/`part_dev` 只认 `nvme*`/`mmcblk*`，`loop3` 被拼成 `loop32` → `blkid` 读不到 fs
+       → `space` 永远 `growable=false`。已改成内核规则「盘名末尾是数字才加 p」。
+    2. **named-fields 的 `size=+` 在 util-linux 2.37 直接报 `line 1: unsupported command`**
+       → 改成写显式绝对值 `start=<原值>, size=<期望扇区数>`（和回读期望完全一致，可校验）。
+    3. **`e2fsck -p` 对干净的 fs 是空操作，`resize2fs` 随后报 "Please run 'e2fsck -f' first" 失败**
+       → 改成 `e2fsck -f -p`。
+  - 新增独立 workflow **`growtest.yml`**（push 即跑，约 1 分钟）：正式发布那轮要 50 分钟，
+    门禁挂在里面失败一次就白烧一轮构建，所以先在这个轻量 workflow 里把 grow 真跑跑绿。
   - 顺手修好早已失效的 `test-g68-install.sh`（还在按 v0.3 的裸数组断言 images）。
 - **守卫**：`verify-luci.py` 增 `check_v067`：rootfs 必须有 `/usr/sbin/resize2fs`；
   `g68-install` 必须有 `space_json/run_grow/G68_SYSFS/size=+/dev_in_use/内核未重读分区表/gpt_rsv/e2fsck -p/resize2fs`；

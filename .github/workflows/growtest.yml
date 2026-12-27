@@ -1,0 +1,41 @@
+name: g68-growtest
+
+# 只跑「grow 真盘」，约 1 分钟 —— 给 spi-release 里那个 50 分钟的构建当快速门禁。
+# 背景：spi-release 一次要 50 分钟，growtest 挂在里面失败时整轮构建白跑。
+# 这里 push 就自动跑，绿了再去 dispatch 正式发布。
+on:
+  push:
+    branches: [ fix/net-rtl8367s, main ]
+    paths:
+      - 'device/spi-luci/files/usr/sbin/g68-install'
+      - 'device/spi-common/installer.sh'
+      - 'device/spi-luci/test-g68-grow*.sh'
+      - '.github/workflows/growtest.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: g68-growtest-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: preflight (引用/语法自检)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 引用完整性 + 语法自检
+        run: bash device/spi-common/preflight.sh
+
+  growtest:
+    name: grow 真盘路径（loop device）
+    needs: preflight
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 桩测试（不需要 root）
+        run: bash device/spi-luci/test-g68-grow.sh device/spi-luci/files/usr/sbin/g68-install device/spi-common/installer.sh
+      - name: loop device 真跑（sfdisk -N → 回读 → e2fsck -f -p → resize2fs）
+        run: sudo bash device/spi-luci/test-g68-grow-ci.sh

@@ -1,5 +1,57 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-27 · v0.6.7：镜像写完**自动**把最后一个分区扩到最大（+ 四条真机级加固）
+
+真机反馈（v0.6.6）：「用页面更新（整盘 dd 镜像）之后，还得手动把分区扩到最大」——
+NVMe 上最后一个分区 `rootfs_data` 只有 2 GiB，盘尾还空着 235 GiB；而且 rescue 里
+**`resize2fs` 根本没有**（`e2fsprogs` 包里只有 e2fsck 和建文件系统那两个），只能自己折腾。
+
+**范围（用户定的）：只做「把最后一个分区扩到最大」，默认就扩。**
+Docker 之类的单独分区不进这里 —— 用户需要的话进系统后在磁盘管理里自己划。
+
+- **后端 `g68-install`**：
+  - `space <盘>` → JSON（`table/total_mb/free_mb/free_sectors/last_num/last_part/last_fs/
+    last_size_mb/last_in_use/growable/parts[]`）：全走 sysfs，**只读、几十毫秒**。
+  - `grow <盘> [--bg]`：`sfdisk -N <最后分区>` 传 `size=+` → **回读校验** → `e2fsck -p` → `resize2fs`。
+  - **四条加固（豆包评审指出的，别再改回去）**：
+    1. **回读校验是唯一判据**：sfdisk 2.40 走整表 BLKRRPART，盘上有东西占着时内核拒绝重读
+       但 sfdisk 照样返回 0；接着 resize2fs 看到旧尺寸会「already N blocks long」退出 0 →
+       页面报「已扩到 235 GiB」而一个字节没多。现在只认 `/sys` 里的分区尺寸 == 期望值
+       （`want = 整盘 - GPT保留 - 起始`），不等就 FAIL 并提示「重启后重跑 grow」。
+    2. **分区在用就拒绝，不主动 umount**（别人的数据盘 / overlay upperdir 不该被我们卸）：
+       挂着做 resize2fs 会走内核在线扩容路径（撞 reserved GDT / EINVAL，真机踩过），
+       BLKRRPART 也必然失败。`/proc/mounts` + `/proc/swaps` 命中 → FAIL，文案写明原因。
+    3. **幂等**：最后分区已经在盘尾（空余 < 2 MiB）→ noop 成功返回，重复点不重复动表。
+    4. **GPT 盘尾保留按逻辑块大小算**：512B → 33 扇区，4K → 5（1 头 + 4 个表扇区），
+       不再硬编码 33（`queue/logical_block_size`）。
+  - 非 ext2/3/4（如 f2fs）/ 没有空余 → 明确 FAIL（退出码 2），**不动分区表**。
+- **rootfs 补 `resize2fs`**：`luci-rootfs.py` 的 SEEDS 加 `"resize2fs"`（OpenWrt 单独一个包）。
+- **页面 `install.js`**：
+  - 开页面就把每块盘探一遍（没选盘也提示「/dev/nvme0n1 还有 235.5 GiB 未分配」）；
+  - **写镜像成功后自动跑一次 `grow`**（用户要求「一旦搞了镜像之后就扩开」），
+    弹提示「镜像写完，正在自动把 /dev/nvme0n1p3 扩到最大」；跑完报「分区扩容完成：… 现在 243200 MiB」；
+  - 也可手动点「把 N GiB 全部并入 /dev/nvme0n1p3」（确认弹窗写明 sfdisk/e2fsck/resize2fs/别断电）；
+  - 分区在用 / f2fs → 按钮不出现，写明原因（「正在使用：挂载在 /mnt/0 —— 先 unmount」）；
+  - 「进度 / 日志」上方直接写**耗时提示**（写盘停在 100% 不动：600 MB ≈ 30s~2min、1.6 GB ≈ 2~5min，别断电）。
+- **串口**：`/init` 抬头本身带 `v0.6.7 build xxxxxxx`（以前版本只在紧跟的 `g68-release` 那几行）；
+  `banner` 补「插路由器 → 自动 DHCP（hostname g68rescue）／直连电脑无 DHCP → http://192.168.99.99/，5 个网口随便插」。
+- **测试**：
+  - `test-g68-grow.sh` 重写为 **39** 项（MBR/GPT、512B 与 4K 保留扇区、f2fs、被挂载 → 拒、
+    幂等 noop、真扩走 sfdisk -N + 回读 + e2fsck + resize2fs、**「sfdisk 返回 0 但 sysfs 没变 → 必须 FAIL」**、
+    e2fsck rc=4 → 不跑 resize2fs）；
+  - `test-install-js.js` **66** 项（自动探测/单个「全部并入」入口/弹窗确认才发 `grow … --bg`/
+    写镜像跑完**自动**扩/install 跑完不擅自扩/在用或 f2fs 时按钮不出现）；
+  - 新增 CI job **`growtest`**（loop device 真跑）：`truncate 4G → losetup --partscan → sfdisk MBR →
+    建 ext4 → 挂载时 grow 必须 rc=2 → umount 后 grow 真扩 → 回读 sysfs → dumpe2fs 对比 fs 字节 →
+    再跑一次幂等`。Ubuntu runner 的 util-linux 与板子 sfdisk 2.40 同走整表 BLKRRPART。
+  - 顺手修好早已失效的 `test-g68-install.sh`（还在按 v0.3 的裸数组断言 images）。
+- **守卫**：`verify-luci.py` 增 `check_v067`：rootfs 必须有 `/usr/sbin/resize2fs`；
+  `g68-install` 必须有 `space_json/run_grow/G68_SYSFS/size=+/dev_in_use/内核未重读分区表/gpt_rsv/e2fsck -p/resize2fs`；
+  `install.js` 必须有 `spaceBox/detectSpace/handleGrow/'grow'`（拿 v0.6.6 的 ITB 实测被拦下）。
+- **已知限制**：`sfdisk -N` 的写表路径只在 loop device（CI `growtest`）和桩测试里跑过，
+  **真机 NVMe 待验一次**；要求目标盘上的分区**全部未挂载**（脚本会检查并拒绝，不会替用户卸载）；
+  sfdisk 2.40 没有单分区 BLKPG 通知，走整表重读。
+
 ## 2026-12-27 · v0.6.6 文档：使用说明 + 烧录耗时提示（纯文档，镜像未重建）
 
 用户反馈：「点烧录会有一段像卡在那里」，另外要一份从接网线到刷完的说明。

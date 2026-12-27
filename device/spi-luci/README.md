@@ -23,6 +23,24 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 逻辑与脚本测试通过，**未真机点过** |
 | NVMe / PCIe 目标盘 | ❌ 未测 |
 
+### 2026-12-27 v0.6.7：镜像写完**自动**把最后一个分区扩到最大（只扩最后分区）
+
+- 真机（v0.6.6）：页面整盘 dd 完镜像后，最后分区（rootfs_data）只有 2 GiB，盘尾 235 GiB 空着；
+  而且 rescue 里**没有 `resize2fs`**（`e2fsprogs` 包里只有 e2fsck 和建文件系统那两个）→ 只能自己折腾。
+- 后端新增 `g68-install space <盘>`（只读 sysfs，报空余/最后分区/是否可扩/是否在用）与
+  `g68-install grow <盘> [--bg]`：`sfdisk -N <最后分区>` 传 `size=+` → **回读 sysfs 校验** →
+  `e2fsck -p` → `resize2fs`。
+- 四条加固：① 判据只有「sysfs 里分区尺寸 == 期望值」（sfdisk 整表重读失败也返回 0 → 假成功）；
+  ② 分区在用（挂载/swap）就拒绝、**不主动 umount** 别人的分区；③ 已在盘尾 → 幂等 noop；
+  ④ GPT 盘尾保留按逻辑块大小算（512B→33 / 4K→5）。
+- 页面：开页面就把每块盘探一遍；**写镜像成功后自动扩一次**（用户要求「搞了镜像就扩开」）；
+  也可手动点「把 N GiB 全部并入 /dev/xpN」；在用 / f2fs → 按钮不出现并写明原因；
+  「进度 / 日志」上方写了写盘耗时提示。
+- **只扩最后一个分区**：Docker 之类的新分区不进这里，用户需要就进系统后在磁盘管理里自己划。
+- rootfs：`luci-rootfs.py` 的 SEEDS 加 `resize2fs`（OpenWrt 单独的包）。
+- 测试：`test-g68-grow.sh` **39** 项 + `test-install-js.js` **66** 项 + 新增 CI job **`growtest`**
+  （loop device 上真跑 sfdisk -N / 回读 / e2fsck / resize2fs，含「挂载时被拒」）；`verify-luci.py` 增 `check_v067`。
+
 ### 2026-12-27 v0.6.6：页面「没扫到镜像」的真凶 = 浏览器缓存了旧 install.js
 
 - 真机 `diag` 证明后端 1 秒返回 4 个镜像，页面却仍显示"没扫到" → 页面跑的是**旧 JS**。
@@ -94,29 +112,17 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 
 ### 待办（下一步要查的）
 
-**v0.6.7 候选（`2026-12-27` 评估）**
-
-- [ ] **写盘实时刻度进度条（已评估：可行，工作量小）**
-  - 板子 busybox `dd` **没有 `status=progress`**（rootfs 里 `strings busybox | grep progress` = 0 命中），
-    所以不能靠 dd 自己报 —— 改成**采样**：写盘前记一次 `/sys/block/<disk>/stat` 第 7 列
-    （sectors written）基线，后台每 1 秒再读一次，`Δsectors×512` = 已落盘字节；同时可读
-    `/proc/<dd pid>/io` 的 `rchar`（dd 从 `gzip -dc` 管道读到的**解压后**字节）做交叉校验。
-  - 分母：`.img` = 文件大小；`.img.gz` = gz 尾 4 字节 ISIZE（解压后大小）；
-    **http 来源拿不到分母**（没法先探）→ 只显示「已写 X MiB / 速度 / 已用时间」，条做 indeterminate。
-  - 输出格式扩一行：`PROGRESS 1/1 write-image 62% 412/660MiB 23MB/s eta 11s`，
-    `status_json` 多给 `bytes_done/bytes_total/speed/eta`；前端现有的进度条 + 3 秒轮询直接吃。
-  - 顺带修：现在 `1/1 write-image` 的 step 就是 `1/1` → `progress_pct` 算出来 **100%**，
-    所以条一上来就满格不动（用户最困惑的就是这个）。改成写盘阶段用字节算百分比。
-- [ ] 页面顶部加一条**耗时提示**（「真正写盘会停在 100% 不动，正常 1~5 分钟，别断电」），
-  串口 banner 也补一行 `无 DHCP 时直连电脑 → http://192.168.99.99/`。
-- [ ] 串口第一段抬头（`/init` 打的 `NSY G68-PLUS SPI rescue system  (OpenWrt + LuCI, B)`）本身也拼上
-  `v0.6.x build xxxxxxx` —— 现在版本是在紧跟的 `g68-release` 那几行里（`version=0.6.6`）；banner 早就带了。
 - [ ] 用真机复测「U 盘本地镜像 → 写盘」（v0.6.5 已支持地址栏填本地全路径，写盘逻辑未变，
   但**本地文件路径仍未真机跑通一次**）。
+- [ ] 用真机复测 v0.6.7 的 `grow`：`space` 认得 NVMe 的分区、`grow` 后 `resize2fs` 真的长到
+  235 GiB、`df -h /` 看得见。CI 的 `growtest`（loop device）已覆盖 sfdisk -N 字段解析 / 写表 /
+  内核重读 / 挂载被拒；真机要确认的只剩 NVMe 上 2.40 版 sfdisk 的实际表现。
 - [ ] （可选，**默认不改**）`CONFIG_BOOTDELAY` 2 → 5，把串口打断窗口从 2 秒拉长到 5 秒。
   代价：每次冷启多等 3 秒。**没有 `saveenv`**（构建无 env 存储区），只能重编 U-Boot。
   打断用法见 [`device/uboot/spi/v2/README.md`](../uboot/spi/v2/README.md) 的「串口打断 U-Boot」。
-
+- [ ] （可选）写盘字节级真进度条：板子 busybox `dd` 没有 `status=progress`，得采样
+  `/sys/block/<盘>/stat` 第 7 列（sectors written）+ `/proc/<dd pid>/io` 的 `rchar`；
+  本地镜像分母已知（`.gz` 尾 4 字节 ISIZE），http 来源拿不到分母只能显示已写 MiB + 速度。
 
 ## 怎么拼出来的
 
@@ -145,7 +151,7 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 | `etc/config/uhttpd` | 只开 HTTP 80（没有 px5g，不做 https），显式给 `ubus_prefix /ubus` |
 | `etc/config/ttyd` | `@lan` + 8081 + `/bin/login` |
 | `etc/init.d/g68-fallback` | 所有网口都试 DHCP；**3~4 秒**探测无应答 → 第一个有载波的口配静态 `192.168.99.99/24` + 起 dnsmasq 只做 DHCP（`192.168.99.100-200`）→ 网线直连的电脑自动拿 IP；之后 2 分钟内每 5 秒复探，发现外部 DHCP 服务器就撤掉兜底 |
-| `usr/sbin/g68-install` | 非交互安装 CLI：`list` / `images [--deep] [--cached] [--budget N]`（默认只扫挂载点根目录 + 8s 预算，超时返回已扫到的）/ `install <盘> [--bg]` / `image <url\|路径> <盘> [--bg]` / `status` / `log` |
+| `usr/sbin/g68-install` | 非交互安装 CLI：`list` / `images [--deep] [--cached] [--budget N]`（默认只扫挂载点根目录 + 8s 预算，超时返回已扫到的）/ `install <盘> [--bg]` / `image <url\|路径> <盘> [--bg]` / **`space <盘>`**（盘尾未分配空间，只读 sysfs）/ **`grow <盘> [--bg]`**（把最后一个分区扩到盘尾）/ `status` / `probe <路径>` / `diag` / `log` |
 | `usr/share/luci/menu.d/*.json`、`rpcd/acl.d/*.json` | 侧栏一级菜单「系统安装」「命令行」+ rpcd 权限（`g68-install` exec、日志 read、`reboot`） |
 | `www/luci-static/resources/view/g68/install.js` | LuCI 页面：扫盘 → 点选 → 确认擦除（默认光标在「返回」）→ 后台跑 `g68-install … --bg` → 每 3 秒轮询进度/日志；**本地镜像在页面渲染之后后台扫**（`--cached` 秒填 + 异步重扫，不带阻塞） |
 | `www/luci-static/resources/view/g68/shell.js` | LuCI 页面：iframe 指向 `:8081` |
@@ -190,7 +196,12 @@ NSY G68-PLUS SPI rescue (OpenWrt + LuCI) v0.6.6  build 5666024
 1. 第 1 步选目标盘（`/dev/sda` = 你的 U 盘）；
 2. 「镜像地址」填 `http://<你的电脑IP>/xxx.img.gz`，**或**从下拉框选 U 盘里扫到的本地镜像（会自动填进地址栏）；
 3. 点「把镜像写到选中磁盘…」→ 弹窗点「确认整盘写入」；
-4. 等下面「进度 / 日志」跑完 → 出现「重启进入新系统」按钮，点它。
+4. 等下面「进度 / 日志」跑完 → 出现「重启进入新系统」按钮；
+5. **v0.6.7：分区自动扩到最大** —— 镜像写完页面会**自己**跑一次扩容（提示「正在自动把
+   /dev/nvme0n1p3 扩到最大」→「分区扩容完成：… 现在 243200 MiB」），不用你点；
+   也可以选中那块盘，第 1 步下面会出现「把 N GiB 全部并入 /dev/nvme0n1p3」按钮手动补一刀。
+   命令行等价：`g68-install space nvme0n1` / `g68-install grow nvme0n1`。
+   ⚠ 要单独划 Docker 分区不在这里做 —— 进新系统后在磁盘管理里自己划。
 
 ### ⚠ 烧录时有一段会像卡住 —— 这是正常的
 
@@ -205,7 +216,8 @@ NSY G68-PLUS SPI rescue (OpenWrt + LuCI) v0.6.6  build 5666024
 - 想确认它真在干活（不是真卡死）：串口/ttyd 里跑 `g68-install status`，或
   `ps | grep dd` 看 dd 在不在、`g68-install log 20` 看日志。
 - 为什么进度条不涨：`dd` 只在**结束时**才打印「N bytes copied」；v0.6.6 及之前没有字节级进度
-  （板子的 busybox `dd` 没有 `status=progress`）。**真进度条排在 v0.6.7**（见下「待办」）。
+  （板子的 busybox `dd` 没有 `status=progress`）。v0.6.7 起页面顶部就有这段提示文案；
+  **字节级真进度条仍在待办里**（见下）。
 
 ## 烧录器（「写入现成系统镜像」）怎么用
 

@@ -36,14 +36,17 @@ Docker 之类的单独分区不进这里 —— 用户需要的话进系统后�
 - **串口**：`/init` 抬头本身带 `v0.6.7 build xxxxxxx`（以前版本只在紧跟的 `g68-release` 那几行）；
   `banner` 补「插路由器 → 自动 DHCP（hostname g68rescue）／直连电脑无 DHCP → http://192.168.99.99/，5 个网口随便插」。
 - **测试**：
-  - `test-g68-grow.sh` 重写为 **39** 项（MBR/GPT、512B 与 4K 保留扇区、f2fs、被挂载 → 拒、
+  - `test-g68-grow.sh` 重写为 **43** 项（MBR/GPT、512B 与 4K 保留扇区、f2fs、被挂载 → 拒、
     幂等 noop、真扩走 sfdisk -N + 回读 + e2fsck + resize2fs、**「sfdisk 返回 0 但 sysfs 没变 → 必须 FAIL」**、
     e2fsck rc=4 → 不跑 resize2fs）；
   - `test-install-js.js` **66** 项（自动探测/单个「全部并入」入口/弹窗确认才发 `grow … --bg`/
     写镜像跑完**自动**扩/install 跑完不擅自扩/在用或 f2fs 时按钮不出现）；
   - 新增 CI job **`growtest`**（loop device 真跑）：`truncate 4G → losetup --partscan → sfdisk MBR →
     建 ext4 → 挂载时 grow 必须 rc=2 → umount 后 grow 真扩 → 回读 sysfs → dumpe2fs 对比 fs 字节 →
-    再跑一次幂等`。Ubuntu runner 的 util-linux 与板子 sfdisk 2.40 同走整表 BLKRRPART。
+    再跑一次幂等`，之后另开一块 3 GiB GPT 盘再走一遍（断言 size = 整盘 − 33 − 起始）。
+    Ubuntu runner 的 util-linux 与板子 sfdisk 2.40 同走整表 BLKRRPART。
+    **第一把就抓出真 bug**：`part_bn`/`part_dev` 只认 `nvme*`/`mmcblk*`，`loop3` 被拼成 `loop32`
+    → `blkid` 读不到 fs → `space` 永远 `growable=false`；已改成内核规则「盘名末尾是数字才加 p」。
   - 顺手修好早已失效的 `test-g68-install.sh`（还在按 v0.3 的裸数组断言 images）。
 - **守卫**：`verify-luci.py` 增 `check_v067`：rootfs 必须有 `/usr/sbin/resize2fs`；
   `g68-install` 必须有 `space_json/run_grow/G68_SYSFS/size=+/dev_in_use/内核未重读分区表/gpt_rsv/e2fsck -p/resize2fs`；

@@ -38,7 +38,11 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
   「进度 / 日志」上方写了写盘耗时提示。
 - **只扩最后一个分区**：Docker 之类的新分区不进这里，用户需要就进系统后在磁盘管理里自己划。
 - rootfs：`luci-rootfs.py` 的 SEEDS 加 `resize2fs`（OpenWrt 单独的包）。
-- 测试：`test-g68-grow.sh` **39** 项 + `test-install-js.js` **66** 项 + 新增 CI job **`growtest`**
+- **CI 里 loop 设备真跑**（job `growtest`，4 GiB MBR + 3 GiB GPT）：真 `sfdisk -N` 写表 → 回读
+  `/sys/class/block/*/size` → `e2fsck` → `resize2fs` → `dumpe2fs` 比对；挂载着跑必须 rc=2。
+  第一把就抓出一个真 bug：`part_bn`/`part_dev` 只认 `nvme*`/`mmcblk*`，`loop3` 被拼成 `loop32`
+  → `blkid` 读不到 fs → `space` 永远 `growable=false`。已改成内核规则「盘名末尾是数字才加 p」。
+- 测试：`test-g68-grow.sh` **43** 项 + `test-install-js.js` **66** 项 + 新增 CI job **`growtest`**
   （loop device 上真跑 sfdisk -N / 回读 / e2fsck / resize2fs，含「挂载时被拒」）；`verify-luci.py` 增 `check_v067`。
 
 ### 2026-12-27 v0.6.6：页面「没扫到镜像」的真凶 = 浏览器缓存了旧 install.js

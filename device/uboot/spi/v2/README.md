@@ -13,6 +13,59 @@
 
 成功的定义是系统真正接管并能从预期的根盘运行。若内核已经接管、随后挂起或根分区损坏，U-Boot 无法在同一次开机中收回控制权；如需这类自动切换，应另做有持久状态的 bootcount/watchdog，不由这个轮询脚本假装实现。
 
+## 串口打断 U-Boot（调试 / 强行指定启动介质）
+
+**可以打断。** 产物里核实过（`SPI-full-luci-v0.6.6-g68-32MiB.img`）：
+
+| 证据 | 值 |
+|---|---|
+| autoboot 倒计时提示 | `Hit any key to stop autoboot: %2d`（`CONFIG_AUTOBOOT` 已开） |
+| 默认 `bootdelay` | `2`（`CONFIG_BOOTDELAY` Kconfig 默认，二进制里就是 `bootdelay=2`） |
+| 交互命令行 | hush 在（`Unknown command '%s' - try 'help'`），`printenv/setenv/env exists/bootflow/sf/nvme/mmc/usb` 全在 |
+| `saveenv` | **没有**（0 命中）—— 这个构建没有 env 存储区，SPI 布局是 `0x8000` SPL / `0x60000` FIT / `0x200000` 应急系统 |
+
+### 怎么打断
+
+串口接 **UART2 1500000 8-N-1**，冷启后看到：
+
+```
+U-Boot 2024.10 ...
+Hit any key to stop autoboot:  2
+```
+
+**在这 2 秒里按任意键**（回车/空格都行）→ 停在 `=>` 提示符，此时 bootcmd 还没跑。
+
+2 秒很短，实用做法：
+
+- 串口工具（SecureCRT / MobaXterm / minicom）里让键盘**连发回车**（宏/自动发送），
+  看到 `U-Boot 2024.10` 抬头就开始连点；
+- Linux 侧最省事：`while :; do printf '\r'; sleep 0.1; done > /dev/ttyUSB0`，跑起来再上电；
+- **上电前按的键会丢**（console 还没初始化），别提前按住不放。
+
+### 进去以后能干什么
+
+| 目的 | 命令 |
+|---|---|
+| 看固化的启动链 / 变量 | `printenv bootcmd`、`printenv`、`printenv bootdelay` |
+| 手动跑默认链（= 恢复自动启动） | `boot`（等价 `run bootcmd`） |
+| **只扫一个介质** | `bootflow scan -lbG nvme` / `... usb` / `... mmc0` |
+| 看扫到的 bootflow | `bootflow scan -l` → `bootflow list` / `bootflow info -l` |
+| 不扫网络启动 | `setenv spi_skip_dhcp 1` 然后 `boot` |
+| 只跑一轮、不进入 5 秒重试循环 | `setenv spi_once 1` 然后 `boot` |
+| **只启 SPI 里的应急系统（OpenWrt + LuCI）** | `sf probe; sf read 0x10000000 0x200000 0x1000000; bootm 0x10000000` |
+| 看盘 / 枚举 | `mmc list`、`pci enum; nvme scan`、`usb start; usb tree` |
+| 重新开机 | `reset` |
+
+⚠ `setenv` 只在**本次**有效：没有 `saveenv`（见上表），`reset` 后全部回默认。想永久改 `bootdelay`
+必须改 `CONFIG_BOOTDELAY` 重编 U-Boot。
+
+### 更省事的替代（不想抢那 2 秒）
+
+1. **拔盘**：bootcmd 是 `while true` 轮询 `usb → mmc0 → nvme → dhcp`（×3 轮）→ 飞牛 NVMe 兜底 → SPI 应急系统，
+   把不想要的引导盘拔掉/清掉，它自动落到下一个 —— 不用打断（最省事）。
+2. **把窗口改长**：`CONFIG_BOOTDELAY=5` 重编（代价：每次冷启多等 3 秒）。已列入 v0.6.7 待办（可选，默认不改）。
+3. **完全起不来**：断电按住 Reset 上电 → MaskROM（或短接 SPI 脚 4/6）走 RKDevTool —— 这是刷机救援，不是打断。
+
 ## 构建
 
 需要 Linux 的 AArch64 交叉编译器、U-Boot 主机编译依赖、设备树工具（含 `fdtget`）、Python 3。使用已审计 Full 提交 `a4f388b7a798ced5331b13d9c2d98bd265d2f2c4` 的干净检出、完整且未编译的 U-Boot 2024.10 源码（优先用现有发行构建的同一 iStoreOS 包准备输入，保留其补丁），以及**当前板型已验证**、有版本和哈希的 RK3568 DDR/TPL 与 AArch64 BL31 ELF。不要拿其他板子的 DDR blob 猜测，也不要用 Windows RKDevTool 临时 Loader 代替 DDR/TPL 或 BL31。

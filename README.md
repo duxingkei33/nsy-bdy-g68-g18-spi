@@ -196,11 +196,38 @@ proper 的 bootcmd（`device/uboot/spi/v2/bootcmd.txt`）按 `usb → mmc0 → n
 
 - 能启动即不再返回；尝试返回后（无论状态码）继续下一个目标。
 - 每 3 轮尝试飞牛 NVMe 兜底；第 1、2 轮后分别等 1、2 秒并重新枚举 PCIe/NVMe。
-- 兜底返回后等 5 秒、重探 USB，进入下一组轮询。串口可见 `SPI-BOOT scan N <介质>`、`SPI-BOOT retry N`、`SPI-FB fallback`。
-- 开机倒计时窗口可打断进 U-Boot 控制台；控制台可设 `spi_once` 只跑一组、`spi_skip_dhcp` 禁止 DHCP 启动。
+- 兜底返回后等 5 秒、重探 USB，进入下一组轮询。串口可见 `SPI-BOOT scan N <介质>`、
+  `SPI-FB NVMe fnOS fallback`、`SPI-FB SPI system fallback`（落进 SPI 应急系统）、`SPI-BOOT no bootable system, retry in 5s`。
 - 飞牛 NVMe 兜底扫描 NVMe 0 前 16 分区，跟随 `vmlinuz` 符号链接（不锁内核版本），成功载入同目录 `boot.scr` 后执行；不假设未读取内存中有 initrd/DTB。
+- 开机倒计时窗口可打断进 U-Boot 控制台（见下）；控制台可设 `spi_once` 只跑一组、`spi_skip_dhcp` 禁止 DHCP 启动。
 
 > DHCP 网络引导需要可信的 DHCP/TFTP 服务器与 U-Boot 启动脚本（默认 `boot.scr.uimg`，可用 `boot_script_dhcp` 指定），不是自动装系统。
+
+### 串口打断 U-Boot（调试 / 强行指定启动介质）
+
+**能打断。** 产物里核过（v0.6.6 的 `SPI-full-luci-…-32MiB.img`）：`Hit any key to stop autoboot: %2d` 在、
+默认 `bootdelay=2`、hush 交互命令行在（`printenv/setenv/bootflow/sf/nvme/mmc/usb` 全在）；
+**`saveenv` 没有**（这个构建没有 env 存储区，SPI 布局 `0x8000` SPL / `0x60000` FIT / `0x200000` 应急系统）。
+
+做法：串口 **UART2 1500000 8-N-1**，上电看到 `U-Boot 2024.10` → `Hit any key to stop autoboot:  2`，
+**这 2 秒里按任意键**（回车/空格）→ 停在 `=>`，bootcmd 还没跑。
+2 秒很短：让串口工具连发回车，或 Linux 下 `while :; do printf '\r'; sleep 0.1; done > /dev/ttyUSB0` 跑起来再上电
+（上电前按的键会丢）。
+
+| 目的 | 命令 |
+|---|---|
+| 看固化的启动链 / 变量 | `printenv bootcmd`、`printenv bootdelay` |
+| 恢复自动启动 | `boot` |
+| **只扫一个介质** | `bootflow scan -lbG nvme` / `... usb` / `... mmc0` |
+| 不扫网络 / 只跑一轮 | `setenv spi_skip_dhcp 1` / `setenv spi_once 1`，再 `boot` |
+| **只启 SPI 里的应急系统（LuCI）** | `sf probe; sf read 0x10000000 0x200000 0x1000000; bootm 0x10000000` |
+| 看盘 | `mmc list`、`pci enum; nvme scan`、`usb start; usb tree` |
+| 重开 | `reset` |
+
+`setenv` 只在本次有效（无 `saveenv`）。**更省事的替代**：bootcmd 是 `while true` 轮询
+`usb → mmc0 → nvme → dhcp`（×3 轮）→ 飞牛 NVMe 兜底 → SPI 应急系统，**把不想启动的盘拔掉**就会自动落到下一个；
+想拉长打断窗口得改 `CONFIG_BOOTDELAY` 重编（代价：每次冷启多等）；完全起不来就走 MaskROM。
+细节与命令表全文 → [`device/uboot/spi/v2/README.md`](device/uboot/spi/v2/README.md#串口打断-u-boot调试--强行指定启动介质)。
 
 ---
 
@@ -308,8 +335,10 @@ sha256sum SPI.img
 | 刷第三方 SPI 后进不了 Maskrom | 拆机短接 SPI 脚 4/6（GND-CLK）或 1/4（CS#-GND），写回原厂备份 |
 | 能否把固件写 NVMe / 拆 eMMC 用 NVMe | 可走 SPI 方案（刷 `SPI.img` + 固件写 NVMe），SPI 冷启已验证不依赖 eMMC；纯 NVMe 场景仍需真机验收 |
 | NVMe 上飞牛能引导吗 | 镜像已具备飞牛 bootflow + 兜底能力，不锁内核版本（跟随 `vmlinuz` 符号链接）；尚未真机验证 |
-| NVMe 冷启偶尔进不去 | 内置最多 3 轮有限重扫（失败 sleep 1/2s + `pci enum` 重扫），第 3 轮仍失败进飞牛兜底；串口见 `SPI-BOOT retry N` / `SPI-FB fallback` |
+| NVMe 冷启偶尔进不去 | 内置最多 3 轮有限重扫（失败 sleep 1/2s + `pci enum` + `nvme scan`），第 3 轮仍失败进飞牛兜底；串口见 `SPI-BOOT scan N nvme` / `SPI-FB NVMe fnOS fallback` |
 | 飞牛升级内核后要改 SPI 吗 | 不用；方案 B 下 `vmlinuz` 符号链接由 U-Boot ext4 驱动自动跟随，仍可用 `fnEnv.txt` 覆盖 `kernelfile` |
+| 想强行让板子从某个介质 / 从 SPI 应急系统启动 | 串口在 `Hit any key to stop autoboot:  2` 这 2 秒里按任意键打断 → `bootflow scan -lbG nvme`（或 `usb` / `mmc0`）；只启 SPI 应急系统：`sf probe; sf read 0x10000000 0x200000 0x1000000; bootm 0x10000000`。详见[串口打断 U-Boot](#串口打断-u-boot调试--强行指定启动介质) |
+| 2 秒窗口抢不到 | 串口工具连发回车，或 Linux 下 `while :; do printf '\r'; sleep 0.1; done > /dev/ttyUSB0` 运行后上电；或直接拔掉不想启动的盘。`bootdelay` 想改长得重编 U-Boot（没有 `saveenv`，`setenv` 不持久） |
 
 ---
 

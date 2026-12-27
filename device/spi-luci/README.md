@@ -113,6 +113,9 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
   `v0.6.x build xxxxxxx` —— 现在版本是在紧跟的 `g68-release` 那几行里（`version=0.6.6`）；banner 早就带了。
 - [ ] 用真机复测「U 盘本地镜像 → 写盘」（v0.6.5 已支持地址栏填本地全路径，写盘逻辑未变，
   但**本地文件路径仍未真机跑通一次**）。
+- [ ] （可选，**默认不改**）`CONFIG_BOOTDELAY` 2 → 5，把串口打断窗口从 2 秒拉长到 5 秒。
+  代价：每次冷启多等 3 秒。**没有 `saveenv`**（构建无 env 存储区），只能重编 U-Boot。
+  打断用法见 [`device/uboot/spi/v2/README.md`](../uboot/spi/v2/README.md) 的「串口打断 U-Boot」。
 
 
 ## 怎么拼出来的

@@ -1,5 +1,60 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-29 · v0.6.8：扩容期间明确提示 + 绝不强行/误点重启（v0.6.7 真机 NVMe 实测反馈）
+
+真机反馈（v0.6.7，NVMe 整盘刷机 + 自动扩容已经跑通）：
+> 「测试可以从 NVMe 刷机，刷机后还是会自动扩容，并有对应的提示。但扩容需要时间，我还差一点就重启了。
+> 这个你要做一些提示，不要强行重启。」
+
+- **问题**：v0.6.7 写镜像成功后到自动扩容**开始**之间有一小段空窗（探 `space` 是异步的），
+  这段时间页面已经满足「`running=false` + `exit=0`」→ 会先渲染出「重启进入新系统」按钮；
+  扩容真正跑起来（e2fsck + resize2fs，243 GiB 盘约 3 分 18 秒）时虽然 `running=true` 按钮会消失，
+  但页面上没有醒目的「别重启」警告，用户以为卡住就差点点了重启/断电。
+- **修法（前端 `install.js` + 后端 `g68-install`）**：
+  1. 后端 `spawn_bg` 把当前动作写进 `/tmp/g68-install.op`，`status` JSON 增加 `op` 字段
+     （`image` / `install` / `grow`）—— 页面刷新后也能认出「刚才/现在在扩容」。
+  2. 前端新增 `growPending` / `growDone`：写镜像成功后**先**挂起扩容标记再异步探空余，
+     标记为 true 时**绝不**渲染「重启进入新系统」按钮；扩容成功后才放行。
+  3. 扩容期间页面顶部显示黄色大字：
+     「⏳ 正在扩容文件系统（e2fsck + resize2fs）——请勿重启、不要断电」，并说明
+     完成后才会出现「重启进入新系统（扩容已完成）」按钮；进度行也追加「正在扩容，请勿重启」。
+  4. `handleReboot` 加护栏：`running=true` / `growPending` / 上次 grow 失败时直接拒绝弹出重启确认窗
+     （提示「后台任务还在跑（扩容中），现在不能重启」）；确认弹窗也写明「重启不会自动发生」。
+  5. 扩容失败（退出码非 0）→ 明确提示「不会强行重启；重启后可重新点扩容」，不再让人猜。
+  6. `grow` 日志首尾各加一句：开始提示「请勿重启、不要断电，盘越大越久」；成功提示
+     「扩容完成，现在可以安全重启」。
+- **测试**：`test-install-js.js` 66 → **72** 项（新增 #21 扩容中：黄条+无重启按钮+handleReboot 被拒；
+  #22 扩容完成：出现「重启进入新系统（扩容已完成）」且黄条消失）；
+  `verify-luci.py` 增守卫：`g68-install` 要有 `请勿重启` / `OPF`，`install.js` 要有
+  `growPending` / `请勿重启` / `扩容已完成`。
+- **v0.6.7 真机 NVMe 验证记录**（2026-12-29，用户实测）：
+  - 从 NVMe 目标盘整盘刷写 → **成功**；写完后自动扩容 → **成功**；
+  - 扩容用时 **3 分 18 秒**（243 GiB 盘：`e2fsck -f -p` + `resize2fs`），日志：
+    ```text
+    /dev/nvme0n1p3: New situation:
+    Disklabel type: dos
+    Disk identifier: 0x5452574f
+    Device           Boot   Start       End    Sectors   Size Id Type
+    /dev/nvme0n1p1 *       65536     98303      32768    16M 83 Linux
+    /dev/nvme0n1p2        131072   2179071    2048000  1000M 83 Linux
+    /dev/nvme0n1p3       2228224 500118191  497889968 237.4G 83 Linux
+    The partition table has been altered.
+    Calling ioctl() to re-read partition table.
+    Syncing disks.
+    回读校验通过：sysfs 里 nvme0n1p3 = 497889968 扇区（243110 MiB）
+    PROGRESS 2/3 e2fsck -f -p /dev/nvme0n1p3
+    rootfs_data: Padding at end of inode bitmap is not set. FIXED.
+    rootfs_data: 11/256 files (0.0% non-contiguous), 30/1024 blocks
+    PROGRESS 3/3 resize2fs /dev/nvme0n1p3
+    resize2fs 1.47.0 (5-Feb-2023)
+    Resizing the filesystem on /dev/nvme0n1p3 to 62236246 (4k) blocks.
+    The filesystem on /dev/nvme0n1p3 is now 62236246 (4k) blocks long.
+    PROGRESS 3/3 done
+    00:03:18 OK: /dev/nvme0n1 已扩到最大（nvme0n1p3 2048 → 243110 MiB）
+    ```
+  - 结论：`grow` 在真机 NVMe（MBR 分区表、sfdisk 2.40）上从 2048 MiB → **243110 MiB**，
+    回读校验 / e2fsck / resize2fs 全链路通过；**v0.6.7 的已知限制「真机 NVMe 待验一次」已关闭**。
+
 ## 2026-12-27 · v0.6.7：镜像写完**自动**把最后一个分区扩到最大（+ 四条真机级加固）
 
 真机反馈（v0.6.6）：「用页面更新（整盘 dd 镜像）之后，还得手动把分区扩到最大」——
@@ -58,9 +113,9 @@ Docker 之类的单独分区不进这里 —— 用户需要的话进系统后�
 - **守卫**：`verify-luci.py` 增 `check_v067`：rootfs 必须有 `/usr/sbin/resize2fs`；
   `g68-install` 必须有 `space_json/run_grow/G68_SYSFS/size=+/dev_in_use/内核未重读分区表/gpt_rsv/e2fsck -p/resize2fs`；
   `install.js` 必须有 `spaceBox/detectSpace/handleGrow/'grow'`（拿 v0.6.6 的 ITB 实测被拦下）。
-- **已知限制**：`sfdisk -N` 的写表路径只在 loop device（CI `growtest`）和桩测试里跑过，
-  **真机 NVMe 待验一次**；要求目标盘上的分区**全部未挂载**（脚本会检查并拒绝，不会替用户卸载）；
+- **已知限制**：要求目标盘上的分区**全部未挂载**（脚本会检查并拒绝，不会替用户卸载）；
   sfdisk 2.40 没有单分区 BLKPG 通知，走整表重读。
+  → **2026-12-29 真机 NVMe 已实测通过**（见 v0.6.8 条目里的完整日志：nvme0n1p3 2048 → 243110 MiB，3 分 18 秒）。
 
 ## 2026-12-27 · v0.6.6 文档：使用说明 + 烧录耗时提示（纯文档，镜像未重建）
 

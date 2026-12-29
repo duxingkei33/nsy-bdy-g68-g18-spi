@@ -585,6 +585,49 @@ function flush(n) {
 		ck('只提示「点上面按钮扩容」', env.notes.join('|').indexOf('全部并入') >= 0);
 	}
 
+	console.log('== 21) v0.6.8：扩容进行中 → 醒目「请勿重启」提示 + 绝不出现重启按钮');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'status') return { running: true, exit: '0', percent: 66,
+				progress: '3/3 resize2fs /dev/nvme0n1p3', op: 'grow', log_tail: 'x' };
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		env.v.status = { running: true, exit: '0', percent: 66,
+			progress: '3/3 resize2fs /dev/nvme0n1p3', op: 'grow', log_tail: 'x' };
+		env.v.renderStatus();
+		const txt = collect(env.v.statusBox);
+		ck('写明「正在扩容」+「请勿重启」', txt.indexOf('正在扩容') >= 0 && txt.indexOf('请勿重启') >= 0);
+		ck('提示里写明完成后才出现重启按钮', txt.indexOf('扩容已完成') >= 0);
+		ck('扩容期间没有「重启进入新系统」按钮', !findButton(env.v.statusBox, '重启进入新系统'));
+		const before = env.modal.count;
+		await env.v.handleReboot();
+		ck('扩容期间直接调 handleReboot 也被拒（不弹重启确认窗）',
+			env.modal.count === before && env.notes.join('|').indexOf('不能重启') >= 0);
+	}
+
+	console.log('== 22) v0.6.8：扩容成功完成后 → 按钮才出现，且写明「扩容已完成」');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'status') return { running: false, exit: '0', percent: 100,
+				progress: '3/3 done', op: 'grow', log_tail: 'OK' };
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		env.v.status = { running: false, exit: '0', percent: 100,
+			progress: '3/3 done', op: 'grow', log_tail: 'OK' };
+		env.v.renderStatus();
+		const txt = collect(env.v.statusBox);
+		ck('出现「重启进入新系统（扩容已完成）」按钮', !!findButton(env.v.statusBox, '重启进入新系统（扩容已完成）'));
+		ck('不再显示「请勿重启」黄条', txt.indexOf('请勿重启') < 0);
+	}
+
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');
 	process.exit(fail === 0 ? 0 : 1);
 })();

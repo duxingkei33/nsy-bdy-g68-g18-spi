@@ -65,6 +65,11 @@ return view.extend({
 	spaceMap: {},
 	lastRunning: false,
 	lastOp: '',
+	// v0.6.8：写镜像完 → 自动扩容「排队/进行中」标记。为 true 时**绝不**渲染
+	// 「重启进入新系统」按钮（真机反馈：扩容要跑 e2fsck + resize2fs，需要时间，
+	// 用户等不及差点点了重启）。扩容成功后才放行，并把按钮文字改成「扩容已完成」。
+	growPending: false,
+	growDone: false,
 	statusBox: null,
 	diagBox: null,
 	titleEl: null,
@@ -100,6 +105,8 @@ return view.extend({
 		this.spaceMap = {};
 		this.lastRunning = false;
 		this.lastOp = '';
+		this.growPending = false;
+		this.growDone = false;
 		this.statusBox = E('div', {});
 		// 诊断区：把"哪一步慢/卡/失败"直接写在页面上（不用开着 F12 才看得到）
 		this.diagBox = E('div', {
@@ -489,7 +496,10 @@ return view.extend({
 	startGrow: function(dev) {
 		var self = this;
 		this.lastOp = 'grow';
-		ui.addNotification(null, E('p', {}, '已开始扩容 /dev/' + dev + '，进度看下面'), 'info');
+		this.growPending = true;
+		this.growDone = false;
+		ui.addNotification(null, E('p', {}, '已开始扩容 /dev/' + dev + ' —— 请勿重启、不要断电（e2fsck + resize2fs 需要时间），进度看下面'), 'info');
+		this.renderStatus();
 		return execT([ 'grow', dev, '--bg' ], 15000).then(function() {
 			return self.pollStatus();
 		}).catch(function(e) {
@@ -503,10 +513,16 @@ return view.extend({
 		while (box.firstChild)
 			box.removeChild(box.firstChild);
 
+		// 正在扩容（自动扩容刚排上队也算）：st.op 由后端写（/tmp/g68-install.op），
+		// 页面刷新后不知道 lastOp 也能认出来。
+		var op = st.op || this.lastOp || '';
+		var growBusy = this.growPending || (st.running && op === 'grow');
 		var pct = Math.max(0, Math.min(100, parseInt(st.percent || '0', 10) || 0));
 		var line = st.running ? ('正在执行: ' + (st.progress || '…') + '（' + pct + '%）')
 			: (st.exit && st.exit !== '0' && st.exit !== '-' ? ('上次失败，退出码 ' + st.exit)
 				: (st.exit === '0' ? '上次执行：完成' : '空闲'));
+		if (growBusy)
+			line += ' —— 正在扩容，请勿重启、不要断电（盘越大越久，可能几分钟）';
 
 		box.appendChild(E('p', {}, line));
 		box.appendChild(E('div', {
@@ -518,16 +534,34 @@ return view.extend({
 					'; transition:width .3s'
 			})
 		]));
+
+		// v0.6.8：扩容进行中的大号提示（别再让人以为卡住去点重启）
+		if (growBusy) {
+			box.appendChild(E('p', {
+				'style': 'background:#fff3cd; border:1px solid #f0c36d; padding:.6em .8em; ' +
+					'border-radius:4px; margin:.4em 0; font-size:1.02em'
+			}, [
+				E('strong', {}, '⏳ 正在扩容文件系统（e2fsck + resize2fs）——请勿重启、不要断电。'),
+				E('br'), '大分区（几百 GiB）这一步要做几分钟，页面每 3 秒自动刷新；' +
+					'完成后这里会出现「重启进入新系统（扩容已完成）」按钮，届时再重启。'
+			]));
+		}
+
 		box.appendChild(E('pre', {
 			'style': 'max-height:22em; overflow:auto; padding:.6em; background:#111; color:#ddd; font-size:12px'
 		}, st.log_tail || '(暂无日志)'));
 
-		if (!st.running && st.exit === '0') {
+		// 重启按钮的显示条件（v0.6.8 收紧）：
+		//   · 后台必须确实空闲（running=false）且上次成功（exit=0）
+		//   · **不能**有排队中/进行中的扩容（growPending / st.op=grow 且还在跑）
+		//   · 自动扩容成功后才显示，按钮文字写明「扩容已完成」
+		var growOk = this.growDone || (op === 'grow' && !st.running && st.exit === '0');
+		if (!st.running && !this.growPending && st.exit === '0') {
 			box.appendChild(E('p', {}, [
 				E('button', {
 					'class': 'cbi-button cbi-button-action important',
 					'click': ui.createHandlerFn(this, 'handleReboot')
-				}, '重启进入新系统')
+				}, growOk ? '重启进入新系统（扩容已完成）' : '重启进入新系统')
 			]));
 		}
 	},
@@ -550,17 +584,34 @@ return view.extend({
 			if (wasRunning && !st.running) {
 				var op = self.lastOp;
 				if (st.exit === '0' && self.sel) {
+					// v0.6.8：写镜像成功 → **先**挂上「扩容排队」标记再异步探空余；
+					//   探测的这几十~几百毫秒里也绝不能渲染出「重启进入新系统」按钮
+					//   （真机反馈：扩容还没开始就差点点了重启）。
+					if (op === 'image') {
+						self.growPending = true;
+						self.growDone = false;
+						self.renderStatus();
+					}
 					self.detectSpace(self.sel).then(function(d) {
 						if (op === 'image' && d && d.growable) {
 							ui.addNotification(null, E('p', {},
 								'镜像写完，正在自动把 /dev/' + d.last_part + ' 扩到最大（+' +
-								(d.free_mb / 1024).toFixed(1) + ' GiB）…'), 'info');
+								(d.free_mb / 1024).toFixed(1) + ' GiB）—— e2fsck + resize2fs 需要时间' +
+								'（几百 GiB 可能几分钟）：请勿重启、不要断电；完成后这里会出现' +
+								'「重启进入新系统（扩容已完成）」'), 'info');
 							return self.startGrow(self.sel);
 						}
+						if (op === 'image') {
+							self.growPending = false;
+							self.renderStatus();
+						}
 						if (op === 'grow' && d) {
+							self.growPending = false;
+							self.growDone = true;
 							ui.addNotification(null, E('p', {},
-								'分区扩容完成：/dev/' + d.last_part + ' 现在 ' + d.last_size_mb + ' MiB，'
-								+ '盘尾还剩 ' + (d.free_mb / 1024).toFixed(1) + ' GiB'), 'info');
+								'分区扩容完成：/dev/' + d.last_part + ' 现在 ' + d.last_size_mb + ' MiB，' +
+								'盘尾还剩 ' + (d.free_mb / 1024).toFixed(1) + ' GiB —— 现在可以安全重启了'), 'info');
+							self.renderStatus();
 						} else if (d && d.growable) {
 							ui.addNotification(null, E('p', {},
 								'检测到 /dev/' + self.sel + ' 还有 ' + (d.free_mb / 1024).toFixed(1) +
@@ -571,7 +622,16 @@ return view.extend({
 						}
 					});
 				} else if (st.exit && st.exit !== '0' && st.exit !== '-') {
-					self.setDiag('上一次操作失败（退出码 ' + st.exit + '）—— 看下面的日志尾部');
+					self.growPending = false;
+					self.growDone = false;
+					self.renderStatus();
+					if (self.lastOp === 'grow' || st.op === 'grow') {
+						ui.addNotification(null, E('p', {},
+							'扩容没有完成（退出码 ' + st.exit + '）—— 不会强行重启；看下面日志，' +
+							'重启后可在页面重新点「把 N GiB 全部并入 /dev/…」再试'), 'warning');
+					} else {
+						self.setDiag('上一次操作失败（退出码 ' + st.exit + '）—— 看下面的日志尾部');
+					}
 				}
 			}
 		}).catch(function(e) {
@@ -719,8 +779,16 @@ return view.extend({
 	},
 
 	handleReboot: function() {
+		var st = this.status || {};
+		// v0.6.8：后台还在跑（尤其是扩容 e2fsck/resize2fs）时，重启按钮不该出现；
+		//   万一被点到也直接拒绝，绝不「强行重启」。
+		if (st.running || this.growPending || st.op === 'grow' && st.exit !== '0') {
+			ui.addNotification(null, E('p', {},
+				'后台任务还在跑（扩容中），现在不能重启 —— 等它完成，页面会自动出现可点的重启按钮'), 'warning');
+			return Promise.resolve();
+		}
 		return ui.showModal('重启', [
-			E('p', {}, '确认重启？重启后 SPI 里的应急系统仍然在，U-Boot 会先试 U 盘 / eMMC / NVMe。'),
+			E('p', {}, '确认重启？重启不会自动发生，只有点「确认重启」才会。重启后 SPI 里的应急系统仍然在，U-Boot 会先试 U 盘 / eMMC / NVMe。'),
 			E('div', { 'class': 'right' }, [
 				E('button', { 'class': 'btn', 'click': ui.hideModal }, '先不重启'),
 				' ',

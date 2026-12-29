@@ -1,28 +1,21 @@
 # NSY / BDY G68-Plus · G18 Pro (RK3568) SPI 引导仓库
 
 > [!NOTE]
-> 本仓库**专门维护 SPI 引导镜像 `SPI.img`**（独立构建、独立发布，标签 `spi-*`）。核心能力：**冷启时 SPL 直接从 SPI NOR 的 FIT (`0x60000`) 加载 U-Boot proper，不再经 eMMC（`Trying to boot from MMC1`）**。这让**无 eMMC 的 SPI + NVMe 机器**也能自行开机，并按 `usb → mmc0 → nvme → dhcp` 轮询引导 U 盘 / eMMC / NVMe 上的系统（含飞牛 fnOS）。**该能力已于 2026-12-21 在本板真机 TTL 验证通过**（见 [真机验证状态](#真机验证状态)）。
+> 本仓库维护 **SPI 应急系统（OpenWrt + LuCI，Release 标签 `spi-luci-v*`）与 SPI 引导镜像**（独立构建、独立发布）。核心能力：**冷启时 SPL 直接从 SPI NOR 的 FIT (`0x60000`) 加载 U-Boot proper，不再经 eMMC（`Trying to boot from MMC1`）**。这让**无 eMMC 的 SPI + NVMe 机器**也能自行开机，并按 `usb → mmc0 → nvme → dhcp` 轮询引导 U 盘 / eMMC / NVMe 上的系统（含飞牛 fnOS）。**该能力已于 2026-12-21 在本板真机 TTL 验证通过**（见 [真机验证状态](#真机验证状态)）。
 
 > [!IMPORTANT]
-> **最新版 SPI 镜像**：[`spi-2026.12.21-r1`](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest)（Release 页标注 Latest），`SPI.img` SHA-256 `6a62c4b351049322bb4a19ce0d8369f643663a6091d1d49bf28352117eb952f4`。该版本由源码 `ddd98d5` 重新编译产出，与真机验证通过的补丁镜像**功能逐字节等价**（差异仅为编译时间戳与 FIT 分量 hash）。**请始终以 `spi-*` Release 的 `SPI.img` 为准**，不要用全量固件 Release 附带的同名旧文件。
-
-> [!IMPORTANT]
-> **SPI 应急系统（OpenWrt + LuCI）已真机验证，当前版 v0.6.6（2026-12-27）**：
-> RKDevTool 强制按地址写 `SPI-full-luci-…-32MiB.img`（解压后 32 MiB）到 SPI `0x0` → 成功；
-> 冷启自动循环扫描各启动介质，**找不到外部可引导盘时落到 SPI 里的应急系统** → 成功；
-> 起来后自动 DHCP 拿 IP、LuCI 后台能登录（`root` / 空口令）；LuCI「系统安装」用 **http://** 把现成 `.img.gz` 整盘写进
-> U 盘 → **写入成功且重启能从 U 盘启动**；5 个网口任意插都能自动拿 IP。
-> （**U 盘本地文件**写盘、NVMe/PCIe 目标盘：尚未真机走通/未测。）
-> 使用说明（怎么接网线、IP 怎么拿、烧录为什么有一段像卡住）见
-> [`device/spi-luci/README.md`](device/spi-luci/README.md#完整使用说明上电--进后台--刷固件）。
-> 入口 → [SPI 应急系统（OpenWrt + LuCI）](#spi-应急系统openwrt--luci） ·
-> Release [`spi-luci-v0.6.6`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6.6)。
+> **当前版本：SPI 应急系统 v0.6.8（2026-12-29）** —— v0.6.7 真机已验：写 `SPI-full-luci-…-32MiB.img`（解压后 32 MiB）到 SPI NOR `0x0` → 成功；冷启扫不到外部可引导盘 → 落到 SPI 应急系统 → 成功；LuCI 登录（`root` / 空口令）；**NVMe 整盘刷写 + 自动扩容真机通过**（nvme0n1p3 2048 → 243110 MiB，3 分 18 秒）；v0.6.8 在此基础上加「扩容中请勿重启」醒目提示 + 不显示/拒绝重启按钮（**不会自动重启**）。
+> 使用说明见 [`device/spi-luci/README.md`](device/spi-luci/README.md#完整使用说明上电--进后台--刷固件)。
+> 产物与 sha256 以 Releases 页为准：`spi-luci-v0.6.8`（[releases](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest)）。
+> 旧版 v0.6.7 真机 NVMe 扩容日志见[下方](#nvme-真机刷机--自动扩容日志v067-实测参考)。
+>
+> 入口 → [SPI 应急系统（OpenWrt + LuCI）](#spi-应急系统openwrt--luci)。
 
 > [!WARNING]
 > 刷写 SPI 前务必先 `dd if=/dev/mtd0` 备份现有 SPI，并保留可启动的 eMMC 系统或 MaskROM 恢复手段。SPI 引导链按"仅 SPI、不回退"构建：SPL 冷启只从 SPI FIT 取 proper；若 SPI FIT 损坏，SPL 不会自动落到 eMMC，需长按 Reset 进 MaskROM 经 RKDevTool 重刷。首次上电前接好 TTL 串口（`UART2 1500000 8-N-1`）以便判读启动链。注意：SPL 层的"仅 SPI"与 proper 层 bootcmd 的"多介质轮询"是两件事——前者决定 proper 从哪加载，后者决定系统从哪个介质启动。
 
-[![SPI 独立构建](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/spi-release.yml/badge.svg)](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/actions/workflows/spi-release.yml)
-[![最新 Release](https://img.shields.io/github/v/release/iiibeloved/nsy-bdy-g68-g18-spi)](https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest)
+[![SPI 独立构建](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/actions/workflows/spi-release.yml/badge.svg)](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/actions/workflows/spi-release.yml)
+[![最新 Release](https://img.shields.io/github/v/release/duxingkei33/nsy-bdy-g68-g18-spi)](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest)
 
 ---
 
@@ -50,27 +43,27 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 全都找不到可引导系统，才落到它。**不动 U-Boot、不动 SPI 分区表**——就是一个 FIT
 （内核 `Image.gz` + dtb + OpenWrt 24.10.1 官方 ipk 拼的最小 rootfs），起来是完整 LuCI。
 
-**当前版本 v0.6.7（2026-12-27）**（下表 ✅ 项均为 v0.6 起真机验过；v0.6.4~v0.6.7 的修复见 CHANGELOG）
+**当前版本 v0.6.8（2026-12-29）**（下表 ✅ 项均为 v0.6 起真机验过；v0.6.4~v0.6.8 的修复见 CHANGELOG）
 
 | 场景 | 结果 |
 | --- | --- |
-| RKDevTool **强制按地址**写 `SPI-full-luci-v0.6-g68-32MiB.img.gz`（解压后 32 MiB）到 SPI NOR `0x0` | ✅ **真机通过** |
+| **RKDevTool 强制按地址**写 `SPI-full-luci-v0.6.7-g68-32MiB.img.gz`（解压后 32 MiB）到 SPI NOR `0x0` | ✅ **真机通过**（v0.6.8 同流程待点） |
 | 冷启自动循环扫描 `usb → mmc0 → nvme → dhcp`；全失败 → **落到 SPI `0x200000` 的应急系统** | ✅ **真机通过** |
 | 起来后 LuCI 后台能登录（账号 `root`，**密码为空**）、DHCP **自动拿到 IP** | ✅ **真机通过** |
 | 5 个物理网口（RTL8367S 交换芯片）→ 任意插一个都能自动拿 IP | ✅ **真机通过**（2026-12-27 逐口实测） |
-| LuCI「系统安装」→ **写入现成镜像**：http 拉 `immortalwrt-…-sysupgrade.img.gz` 写 U 盘 `/dev/sda` | ✅ **真机通过（15 GiB U 盘，100%）** |
+| LuCI「系统安装」→ **写入现成镜像**：http 拉 `.img.gz` 写 U 盘 `/dev/sda` | ✅ **真机通过（15 GiB U 盘，100%）** |
 | 写完重启 → **从该 U 盘启动进去** | ✅ **真机通过** |
-| 「写入现成镜像」的来源选 **U 盘里的本地文件**（`/mnt/media0/xxx.img.gz`） | ⚠ 后端已扫到（diag：4 个镜像、0 秒）；页面列出镜像被浏览器缓存旧 JS 挡住 → **v0.6.6 修**，写盘本身待真机复测 |
-| 镜像写完 → **自动**把最后一个分区扩到最大（v0.6.7） | ⚠ 桩 39 项 + JS 66 项 + CI loop 设备真跑通过，**待真机点一次** |
+| **NVMe 整盘刷写**（`/dev/nvme0n1`）+ 写完后**自动扩容**最后一个分区（v0.6.7） | ✅ **真机通过（2026-12-29：nvme0n1p3 2048 → 243110 MiB，3 分 18 秒）** |
+| 扩容期间提示「请勿重启、不要断电」+ **不强行/误点重启**（v0.6.8） | ✅ 代码 + 72 项 JS 回归 + CI loop 真跑通过，待真机点一次 |
+| 「写入现成镜像」的来源选 **U 盘里的本地文件**（`/mnt/media0/xxx.img.gz`） | ⚠ 后端已扫到；写盘本身待真机复测 |
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 脚本测试通过，真机未点过 |
-| NVMe / PCIe 目标盘 | ❌ 未测 |
 
-**产物**（Release [`spi-luci-v0.6`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6)）
+**产物**（Release [`spi-luci-v0.6.8`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6.8)）
 
 | 文件 | 用途 |
 | --- | --- |
-| `sys-luci-v0.6-g68.itb` | 只换应急系统：`usb reset ; fatload usb 0:1 0x00c00800 sys-luci-v0.6-g68.itb ; bootm 0x00c00800` |
-| `SPI-full-luci-v0.6-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），SPINOR 写 `0x0` |
+| `sys-luci-v0.6.8-g68.itb` | 只换应急系统：`usb reset ; fatload usb 0:1 0x00c00800 sys-luci-v0.6.8-g68.itb ; bootm 0x00c00800` |
+| `SPI-full-luci-v0.6.8-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），SPINOR 写 `0x0` |
 
 **起来之后（上电 → 进后台 → 刷固件，完整版见 [`device/spi-luci/README.md`](device/spi-luci/README.md)）**
 
@@ -83,6 +76,9 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
    等进度跑完（真正写盘那一段会停在 100% 不动，正常 1~5 分钟，**别断电**）→
    **v0.6.7：写完会自动把最后一个分区扩到最大**（页面提示「正在自动把 /dev/nvme0n1p3 扩到最大」，
    也可以手动点「全部并入」；分区在用会被拒绝，不会替你卸载）→ 再点「重启进入新系统」。
+   ⚠ **扩容需要时间**（243 GiB 实测 3 分 18 秒）：v0.6.8 起扩容期间页面顶部黄条大字
+   「⏳ 正在扩容文件系统（e2fsck + resize2fs）——请勿重启、不要断电」，**不显示重启按钮**；
+   扩容完成后按钮才变成「重启进入新系统（扩容已完成）」。系统**不会自动重启**。
    要单独的 Docker 分区，进新系统后自己在磁盘管理里划。
 5. 端口表 + 改端口要动哪些文件：[`device/PORTS.md`](device/PORTS.md)
 
@@ -92,7 +88,40 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 > 烂 U 盘/大镜像可能到 10 分钟；之后 `sync` 再 5~30 秒。**不要断电、不要拔盘**，
 > 跑完会变成「上次执行：完成」+ 「重启进入新系统」按钮。想确认还活着：串口跑
 > `g68-install status` / `ps | grep dd` / `g68-install log 20`。
-> 字节级真进度条排在 v0.6.7（板子 busybox `dd` 没有 `status=progress`，得靠采样 `/sys/block/*/stat`）。
+> 字节级真进度条仍待办（板子 busybox `dd` 没有 `status=progress`，得靠采样 `/sys/block/*/stat`）。
+> v0.6.8 起页面会明确提示「正在扩容 / 请勿重启」并隐藏重启按钮，不会在你不知道的时候重启。
+
+### NVMe 真机刷机 + 自动扩容日志（v0.6.7 实测参考）
+
+2026-12-29 真机：从 `/dev/nvme0n1` 整盘刷写 → 写完后自动扩容 → 成功（3 分 18 秒，`nvme0n1p3` 2048 → 243110 MiB）：
+
+```text
+/dev/nvme0n1p3: New situation:
+Disklabel type: dos
+Disk identifier: 0x5452574f
+Device           Boot   Start       End    Sectors   Size Id Type
+/dev/nvme0n1p1 *       65536     98303      32768    16M 83 Linux
+/dev/nvme0n1p2        131072   2179071    2048000  1000M 83 Linux
+/dev/nvme0n1p3       2228224 500118191  497889968 237.4G 83 Linux
+The partition table has been altered.
+Calling ioctl() to re-read partition table.
+Syncing disks.
+00:03:18 回读校验通过：sysfs 里 nvme0n1p3 = 497889968 扇区（243110 MiB）
+PROGRESS 2/3 e2fsck -f -p /dev/nvme0n1p3
+rootfs_data: Padding at end of inode bitmap is not set. FIXED.
+rootfs_data: 11/256 files (0.0% non-contiguous), 30/1024 blocks
+PROGRESS 3/3 resize2fs /dev/nvme0n1p3
+resize2fs 1.47.0 (5-Feb-2023)
+Resizing the filesystem on /dev/nvme0n1p3 to 62236246 (4k) blocks.
+The filesystem on /dev/nvme0n1p3 is now 62236246 (4k) blocks long.
+PROGRESS 3/3 done
+00:03:18 OK: /dev/nvme0n1 已扩到最大（nvme0n1p3 2048 → 243110 MiB）
+```
+
+**经验**：243 GiB 盘这一步要 **3 分多钟**（e2fsck + resize2fs），页面进度条只在 1/3、2/3、3/3 跳变 ——
+v0.6.8 起这段时间会显示黄色警告条并隐藏重启按钮，**别急着断电或重启**，等「扩容已完成」按钮出现。
+
+> 之前的 **A 方案**（Alpine 最小 initramfs）已停止维护并删除，存档 tag/Release `spi-fallback-v0.6`。
 
 **LuCI「系统安装」里写现成镜像（实操路径，已验证）**
 
@@ -124,7 +153,7 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 `cpu_port = <6>`（SGMII→gmac1/eth0）。`eth1`（RGMII→gmac0）的 `Failed to reset the dma`
 未处理，本方案不依赖它。
 
-> 之前的 **A 方案**（Alpine 最小 initramfs + ttyd + dialog）已于 2026-12-26 停止维护并从仓库删除，
+> 旧的 **A 方案**（Alpine 最小 initramfs + ttyd + dialog）已停止维护并从仓库删除，
 > 代码与产物存档在 tag/Release `spi-fallback-v0.6`。
 
 ---
@@ -140,7 +169,8 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 
 **证明**：① SPL 从 SPI FIT 加载 proper，不依赖 eMMC；② `usb → mmc0` 轮询顺序生效；③ 24MHz SFC 修复生效（旧版会在此报 `set_freq=1000000Hz fail` 并全介质启动失败）。
 
-**源码 / 产物对齐**：仓库 `main` HEAD 与远端一致；Latest Release `spi-2026.12.21-r1` 由源码重编译产出，与真机验证镜像逐字节比对仅 112 字节差异（全部为 U-Boot 编译时间戳与 RKNS/FIT 分量 hash），**SPL 频率指令、Winbond ID 表、bootcmd 锚点完全一致**——“源码 == 真机验证版”已落实。
+**源码 / 产物对齐**：仓库 `main` HEAD 与本仓库远端一致；SPI 引导链自 2026-12-21 真机验证后未再改
+（24MHz SFC 修复、Winbond ID 表、bootcmd 锚点见下方），`spi-luci-v*` Release 产物由同一 `main` 构建产出。
 
 > 尚未真机验证（不要宣称已支持）：长按 Reset 进 MaskROM、NVMe 上飞牛 `bootflow` 命中并 `booti`、`poweroff` 真断电、**擦除 eMMC 后**的纯 SPI+NVMe 冷启。这些仍属源码/产物级具备能力。
 
@@ -155,7 +185,7 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 | 系统基座 | U-Boot 2024.10（iStoreOS 24.10 上游）+ 设备层 SPI 补丁；可引导 eMMC / NVMe / U 盘上的 iStoreOS、Armbian、飞牛 fnOS |
 | 管理地址 | eMMC 上的 iStoreOS 默认 `192.168.100.1`（首启改密码；SSH 端口以机内 dropbear 配置为准，常见 1222） |
 
-> 需要 DSA 网络栈（`lan1`~`lan4` / `wan` 独立网口）用姊妹仓库 [istoreos-hybrid-g68-dsa](https://github.com/iiibeloved/istoreos-hybrid-g68-dsa)。
+> 需要 DSA 网络栈（`lan1`~`lan4` / `wan` 独立网口）的姊妹仓库见 `istoreos-hybrid-g68-dsa`（不属于本仓库，未随本次同步）。
 
 ---
 
@@ -163,13 +193,11 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 
 ### 下载与版本
 
-- **权威版本**：<https://github.com/iiibeloved/nsy-bdy-g68-g18-spi/releases/latest> → `spi-*` 标签的 `SPI.img`（32 MiB）+ `sha256sums`。
+- **权威版本**：<https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest> → `spi-luci-v*` 标签 Release
+  （`SPI-full-luci-v*-g68-32MiB.img.gz` 整片 32 MiB / `sys-luci-v*-g68.itb` 只换应急系统）+ `sha256sums`。
 - 刷前校验：`sha256sum -c sha256sums`。整片 32 MiB 从地址 `0x0` 写入 RKDevTool 的 **System** 行。
-- 历史标签说明（避免误刷）：
-  - `spi-2026.12.21-r1`（**最新，推荐**）：源码重建，24MHz 修复，真机验证等价版。
-  - `spi-2026.12.21-hotfix`：二进制热修复版（即真机验证用镜像，`SPI-round4-hotfix.img`），仅作验证留档。
-  - `spi-2026.12.21`：Winbond 冷启修复版（尚为 1MHz SPL，会 `set_freq` 失败，勿刷）。
-  - 全量固件 `g68-hybrid-*` Release 附带的 `SPI.img`：仅为兼容历史下载习惯，可能落后，**不要优先使用**。
+- 版本：`spi-luci-v0.6.8`（当前，2026-12-29）；历史 `spi-luci-v0.6.1 ~ v0.6.7`。
+- 全量固件 `g68-hybrid-*` Release 附带的同名 `SPI.img`：仅为兼容历史下载习惯，可能落后，**不要优先使用**。
 
 ### 冷启启动源（SPI-FIT-first）
 
@@ -210,7 +238,7 @@ proper 的 bootcmd（`device/uboot/spi/v2/bootcmd.txt`）按 `usb → mmc0 → n
 
 ### 串口打断 U-Boot（调试 / 强行指定启动介质）
 
-**能打断。** 产物里核过（v0.6.6 的 `SPI-full-luci-…-32MiB.img`）：`Hit any key to stop autoboot: %2d` 在、
+**能打断。** 产物里核过（v0.6.8 的 `SPI-full-luci-…-32MiB.img`）：`Hit any key to stop autoboot: %2d` 在、
 默认 `bootdelay=2`、hush 交互命令行在（`printenv/setenv/bootflow/sf/nvme/mmc/usb` 全在）；
 **`saveenv` 没有**（这个构建没有 env 存储区，SPI 布局 `0x8000` SPL / `0x60000` FIT / `0x200000` 应急系统）。
 
@@ -257,14 +285,20 @@ RKDevTool 识别到 Maskrom 后，把 `SPI.img`（32 MiB）从地址 `0x0` 写�
 ## 独立构建与发布
 
 `.github/workflows/spi-release.yml`（workflow 名 `g68-spi-standalone`）单独构建、单独发布 Release，**不依赖** hybrid / full 全量固件：
-
-- 只编译 U-Boot + 打包 SPI FIT（SPL@`0x8000` / FIT@`0x60000`），不跑 rootfs / 内核全量编译。
-- 完整执行产物级守卫：MaskROM 符号链、按键链/引导链不退化、DTS 节点与 `spl-boot-order=仅 SPI` 断言、`SF_DEFAULT_SPEED=24000000`、`SPI_FLASH_WINBOND=y`、冷启链自检。
+- `preflight`（引用/语法自检）→ `growtest`（loop device 真跑 `sfdisk -N`/回读/sysfs/e2fsck/resize2fs）
+  → `uboot`（U-Boot + SPI.img） / `luci`（内核 Image + 官方 ipk rootfs + sys-luci.itb）
+  → `pack-luci`（合并 32 MiB `SPI-full-luci.img`；满足条件时发 Release）。
+- **发布标签按 `device/spi-luci/VERSION` 生成**：`spi-luci-v<version>`（同日重跑自动 `-r1/-r2`），
+  附 `SPI-full-luci.img` / `sys-luci.itb` / `sha256sums`。
+- 完整执行产物级守卫：MaskROM 符号链、按键链/引导链不退化、DTS 节点与 `spl-boot-order=仅 SPI` 断言、
+  `SF_DEFAULT_SPEED=24000000`、`SPI_FLASH_WINBOND=y`、冷启链自检、`verify-luci.py` 锚点守卫。
 - **手动触发**：Actions → `g68-spi-standalone` → Run workflow
-  - `publish`（默认 `true`）：成功后发布 `spi-YYYY.MM.DD` Release（同日多次自动 `-r1/-r2`），附 `SPI.img` + `sha256sums`。
-  - `publish=false`：只构建上传 Actions 产物（`SPI-standalone-<run>`），不发 Release。
+  - `publish`（默认 `true`）：成功后发布上面的 `spi-luci-v<version>` Release。
+  - `publish=false`：只构建上传 Actions 产物，不发 Release。
   - `upstream_commit`：可固定 iStoreOS 上游 40 位 commit；留空取 `upstream.lock`。
-- 推送 SPI 相关路径（`device/uboot/spi/**` 等）会自动构建存档，**不发布** Release。
+- 推送 SPI 相关路径 (`device/uboot/spi/**`、`device/spi-luci/**`、`device/spi-common/**`) 会自动构建存档，
+  **不发布** Release；正式发布用 `workflow_dispatch` + `publish=true`。
+- 轻量门禁 `growtest.yml`（push 即跑，约 1 分钟）单独验证 `grow` 真盘路径，避免 50 分钟构建白跑。
 
 ---
 
@@ -291,7 +325,7 @@ sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g
   gcc-aarch64-linux-gnu
 
 # 2. 克隆并应用设备层
-git clone https://github.com/iiibeloved/nsy-bdy-g68-g18-spi.git && cd nsy-bdy-g68-g18-spi
+git clone https://github.com/duxingkei33/nsy-bdy-g68-g18-spi.git && cd nsy-bdy-g68-g18-spi
 git clone --depth 1 -b istoreos-24.10 https://github.com/istoreos/istoreos.git
 sh scripts/apply-device.sh istoreos
 sh scripts/selftest.sh istoreos

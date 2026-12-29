@@ -378,13 +378,17 @@ jobs:
           [ -n "$ITB" ] || { echo "::error::artifact 里找不到 sys-luci.itb"; find luci-art -maxdepth 4 -type f | head -20; exit 1; }
           cp -f "$ITB" sys-luci.itb
           bash device/spi-common/pack-full.sh uboot-art/SPI.img sys-luci.itb SPI-full-luci.img
+          VER=$(sed -n '1p' device/spi-luci/VERSION | tr -d ' \r\n')
+          cp -f SPI-full-luci.img "SPI-full-luci-v${VER}-g68-32MiB.img"
+          gzip -c -9 "SPI-full-luci-v${VER}-g68-32MiB.img" > "SPI-full-luci-v${VER}-g68-32MiB.img.gz"
+          cp -f sys-luci.itb "sys-luci-v${VER}-g68.itb"
           {
-            echo "# SPI-full-luci.img = U-Boot(0x8000/0x60000) + OpenWrt+LuCI ITB(0x200000)"
+            echo "# SPI-full-luci-v${VER}-g68-32MiB.img.gz = U-Boot(0x8000/0x60000) + OpenWrt+LuCI ITB(0x200000)"
             echo "repo_commit=${GITHUB_SHA}"
-            sha256sum SPI-full-luci.img sys-luci.itb
+            sha256sum "SPI-full-luci-v${VER}-g68-32MiB.img.gz" "sys-luci-v${VER}-g68.itb"
           } > sha256sums
           cat sha256sums
-          ls -lh SPI-full-luci.img
+          ls -lh "SPI-full-luci-v${VER}-g68-32MiB.img.gz" "sys-luci-v${VER}-g68.itb"
 
       - name: 上传整机产物
         if: always()
@@ -393,8 +397,11 @@ jobs:
           name: SPI-full-luci-${{ github.run_number }}
           path: |
             SPI-full-luci.img
-            sha256sums
+            SPI-full-luci-v*-g68-32MiB.img
+            SPI-full-luci-v*-g68-32MiB.img.gz
             sys-luci.itb
+            sys-luci-v*-g68.itb
+            sha256sums
           if-no-files-found: warn
           retention-days: 30
 
@@ -406,7 +413,8 @@ jobs:
         run: |
           set -eu
           [ -s SPI-full-luci.img ] || { echo "::error::SPI-full-luci.img 缺失，禁止发布"; exit 1; }
-          BASE="spi-luci-$(date +%Y.%m.%d)"
+          VER=$(sed -n '1p' device/spi-luci/VERSION 2>/dev/null | tr -d ' \r\n')
+          BASE="spi-luci-v${VER:-$(date +%Y.%m.%d)}"
           TAG="$BASE"; n=1
           while gh release view "$TAG" >/dev/null 2>&1; do TAG="$BASE-r$n"; n=$((n+1)); done
           {
@@ -415,6 +423,7 @@ jobs:
             echo "SPI 内的兜底救援系统：冷启 U-Boot 扫不到任何盘上的系统时，从 SPI 0x200000 起这个 FIT。"
             echo ""
             echo "- 仓库提交: ${GITHUB_SHA}"
+            echo "- 版本: v${VER:-unknown}（device/spi-luci/VERSION）"
             echo "- iStoreOS 上游: $(cat uboot-art/spi-v2-build/istoreos-commit.txt 2>/dev/null || echo unknown)"
             echo "- 布局: 0x8000 SPL / 0x60000 U-Boot FIT / 0x200000 应急系统 ITB / 其余 0xFF（32 MiB）"
             echo ""
@@ -427,17 +436,18 @@ jobs:
             echo ""
             echo "- 网页 \`http://<板子IP>/\`（账号 \`root\`，**密码为空**，密码栏留空直接登录）；命令行 \`:8081\`；串口 \`UART2 1500000 8-N-1\`"
             echo "- 插路由器 LAN 口拿 DHCP；一个都没拿到 → 静态 \`192.168.99.99/24\` + dnsmasq 给直连电脑发地址"
-            echo "- LuCI 侧栏「系统安装」：可把**本应急系统**装到 U 盘/NVMe/eMMC，或把现成 \`.img/.img.gz\` 整盘写入"
+            echo "- LuCI 侧栏「系统安装」：可把**本应急系统**装到 U 盘/NVMe/eMMC，或把现成 \\`.img/.img.gz\\` 整盘写入"
+            echo "- 写镜像成功后**自动**把最后一个分区扩到最大（v0.6.7 起）；扩容期间页面会显示「请勿重启、不要断电」，**不会自动重启**，扩容完成才出现「重启进入新系统（扩容已完成）」按钮（v0.6.8 起）"
             echo ""
             echo "### 刷写"
             echo ""
             echo "1. RKDevTool 的 Boot 框载入 rk356x_spl_loader_v1.21.113.bin 并下载。"
-            echo "2. 切到 SPINOR，先 \`dd if=/dev/mtd0\` 备份，再以地址 0x0 写入 SPI-full-luci.img（整片 32MiB）。"
+            echo "2. 切到 SPINOR，先 \\`dd if=/dev/mtd0\\` 备份，再以地址 0x0 写入 SPI-full-luci-v${VER}-g68-32MiB.img（整片 32MiB）。"
             echo "3. 首次冷启接 TTL（UART2 1500000 8-N-1）；无盘可引导时落到应急系统。"
           } > notes.md
-          gh release create "$TAG" SPI-full-luci.img sys-luci.itb sha256sums \
+          gh release create "$TAG" "SPI-full-luci-v${VER}-g68-32MiB.img.gz" "sys-luci-v${VER}-g68.itb" sha256sums \
             --title "SPI 应急系统（OpenWrt+LuCI）$TAG" --notes-file notes.md || \
-            gh release upload "$TAG" SPI-full-luci.img sys-luci.itb sha256sums --clobber
+            gh release upload "$TAG" "SPI-full-luci-v${VER}-g68-32MiB.img.gz" "sys-luci-v${VER}-g68.itb" sha256sums --clobber
           echo "已发布 $TAG"
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
 

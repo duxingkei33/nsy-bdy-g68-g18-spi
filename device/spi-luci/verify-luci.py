@@ -552,6 +552,8 @@ def check_v067(entries):
         ("gpt_rsv", "GPT 盘尾保留扇区没按逻辑块大小算（硬编码 33 在 4K 盘上会错）"),
         ("e2fsck -f -p", "grow 扩分区前没有 e2fsck -f -p（-p 对干净 fs 是空操作，resize2fs 会拒绝）"),
         ("resize2fs", "grow 没有调 resize2fs（分区变大但文件系统没跟上）"),
+        ("请勿重启", "grow 日志缺「请勿重启、不要断电」提示（扩容要跑几分钟）"),
+        ("OPF", "g68-install 没记录当前动作（/tmp/g68-install.op）→ 页面刷新后认不出扩容在进行"),
     ):
         if anchor not in sh:
             problems.append(f"g68-install 缺锚点 {anchor!r}：{why}")
@@ -560,6 +562,9 @@ def check_v067(entries):
         ("detectSpace", "页面没有自动检测未分配空间（space）"),
         ("handleGrow", "页面没有扩容入口（把最后一个分区扩到最大）"),
         ("'grow'", "页面没有调用 g68-install grow"),
+        ("growPending", "页面没有「扩容排队/进行中」标记（扩容期间会误显示重启按钮）"),
+        ("请勿重启", "扩容进行中没有醒目的「请勿重启、不要断电」提示"),
+        ("扩容已完成", "扩容完成后重启按钮没写明「扩容已完成」"),
     ):
         if anchor not in js:
             problems.append(f"install.js 缺锚点 {anchor!r}：{why}")

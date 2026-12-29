@@ -28,6 +28,7 @@ export G68_INSTALLER_LIB
 LOG=/tmp/g68-install.log
 PIDF=/tmp/g68-install.pid
 STAT=/tmp/g68-install.state
+OPF=/tmp/g68-install.op       # v0.6.8：正在跑/上次跑的是哪个动作（image/install/grow）→ 页面据此判断「扩容中别重启」
 IMGCACHE=/tmp/g68-images.json
 PROCMOUNTS=${G68_PROC_MOUNTS:-/proc/mounts}
 export LOG
@@ -98,9 +99,10 @@ progress_pct() {
 status_json() {
 	run=false; is_running && run=true
 	rc=$(cat "$STAT" 2>/dev/null || echo -)
-	printf '{"running":%s,"step":"%s","percent":%s,"progress":"%s","exit":"%s","log_tail":"%s"}\n' \
+	op=$(cat "$OPF" 2>/dev/null || echo -)
+	printf '{"running":%s,"step":"%s","percent":%s,"progress":"%s","exit":"%s","op":"%s","log_tail":"%s"}\n' \
 		"$run" "$(progress_line | awk '{print $1}' | jsq)" "$(progress_pct)" \
-		"$(progress_line | jsq)" "$rc" "$(tail_log 25)"
+		"$(progress_line | jsq)" "$rc" "$(printf '%s' "$op" | jsq)" "$(tail_log 25)"
 }
 
 # 把 U 盘/读卡器上的分区**只读**挂上来 —— B 方案的 rootfs 没装 block-mount，
@@ -386,6 +388,7 @@ run_image() {
 # 后台模式：自己再 invoke 一次，去掉 --bg
 #  用 setsid 脱离 rpcd 的进程组，免得 ubus/file.exec 会话结束后把子进程一起收走
 spawn_bg() {
+	printf '%s\n' "$1" > "$OPF" 2>/dev/null
 	if command -v setsid >/dev/null 2>&1; then
 		setsid "$0" "$@" </dev/null >/dev/null 2>&1 &
 	else
@@ -570,6 +573,7 @@ run_grow() {   # run_grow <盘名>   —— 把最后一个分区扩到盘尾（
 	_lsz=$(printf '%s' "$_last" | cut -d: -f3)
 	_free=$(free_sectors "$_gd" "$_tbl")
 	log "grow: disk=$_gd table=$_tbl last=p$_lnum start=$_lst size=$_lsz free=$_free lbs=$(lbs_of "$_gd")"
+	log "提示：扩容要对最后一个分区跑 e2fsck -f -p + resize2fs，盘越大越久（可能几分钟）——请勿重启、不要断电"
 
 	if [ "${_lnum:-0}" -lt 1 ]; then
 		log "FAIL: $_gd 上没有任何分区（先用「安装本应急系统」重新分区）"; echo 2 > "$STAT"; exit 2
@@ -641,7 +645,7 @@ run_grow() {   # run_grow <盘名>   —— 把最后一个分区扩到盘尾（
 	fi
 	sync
 	progress "3/3 done"
-	log "OK: /dev/$_gd 已扩到最大（$(part_bn "$_gd" "$_lnum") $(( _lsz / 2048 )) → $(( _want / 2048 )) MiB）"
+	log "OK: /dev/$_gd 已扩到最大（$(part_bn "$_gd" "$_lnum") $(( _lsz / 2048 )) → $(( _want / 2048 )) MiB）——扩容完成，现在可以安全重启"
 	echo 0 > "$STAT"
 	return 0
 }

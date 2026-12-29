@@ -63,12 +63,23 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 | 「写入现成镜像」的来源选 **U 盘里的本地文件**（`/mnt/media0/xxx.img.gz`） | ⚠ 后端已扫到；写盘本身待真机复测 |
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 脚本测试通过，真机未点过 |
 
+> [!CAUTION] 刷完直接掉 MaskROM？多半是 `.gz` 没解压就写进去了
+> `SPI-full-luci-v0.6.10-g68-32MiB.img.gz` **必须先解压**（RKDevTool「强制按地址写」不会解压 `.gz`）：
+> 直接把 gz 写进 SPI，`0x8000` 处就没有 `RKNS` SPL → BootROM 找不到引导 → 掉 MaskROM，
+> 看起来就像「U-Boot 没打进去 / 根本没启动」。写之前先自检：
+> ```sh
+> gzip -dc SPI-full-luci-v0.6.10-g68-32MiB.img.gz | wc -c          # 必须 33554432
+> gzip -dc SPI-full-luci-v0.6.10-g68-32MiB.img.gz | xxd -s 0x8000 -l 4   # 必须 524b4e53 = "RKNS"
+> ```
+> Release 里也放了**未压缩**的 `SPI-full-luci-v0.6.10-g68-32MiB.img`（同样 32 MiB，直接写 `0x0`）。
+
 **产物**（Release [`spi-luci-v0.6.10`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6.10)）
 
 | 文件 | 用途 |
 | --- | --- |
 | `sys-luci-v0.6.10-g68.itb` | 只换应急系统：`usb reset ; fatload usb 0:1 0x00c00800 sys-luci-v0.6.10-g68.itb ; bootm 0x00c00800` |
-| `SPI-full-luci-v0.6.10-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），SPINOR 写 `0x0` |
+| `SPI-full-luci-v0.6.10-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），**先解压**再写 SPINOR `0x0` |
+| `SPI-full-luci-v0.6.10-g68-32MiB.img` | 同上，未压缩（RKDevTool 强制按地址写 `0x0` 直接用这个） |
 
 **起来之后（上电 → 进后台 → 刷固件，完整版见 [`device/spi-luci/README.md`](device/spi-luci/README.md)）**
 

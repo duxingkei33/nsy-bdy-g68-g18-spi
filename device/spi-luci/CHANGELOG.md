@@ -14,6 +14,8 @@
   - `partadd <盘> <大小MiB> [--inode N] [--label NAME] [--bg]`：在盘尾未分配空间**新建分区并默认格式化 ext4**：
     `sfdisk --force --append`（起点按 1 MiB 对齐，MBR 主分区最多 4 个）→ 回读 sysfs 校验 →
     `mke2fs -t ext4 -I <inode> -L <label> -F`；`--inode` 默认 **4096**（Docker 推荐）。
+    配套把 `-i`（inode_ratio）按 `inode×64` 放大（至少留 512 个 inode）—— CI 真跑抓到：
+    `-I 4096` + 默认 inode 数在 256 MiB 分区上会报 `inode_size (4096) * inodes_count too big`。
   - `partdel <盘> <分区号> [--bg]`：`sfdisk --force --delete` 删除分区，空间回收为未分配；
     分区在用（挂载/swap）拒绝，不主动 umount；删完回读 sysfs 确认分区消失。
   - `space <盘>` JSON 增加 `last_max_mb`（最后分区最大可扩到多少 MiB）和每个分区的 `in_use`。

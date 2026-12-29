@@ -120,6 +120,7 @@ P3SIZE=$(cat "/sys/class/block/${DISK}p3/size" 2>/dev/null || echo 0)
 if [ "$P3SIZE" != "$(( 256 * 2048 ))" ]; then dump; echo "::error::新分区 p3 大小不对：$P3SIZE"; exit 1; fi
 blkid "${DEV}p3" | grep -q 'TYPE="ext4"' || { dump; echo "::error::新分区不是 ext4"; exit 1; }
 dumpe2fs -h "${DEV}p3" 2>/dev/null | grep -q 'Inode size:.*4096' || { dump; echo "::error::mke2fs -I 4096 没生效"; exit 1; }
+# -I 4096 必须配 -i（inode_ratio）放大，否则小分区上 mke2fs 会报 inode table 太大（CI 真跑踩过）
 grep -q 'mke2fs -t ext4 -I 4096' /tmp/g68-install.log || { dump; echo "::error::日志里没有 mke2fs -I 4096"; exit 1; }
 echo "OK: partadd 新建 + 格式化 ext4 (-I 4096)"
 

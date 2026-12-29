@@ -288,8 +288,8 @@ ck "新分区 nvme0n7p4 存在且正好 1024 MiB" \
    "[ \"\$(cat \"$T/sys/block/nvme0n7/nvme0n7p4/size\")\" = $(( 1024 * 2048 )) ]"
 ck "新分区 start 按 1 MiB 对齐（$EXP_START）" \
    "[ \"\$(cat \"$T/sys/block/nvme0n7/nvme0n7p4/start\")\" = $EXP_START ]"
-ck "mke2fs -t ext4 -I 4096 -L docker -F 跑在 p4 上" \
-   "grep -q 'mke2fs -t ext4 -I 4096 -L docker -F .*nvme0n7p4' \"$SHIMLOG\""
+ck "mke2fs -t ext4 -I 4096 … -L docker -F 跑在 p4 上" \
+   "grep -q 'mke2fs -t ext4 -I 4096 -i [0-9]* -L docker -F .*nvme0n7p4' \"$SHIMLOG\""
 ck "日志有「已新建并格式化」"       "grep -q '已新建并格式化' \"$T/tmp/g68-install.log\""
 
 echo "== 11b) partadd 空间不足 / MBR 第 5 个分区 → 拒绝"

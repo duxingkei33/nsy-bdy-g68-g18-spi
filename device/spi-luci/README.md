@@ -31,7 +31,7 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
   - 写镜像完**不再自动 grow**，只显示剩余未分配空间 + 分区表；
   - 用户**指定 OVN 大小**：`g68-install grow <盘> <MiB>`（必须给大小；只扩不缩；超 `last_max_mb` 拒绝）；
   - 网页**新建分区**：`g68-install partadd <盘> <MiB> [--inode N] [--label L]` — `sfdisk --append`（1MiB 对齐）
-    → 回读 sysfs → `mke2fs -t ext4 -I <inode> -L <label> -F`（**默认立即格式化 ext4**）；
+    → 回读 sysfs → `mke2fs -t ext4 -I <inode> -i <ratio> -L <label> -F`（**默认立即格式化 ext4**）；
     `-I` 默认 **4096**（Docker/overlay 推荐，可改 128~4096）；
   - 网页**删除分区**：`g68-install partdel <盘> <num>` — 在用（挂载/swap）拒绝；空间回收为未分配；
   - `space` JSON 增加 `last_max_mb` 和每个分区 `in_use`；在用分区在页面标「不能删」；

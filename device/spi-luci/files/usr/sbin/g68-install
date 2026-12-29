@@ -724,10 +724,17 @@ run_partadd() {
 	fi
 	_pdev=$(part_dev "$_gd" "$_newnum")
 	log "回读校验通过：$(part_bn "$_gd" "$_newnum") = $_got 扇区（${_szmb} MiB）"
+	# mke2fs -I 4096 时必须同时放大 inode_ratio（-i）：inode_size 4096×默认 inode 数会把 inode 表撑爆
+	# （CI 真跑 256 MiB 分区直接报 "inode_size (4096) * inodes_count too big"）。
+	# 默认 256B inode → ratio 16384；按比例给 inode_size×64，且至少留 512 个 inode。
+	_ratio=$(( _inode * 64 ))
+	_maxratio=$(( _szmb * 1048576 / 512 ))
+	[ "$_ratio" -gt "$_maxratio" ] && _ratio=$_maxratio
+	[ "$_ratio" -lt 1024 ] && _ratio=1024
 	progress "2/3 mke2fs -t ext4 -I $_inode -L $_label"
-	log "格式化 $_pdev：mke2fs -t ext4 -I $_inode -L $_label -F（inode_size=$_inode，Docker 推荐 4096）"
-	if ! mke2fs -t ext4 -I "$_inode" -L "$_label" -F "$_pdev" >>"$LOG" 2>&1; then
-		log "FAIL: mke2fs $_pdev 失败（分区已建好但没格式化，可重跑或手动 mkfs.ext4 -I $_inode）"; echo 2 > "$STAT"; exit 2
+	log "格式化 $_pdev：mke2fs -t ext4 -I $_inode -i $_ratio -L $_label -F（inode_size=$_inode，-i=$_ratio，Docker 推荐 4096）"
+	if ! mke2fs -t ext4 -I "$_inode" -i "$_ratio" -L "$_label" -F "$_pdev" >>"$LOG" 2>&1; then
+		log "FAIL: mke2fs $_pdev 失败（分区已建好但没格式化，可重跑或手动 mkfs.ext4 -I $_inode -i $_ratio）"; echo 2 > "$STAT"; exit 2
 	fi
 	sync
 	progress "3/3 done"

@@ -22,7 +22,22 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 | 「写入现成系统镜像」→ **NVMe 目标盘** `/dev/nvme0n1`（整盘刷写） | ✅ **真机验证（v0.6.7，2026-12-29）** |
 | 镜像写完 → **自动**把最后一个分区扩到最大（MBR + ext4，`sfdisk -N` → 回读 sysfs → `e2fsck -f -p` → `resize2fs`） | ✅ **真机验证（v0.6.7，2026-12-29：nvme0n1p3 2048 → 243110 MiB，用时 3 分 18 秒）** |
 | 「写入现成系统镜像」→ **U 盘本地文件**（页面下拉里选，先拷 `/tmp` 再写盘） | ⚠ 真机只确认 http 路径可用；v0.6.3 修了「点开页面就卡死/扫不到 U 盘」，本地文件写盘本身仍待真机复测 |
-| 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 逻辑与脚本测试通过，**未真机点过** |
+| 镜像写完 → **自动**把最后一个分区扩到最大（v0.6.7） | ⚠ **v0.6.9 已取消此行为**（真机反馈强制扩最大有问题）→ 改为指定大小调整 |
+| **指定 OVN 大小 + 网页新建/删除分区 + 新建默认格式化 ext4（-I 4096）**（v0.6.9） | ✅ 72 项 CLI + 85 项 JS + CI loop 真跑通过，待真机点一次 |
+
+### 2026-12-29 v0.6.9：取消「自动扩到最大」→ 指定 OVN 大小 + 网页新建/删除分区（默认格式化 ext4，支持 -I 4096）
+
+- 真机反馈：**强行把最后分区（OVN/rootfs_data）扩到最大有问题**。改为：
+  - 写镜像完**不再自动 grow**，只显示剩余未分配空间 + 分区表；
+  - 用户**指定 OVN 大小**：`g68-install grow <盘> <MiB>`（必须给大小；只扩不缩；超 `last_max_mb` 拒绝）；
+  - 网页**新建分区**：`g68-install partadd <盘> <MiB> [--inode N] [--label L]` — `sfdisk --append`（1MiB 对齐）
+    → 回读 sysfs → `mke2fs -t ext4 -I <inode> -L <label> -F`（**默认立即格式化 ext4**）；
+    `-I` 默认 **4096**（Docker/overlay 推荐，可改 128~4096）；
+  - 网页**删除分区**：`g68-install partdel <盘> <num>` — 在用（挂载/swap）拒绝；空间回收为未分配；
+  - `space` JSON 增加 `last_max_mb` 和每个分区 `in_use`；在用分区在页面标「不能删」；
+  - 保留 v0.6.8 保护：grow 进行中提示「请勿重启、不要断电」+ 隐藏/拒绝重启按钮。
+- 测试：`test-g68-grow.sh` 72 项、`test-install-js.js` 85 项、`test-g68-grow-ci.sh`（loop 真盘含 GPT）
+  覆盖指定大小 grow / partadd(-I 4096) / partdel；`verify-luci.py` 增 mke2fs 与 partadd/partdel 锚点。
 
 ### 2026-12-29 v0.6.8：扩容期间醒目提示 + 绝不强行/误点重启
 
@@ -183,7 +198,7 @@ SPI 里的应急系统是**兜底**：冷启时 U-Boot 按 `usb → mmc0 → nvm
 **一个都找不到**才会落进它（这时串口会打印）：
 
 ```
-NSY G68-PLUS SPI rescue (OpenWrt + LuCI) v0.6.8  build xxxxxxx
+NSY G68-PLUS SPI rescue (OpenWrt + LuCI) v0.6.9  build xxxxxxx
    LuCI : http://<IP>/        (账号 root，密码为空 —— 密码栏留空直接登录)
    ttyd : http://<IP>:8081/
    UART2: 1500000 8-N-1
@@ -216,14 +231,16 @@ NSY G68-PLUS SPI rescue (OpenWrt + LuCI) v0.6.8  build xxxxxxx
 2. 「镜像地址」填 `http://<你的电脑IP>/xxx.img.gz`，**或**从下拉框选 U 盘里扫到的本地镜像（会自动填进地址栏）；
 3. 点「把镜像写到选中磁盘…」→ 弹窗点「确认整盘写入」；
 4. 等下面「进度 / 日志」跑完 → 页面会出现「重启进入新系统」按钮（**不会自动重启**，只有你点了确认才会）；
-5. **v0.6.7：分区自动扩到最大** —— 镜像写完页面会**自己**跑一次扩容（提示「正在自动把
-   /dev/nvme0n1p3 扩到最大」→「分区扩容完成：… 现在 243110 MiB」），不用你点；
-   也可以选中那块盘，第 1 步下面会出现「把 N GiB 全部并入 /dev/nvme0n1p3」按钮手动补一刀。
-   命令行等价：`g68-install space nvme0n1` / `g68-install grow nvme0n1`。
-   ⚠ **扩容要时间（243 GiB 实测 3 分 18 秒，e2fsck + resize2fs）**：v0.6.8 起扩容期间页面顶部
-   会显示黄色大字「⏳ 正在扩容文件系统 —— 请勿重启、不要断电」，并且**不会出现重启按钮**；
-   等扩容完成、按钮变成「重启进入新系统（扩容已完成）」再重启（**系统不会自动重启**）。
-   ⚠ 要单独划 Docker 分区不在这里做 —— 进新系统后在磁盘管理里自己划。
+5. **v0.6.9：不再自动扩到最大** —— 页面显示剩余未分配空间 + 分区表 + 每分区在用状态：
+   - **指定 OVN（最后分区）大小**：填新大小（MiB，最大 `last_max_mb`）→「调整 /dev/… 大小」→ 确认
+     （`sfdisk -N` → `e2fsck -f -p` → `resize2fs`；只扩不缩、数据保留；在用/非 ext 不给按钮）；
+   - **新建分区**：填大小（MiB）+ `inode_size（-I）`（默认 **4096**，Docker/overlay 推荐）+ 卷标 →
+     「新建分区并格式化 ext4」→ 确认 → `sfdisk --append` → 回读校验 → `mke2fs -t ext4 -I 4096 -L … -F`
+     （**默认立即格式化，新分区数据不可恢复**；MBR 最多 4 主分区）；
+   - **删除分区**：分区行「删除」→ 确认 → `sfdisk --force --delete`；在用分区标「不能删」；
+   - 命令行等价：`g68-install space nvme0n1` / `g68-install grow nvme0n1 20480` /
+     `g68-install partadd nvme0n1 10240 --inode 4096 --label docker` / `g68-install partdel nvme0n1 4`。
+   - ⚠ 扩容/分区操作期间页面会黄条提示「⏳ 正在扩容 … 请勿重启、不要断电」并隐藏重启按钮；系统**不会自动重启**。
 
 ### ⚠ 烧录时有一段会像卡住 —— 这是正常的
 

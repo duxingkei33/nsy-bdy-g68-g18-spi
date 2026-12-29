@@ -49,26 +49,54 @@ case "$*" in
       printf 'label: %s\n' "${FAKE_TABLE:-dos}"
       ;;
   *-N*)
-      # 模拟 size=+：扩到盘尾（GPT 还要留 33 扇区）
       num=$(printf '%s' "$*" | sed -n 's/.*-N \([0-9][0-9]*\).*/\1/p')
       diskm="${FAKE_DISK:-}"
       p="$G68_SYSFS/block/$diskm/${diskm}p$num"
       [ -d "$p" ] || { echo "sfdisk: no such partition p$num" >&2; exit 1; }
-      # 读 stdin：必须是显式 start=/size=（不准再用 size=+，util-linux 2.37 不认）
       line=""; IFS= read -r line || true
       case "$line" in *size=+) echo "sfdisk: size=+ 不被接受（2.37 会报 unsupported command）" >&2; exit 1;; esac
+      st0=$(cat "$p/start")
       want=$(printf '%s' "$line" | sed -n 's/.*size=\([0-9][0-9]*\).*/\1/p')
       [ -n "$want" ] || { echo "sfdisk: 输入里没解析到 size=：[$line]" >&2; exit 1; }
-      # FAKE_NOUPDATE=1：模拟「分区表写了但内核没重读」（sfdisk 照样返回 0）
+      [ "$want" -gt "$(cat "$p/size")" ] || { echo "sfdisk: 只能扩不能缩" >&2; exit 1; }
       [ "${FAKE_NOUPDATE:-0}" = 1 ] && { echo "sfdisk: (模拟) 未重读分区表" >&2; exit 0; }
-      st=$(cat "$p/start")
       tot=$(cat "$G68_SYSFS/block/$diskm/size")
       rsv=0
       [ "${FAKE_TABLE:-dos}" = gpt ] && rsv=${FAKE_RSV:-33}
-      exp=$(( tot - rsv - st ))
-      [ "$want" = "$exp" ] || { echo "sfdisk: 传的 size=$want 与预期 $exp 不符" >&2; exit 1; }
+      max=$(( tot - rsv - st0 ))
+      [ "$want" -le "$max" ] || { echo "sfdisk: 传的 size=$want 超过最大 $max" >&2; exit 1; }
       echo "$want" > "$p/size"
       echo "sfdisk: grew p$num to $want sectors" >&2
+      ;;
+  *--append*)
+      diskm="${FAKE_DISK:-}"
+      line=""; IFS= read -r line || true
+      start=$(printf '%s' "$line" | sed -n 's/.*start=\([0-9][0-9]*\).*/\1/p')
+      want=$(printf '%s' "$line" | sed -n 's/.*size=\([0-9][0-9]*\).*/\1/p')
+      typ=$(printf '%s' "$line" | sed -n 's/.*type=\([^, ]*\).*/\1/p')
+      [ -n "$start" ] && [ -n "$want" ] && [ -n "$typ" ] || { echo "sfdisk: append 行解析失败：[$line]" >&2; exit 1; }
+      num=1
+      for d in "$G68_SYSFS/block/$diskm/${diskm}"p*; do
+        [ -d "$d" ] || continue
+        n=${d##*p}
+        case "$n" in ''|*[!0-9]*) continue ;; esac
+        [ "$n" -ge "$num" ] && num=$((n + 1))
+      done
+      p="$G68_SYSFS/block/$diskm/${diskm}p$num"
+      mkdir -p "$p"
+      echo "$start" > "$p/start"
+      echo "$want" > "$p/size"
+      : > "${G68_SYSFS%/sys}/dev/${diskm}p$num"
+      echo "sfdisk: appended p$num start=$start size=$want type=$typ" >&2
+      ;;
+  *--delete*)
+      diskm="${FAKE_DISK:-}"
+      num=$(printf '%s' "$*" | sed -n 's/.*--delete [^ ]* \([0-9][0-9]*\).*/\1/p')
+      p="$G68_SYSFS/block/$diskm/${diskm}p$num"
+      [ -d "$p" ] || { echo "sfdisk: no such partition p$num" >&2; exit 1; }
+      rm -rf "$p"
+      rm -f "${G68_SYSFS%/sys}/dev/${diskm}p$num"
+      echo "sfdisk: deleted p$num" >&2
       ;;
 esac
 exit 0
@@ -76,6 +104,7 @@ EOS
 cat > "$T/bin/blkid" <<'EOS'
 #!/bin/sh
 case "$1" in
+  *p4) echo "$1: LABEL=\"docker\" TYPE=\"${FAKE_FS:-ext4}\"" ;;
   *p3) echo "$1: LABEL=\"rootfs_data\" TYPE=\"${FAKE_FS:-ext4}\"" ;;
   *p2) echo "$1: LABEL=\"/opt/docker\" TYPE=\"ext4\"" ;;
   *p1) echo "$1: TYPE=\"vfat\"" ;;
@@ -94,6 +123,11 @@ echo "$n \$*" >> "\$SHIMLOG"
 exit \${FAKE_FSRC:-0}
 EOS
 done
+cat > "$T/bin/mke2fs" <<'EOS'
+#!/bin/sh
+echo "mke2fs $*" >> "$SHIMLOG"
+exit ${FAKE_MKE2FS_RC:-0}
+EOS
 chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH"
 
@@ -143,11 +177,17 @@ echo "== 3) 最后一个分区不是 ext2/3/4 → growable=false，grow FAIL（�
 FAKE_FS=f2fs sh "$T/g68-install" space nvme0n1 > "$T/out.json" 2>/dev/null
 ck "growable=false（f2fs）"          "[ \"\$(jget 'd[\"growable\"]')\" = False ]"
 : > "$SHIMLOG"
-FAKE_FS=f2fs sh "$T/g68-install" grow nvme0n1 >/dev/null 2>&1
+FAKE_FS=f2fs sh "$T/g68-install" grow nvme0n1 4096 >/dev/null 2>&1
 ck "f2fs：退出码 2"                 "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
 ck "f2fs：日志写「只支持 ext2/3/4」" "grep -q '只支持 ext2/3/4' \"$T/tmp/g68-install.log\""
 ck "f2fs：没动分区表"               "! grep -q -- '-N ' \"$SHIMLOG\""
 export FAKE_FS=ext4
+
+echo "== 3b) v0.6.9：grow 必须显式给大小（不能再自动扩到最大）"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+sh "$T/g68-install" grow nvme0n1 >/dev/null 2>&1; rc=$?
+ck "不带大小 → 退出码 2"            "[ $rc = 2 ]"
+ck "不带大小 → 没动分区表"          "! grep -q -- '-N ' \"$SHIMLOG\""
 
 echo "== 4) 分区在用（挂在 /mnt/0）→ growable=false + grow 拒绝（不主动 umount）"
 mkdisk nvme0n2 "$TOTAL" "$P3"
@@ -156,40 +196,53 @@ FAKE_DISK=nvme0n2 sh "$T/g68-install" space nvme0n2 > "$T/out.json" 2>/dev/null
 ck "growable=false（在用）"         "[ \"\$(jget 'd[\"growable\"]')\" = False ]"
 ck "last_in_use 写着挂载点"         "jget 'd[\"last_in_use\"]' | grep -q '/mnt/0'"
 : > "$SHIMLOG"
-FAKE_DISK=nvme0n2 sh "$T/g68-install" grow nvme0n2 >/dev/null 2>&1
+FAKE_DISK=nvme0n2 sh "$T/g68-install" grow nvme0n2 4096 >/dev/null 2>&1
 ck "退出码 2"                       "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
 ck "日志写明「正在使用」"           "grep -q '正在使用' \"$T/tmp/g68-install.log\""
 ck "没调 sfdisk -N（没动表）"       "! grep -q -- '-N ' \"$SHIMLOG\""
 : > "$T/proc_mounts"
 
-echo "== 5) 已在盘尾（没空余）→ 幂等 noop：成功返回、不动表"
-mkdisk nvme0n3 524288 319488     # p3 正好到盘尾
+echo "== 5) 指定大小 == 当前大小 → 幂等 noop：成功返回、不动表"
+mkdisk nvme0n3 524288 319488     # p3 正好到盘尾（156 MiB）
 FAKE_DISK=nvme0n3 sh "$T/g68-install" space nvme0n3 > "$T/out.json" 2>/dev/null
 ck "free_sectors=0 → growable=false" "[ \"\$(jget 'd[\"free_sectors\"]')\" = 0 ] && [ \"\$(jget 'd[\"growable\"]')\" = False ]"
-: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
-FAKE_DISK=nvme0n3 sh "$T/g68-install" grow nvme0n3 >/dev/null 2>&1
+ck "last_max_mb=156（盘尾已满）"    "[ \"\$(jget 'd[\"last_max_mb\"]')\" = 156 ]"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"; echo 0 > "$T/tmp/g68-install.state"
+FAKE_DISK=nvme0n3 sh "$T/g68-install" grow nvme0n3 156 >/dev/null 2>&1
 ck "noop 退出码 0"                  "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 0 ]"
-ck "日志写「已经是最大」"           "grep -q '已经是最大' \"$T/tmp/g68-install.log\""
+ck "日志写「无需改动」"             "grep -q '无需改动' \"$T/tmp/g68-install.log\""
 ck "幂等：没调 sfdisk -N"           "! grep -q -- '-N ' \"$SHIMLOG\""
 
-echo "== 6) grow：sfdisk -N 3 传显式 start/size → 回读 sysfs 校验 → e2fsck -f -p → resize2fs"
+echo "== 6) grow 到指定 6144 MiB（不是盘尾）：sfdisk -N 显式 start/size → 回读 → e2fsck -f -p → resize2fs"
 mkdisk nvme0n4 "$TOTAL" "$P3"
 : > "$SHIMLOG"; : > "$T/tmp/g68-install.log"; echo 0 > "$T/tmp/g68-install.state"
-FAKE_DISK=nvme0n4 sh "$T/g68-install" grow nvme0n4 >/dev/null 2>&1
+FAKE_DISK=nvme0n4 sh "$T/g68-install" grow nvme0n4 6144 >/dev/null 2>&1
 ck "退出码 0"                       "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 0 ]"
 ck "sfdisk --force -N 3 被调用"     "grep -q 'sfdisk --force -N 3' \"$SHIMLOG\""
-ck "回读校验：p3 扩到盘尾（$(( TOTAL - 204800 )) 扇区）" \
-   "[ \"\$(cat \"$T/sys/block/nvme0n4/nvme0n4p3/size\")\" = $(( TOTAL - 204800 )) ]"
+ck "回读校验：p3 正好是 6144 MiB（$(( 6144 * 2048 )) 扇区）" \
+   "[ \"\$(cat \"$T/sys/block/nvme0n4/nvme0n4p3/size\")\" = $(( 6144 * 2048 )) ]"
 ck "日志有「回读校验通过」"         "grep -q '回读校验通过' \"$T/tmp/g68-install.log\""
-ck "e2fsck -f -p 在 p3 上跑过（不带 -f 时 resize2fs 会拒绝干活）" "grep -q 'e2fsck -f -p .*nvme0n4p3' \"$SHIMLOG\""
+ck "e2fsck -f -p 在 p3 上跑过"      "grep -q 'e2fsck -f -p .*nvme0n4p3' \"$SHIMLOG\""
 ck "resize2fs 在 p3 上跑过"         "grep -q 'resize2fs .*nvme0n4p3' \"$SHIMLOG\""
 ck "日志有 OK"                      "grep -q 'OK: .*nvme0n4' \"$T/tmp/g68-install.log\""
 ck "progress 写到 3/3 done"         "grep -q 'PROGRESS 3/3 done' \"$T/tmp/g68-install.log\""
 
+echo "== 6b) 只能扩不能缩 / 超过最大可扩 → FAIL，不动表"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_DISK=nvme0n4 sh "$T/g68-install" grow nvme0n4 2048 >/dev/null 2>&1
+ck "缩小到 2048 → 退出码 2"         "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+ck "日志写「只能扩大不能缩小」"     "grep -q '只能扩大不能缩小' \"$T/tmp/g68-install.log\""
+ck "缩小：没调 sfdisk"              "! grep -q -- '-N ' \"$SHIMLOG\""
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_DISK=nvme0n4 sh "$T/g68-install" grow nvme0n4 20000 >/dev/null 2>&1
+ck "超过最大可扩 → 退出码 2"        "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+ck "日志写「超过最大可扩」"         "grep -q '超过最大可扩' \"$T/tmp/g68-install.log\""
+ck "超限：没调 sfdisk"              "! grep -q -- '-N ' \"$SHIMLOG\""
+
 echo "== 7) 内核没重读分区表（sfdisk 返回 0 但 sysfs 没变）→ 必须 FAIL，不能假成功"
 mkdisk nvme0n5 "$TOTAL" "$P3"
 : > "$SHIMLOG"; : > "$T/tmp/g68-install.log"; echo 0 > "$T/tmp/g68-install.state"
-FAKE_NOUPDATE=1 FAKE_DISK=nvme0n5 sh "$T/g68-install" grow nvme0n5 >/dev/null 2>&1
+FAKE_NOUPDATE=1 FAKE_DISK=nvme0n5 sh "$T/g68-install" grow nvme0n5 6144 >/dev/null 2>&1
 ck "退出码 2（不许报成功）"         "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
 ck "日志写「内核未重读分区表」"     "grep -q '内核未重读分区表' \"$T/tmp/g68-install.log\""
 ck "日志给出 got/want"              "grep -q 'want=' \"$T/tmp/g68-install.log\""
@@ -198,7 +251,7 @@ ck "没跑 e2fsck / resize2fs"        "! grep -q 'resize2fs' \"$SHIMLOG\""
 echo "== 8) e2fsck 报错（rc=4）→ FAIL，不跑 resize2fs"
 mkdisk nvme0n6 "$TOTAL" "$P3"
 : > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
-FAKE_FSRC=4 FAKE_DISK=nvme0n6 sh "$T/g68-install" grow nvme0n6 >/dev/null 2>&1
+FAKE_FSRC=4 FAKE_DISK=nvme0n6 sh "$T/g68-install" grow nvme0n6 6144 >/dev/null 2>&1
 ck "退出码 2"                       "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
 ck "日志写 e2fsck 报错"             "grep -q 'e2fsck .* 报错' \"$T/tmp/g68-install.log\""
 ck "没跑 resize2fs"                 "! grep -q 'resize2fs' \"$SHIMLOG\""
@@ -223,6 +276,55 @@ echo 34816 > "$T/sys/block/sdb/sdb2/start"; echo 1024000 > "$T/sys/block/sdb/sdb
 FAKE_DISK=sdb sh "$T/g68-install" space sdb > "$T/out.json" 2>/dev/null
 ck "sdb：last_part=sdb2（不加 p）" "[ \"\$(jget 'd[\"last_part\"]')\" = sdb2 ]"
 ck "sdb：growable=True"            "[ \"\$(jget 'd[\"growable\"]')\" = True ]"
+
+echo "== 11) v0.6.9 partadd：新建分区并默认格式化 ext4（-I 4096，Docker 推荐）"
+mkdisk nvme0n7 "$TOTAL" "$P3"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"; echo 0 > "$T/tmp/g68-install.state"
+FAKE_DISK=nvme0n7 sh "$T/g68-install" partadd nvme0n7 1024 --inode 4096 --label docker >/dev/null 2>&1
+EXP_START=$(( (204800 + P3 + 2047) / 2048 * 2048 ))
+ck "退出码 0"                       "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 0 ]"
+ck "sfdisk --force --append 被调用" "grep -q 'sfdisk --force --append' \"$SHIMLOG\""
+ck "新分区 nvme0n7p4 存在且正好 1024 MiB" \
+   "[ \"\$(cat \"$T/sys/block/nvme0n7/nvme0n7p4/size\")\" = $(( 1024 * 2048 )) ]"
+ck "新分区 start 按 1 MiB 对齐（$EXP_START）" \
+   "[ \"\$(cat \"$T/sys/block/nvme0n7/nvme0n7p4/start\")\" = $EXP_START ]"
+ck "mke2fs -t ext4 -I 4096 -L docker -F 跑在 p4 上" \
+   "grep -q 'mke2fs -t ext4 -I 4096 -L docker -F .*nvme0n7p4' \"$SHIMLOG\""
+ck "日志有「已新建并格式化」"       "grep -q '已新建并格式化' \"$T/tmp/g68-install.log\""
+
+echo "== 11b) partadd 空间不足 / MBR 第 5 个分区 → 拒绝"
+mkdisk nvme0n10 "$TOTAL" "$P3"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_DISK=nvme0n10 sh "$T/g68-install" partadd nvme0n10 10000 >/dev/null 2>&1
+ck "空间不足 → 退出码 2"            "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+ck "日志写「空间不足」"             "grep -q '空间不足' \"$T/tmp/g68-install.log\""
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_DISK=nvme0n7 sh "$T/g68-install" partadd nvme0n7 100 >/dev/null 2>&1
+ck "MBR 已有 4 主分区 → 退出码 2"   "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+ck "日志写「4 个主分区」"           "grep -q '4 个主分区' \"$T/tmp/g68-install.log\""
+ck "被拒绝时没调 sfdisk --append"   "! grep -q -- '--append' \"$SHIMLOG\""
+
+echo "== 12) partdel：删除分区 → sysfs 里消失、空间回收"
+mkdisk nvme0n8 "$TOTAL" "$P3"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"; echo 0 > "$T/tmp/g68-install.state"
+FAKE_DISK=nvme0n8 sh "$T/g68-install" partdel nvme0n8 3 >/dev/null 2>&1
+ck "退出码 0"                       "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 0 ]"
+ck "sfdisk --force --delete 3 被调用" "grep -q 'sfdisk --force --delete .*nvme0n8 3' \"$SHIMLOG\""
+ck "sysfs 里 nvme0n8p3 已消失"      "[ ! -d \"$T/sys/block/nvme0n8/nvme0n8p3\" ]"
+ck "日志有「已删除」"               "grep -q '已删除' \"$T/tmp/g68-install.log\""
+
+echo "== 13) partdel 在用/不存在 → 拒绝，不动表"
+mkdisk nvme0n9 "$TOTAL" "$P3"
+printf '%s/nvme0n9p3 /mnt/0 ext4 rw 0 0\n' "$T/dev" > "$T/proc_mounts"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_DISK=nvme0n9 sh "$T/g68-install" partdel nvme0n9 3 >/dev/null 2>&1
+ck "在用 → 退出码 2"                "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+ck "日志写「正在使用」"             "grep -q '正在使用' \"$T/tmp/g68-install.log\""
+ck "没调 sfdisk --delete"           "! grep -q -- '--delete' \"$SHIMLOG\""
+: > "$T/proc_mounts"; : > "$T/tmp/g68-install.log"
+FAKE_DISK=nvme0n9 sh "$T/g68-install" partdel nvme0n9 9 >/dev/null 2>&1
+ck "不存在的分区 → 退出码 2"        "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+ck "日志写「不存在」"               "grep -q '不存在' \"$T/tmp/g68-install.log\""
 
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]

@@ -63,6 +63,11 @@ return view.extend({
 	diskBox: null,
 	spaceBox: null,
 	spaceMap: {},
+	// v0.6.9 分区管理表单值：OVN 新大小 / 新分区大小 / inode_size(-I) / 卷标
+	ovnVal: null,
+	partVal: '',
+	inodeVal: '4096',
+	labelVal: 'g68data',
 	lastRunning: false,
 	lastOp: '',
 	// v0.6.8：写镜像完 → 自动扩容「排队/进行中」标记。为 true 时**绝不**渲染
@@ -107,6 +112,10 @@ return view.extend({
 		this.lastOp = '';
 		this.growPending = false;
 		this.growDone = false;
+		this.ovnVal = null;
+		this.partVal = '';
+		this.inodeVal = '4096';
+		this.labelVal = 'g68data';
 		this.statusBox = E('div', {});
 		// 诊断区：把"哪一步慢/卡/失败"直接写在页面上（不用开着 F12 才看得到）
 		this.diagBox = E('div', {
@@ -415,14 +424,14 @@ return view.extend({
 
 		if (!dev) {
 			box.appendChild(E('p', { 'style': 'opacity:.85; font-size:.92em' },
-				'↑ 选一块磁盘：这里会自动显示盘尾还有多少未分配空间，可以一键并进最后一个分区，' +
-				'或者先划一个 Docker 分区。'));
+				'↑ 选一块磁盘：这里会显示分区表 + 剩余未分配空间；可指定 OVN（rootfs_data）分区大小、' +
+				'新建/删除分区（新建默认格式化 ext4，Docker 推荐 -I 4096）。'));
 			Object.keys(this.spaceMap).forEach(function(k) {
 				var sd = self.spaceMap[k];
 				if (sd && sd.status === 'ok' && sd.free_mb >= 1024) {
 					box.appendChild(E('p', { 'style': 'font-size:.92em' }, [
 						E('strong', {}, '⚠ /dev/' + k + ' 盘尾还有 ' + (sd.free_mb / 1024).toFixed(1) + ' GiB 未分配'),
-						' —— 选上它就能一键扩容（或先划 Docker 分区）'
+						' —— 选上它就能调整 OVN 大小，或新建/删除分区'
 					]));
 				}
 			});
@@ -430,40 +439,109 @@ return view.extend({
 		}
 		var d = this.spaceMap[dev];
 		if (!d) {
-			box.appendChild(E('p', { 'style': 'opacity:.85' }, '正在检测 /dev/' + dev + ' 的未分配空间…'));
+			box.appendChild(E('p', { 'style': 'opacity:.85' }, '正在检测 /dev/' + dev + ' 的分区表与未分配空间…'));
 			return;
 		}
 		var freeGiB = (d.free_mb / 1024).toFixed(1);
-		if (!d.free_sectors || d.free_mb < 1) {
-			box.appendChild(E('p', { 'style': 'opacity:.85' },
-				'/dev/' + dev + '（' + d.table + '）：盘尾没有未分配空间（最后分区 /dev/' + d.last_part + '）。'));
-			return;
-		}
 
 		box.appendChild(E('p', {}, [
-			E('strong', {}, '未分配空间：'),
-			'/dev/' + dev + ' 盘尾还有 ' + E('strong', {}, freeGiB + ' GiB'),
-			' 没分区（最后分区 ', E('code', {}, '/dev/' + d.last_part),
-			' 是 ' + (d.last_fs || '未知') + ' / ' + d.last_size_mb + ' MiB）'
+			E('strong', {}, '/dev/' + dev + '（' + d.table + '）'),
+			' 总 ' + d.total_mb + ' MiB；剩余未分配 ', E('strong', {}, freeGiB + ' GiB'),
+			'（' + d.free_mb + ' MiB）'
 		]));
 
+		// ---- 分区列表 + 删除（在用 / 挂载的分区不给删） ----
+		var parts = d.parts || [];
+		if (parts.length) {
+			parts.forEach(function(p) {
+				var row = [
+					E('code', {}, '/dev/' + p.part), ' ' + p.size_mb + ' MiB  ' + (p.fs || '未知')
+				];
+				if (p.in_use) {
+					row.push(E('span', { 'style': 'opacity:.85' }, '  （在用：' + p.in_use + '，不能删）'));
+				} else {
+					row.push(' ');
+					row.push(E('button', {
+						'class': 'cbi-button cbi-button-negative',
+						'click': ui.createHandlerFn(self, function() { return self.handlePartDel(dev, p.num, p.part); })
+					}, '删除'));
+				}
+				box.appendChild(E('p', { 'style': 'margin:.15em 0' }, row));
+			});
+		} else {
+			box.appendChild(E('p', { 'style': 'opacity:.85' }, '（没有分区 / 没有分区表）'));
+		}
+
+		// ---- OVN（最后分区）指定大小扩容（只扩不缩；不再自动扩到最大） ----
+		box.appendChild(E('p', { 'style': 'margin:.6em 0 .1em 0' }, [
+			E('strong', {}, 'OVN / 最后分区 '),
+			E('code', {}, '/dev/' + d.last_part),
+			'：' + d.last_size_mb + ' MiB（' + (d.last_fs || '未知') + '）' +
+			(d.last_max_mb ? '，最大可到 ' + d.last_max_mb + ' MiB' : '')
+		]));
 		if (!d.growable) {
-			var why = d.last_in_use ? ('目标分区正在使用：' + d.last_in_use + ' —— 先 unmount 再扩')
-				: '（最后一个分区不是 ext2/3/4，或盘尾空余太小 —— 一键扩容只支持 ext2/3/4）';
+			var why = d.last_in_use ? ('目标分区正在使用：' + d.last_in_use + ' —— 先 unmount 再调整')
+				: '（最后分区不是 ext2/3/4，或没有空余空间 —— 调整只支持 ext2/3/4 且有未分配空间）';
 			box.appendChild(E('p', { 'style': 'opacity:.85' }, why));
-			return;
+		} else {
+			var ovnIn = E('input', {
+				'type': 'number', 'class': 'cbi-input-text', 'style': 'width:8em',
+				'min': d.last_size_mb + 1, 'max': d.last_max_mb || 0,
+				'placeholder': String(d.last_max_mb || ''),
+				'value': (this.ovnVal != null ? String(this.ovnVal) : ''),
+				'input': function(ev) { self.ovnVal = ev && ev.target ? ev.target.value : self.ovnVal; }
+			});
+			box.appendChild(E('p', {}, [
+				'指定新大小（MiB）：', ovnIn, ' ',
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': ui.createHandlerFn(this, function() { return self.handleGrow(); })
+				}, '调整 /dev/' + d.last_part + ' 大小')
+			]));
+			box.appendChild(E('div', { 'style': 'opacity:.8; font-size:.9em' },
+				'只能扩不能缩（当前 ' + d.last_size_mb + ' MiB，最大 ' + (d.last_max_mb || d.last_size_mb) + ' MiB）；' +
+				'sfdisk -N → e2fsck -f -p → resize2fs，数据保留，别断电；扩容期间不要重启。'));
 		}
 
-		box.appendChild(E('p', {}, [
-			E('button', {
-				'class': 'cbi-button cbi-button-action important',
-				'click': ui.createHandlerFn(this, function() { return self.handleGrow(); })
-			}, '把 ' + freeGiB + ' GiB 全部并入 /dev/' + d.last_part)
+		// ---- 在剩余空间新建分区 + 默认格式化 ext4（-I inode_size，Docker 推荐 4096） ----
+		box.appendChild(E('div', { 'style': 'margin-top:.8em; padding-top:.4em; border-top:1px solid #ddd' }, [
+			E('p', { 'style': 'margin:.2em 0' }, [
+				E('strong', {}, '剩余空间新建分区'),
+				'（默认立即格式化为 ext4；新建前不会动已有分区）'
+			])
 		]));
-		box.appendChild(E('div', { 'style': 'opacity:.8; font-size:.9em' },
-			'扩容 = 改分区表（sfdisk）→ e2fsck -p + resize2fs，ext4 就地扩、数据保留，别断电。'
-			+ '目标分区必须先 unmount（脚本会检查，在用就拒绝，不会去卸别人的分区）。'
-			+ '要单独的 Docker 分区请在系统里用磁盘管理自己划 —— 这里只负责把最后一个分区扩到最大。'));
+		if (d.free_mb >= 8) {
+			var szIn = E('input', {
+				'type': 'number', 'class': 'cbi-input-text', 'style': 'width:7em',
+				'min': 8, 'max': d.free_mb, 'placeholder': '大小 MiB',
+				'value': String(this.partVal || ''),
+				'input': function(ev) { self.partVal = ev && ev.target ? ev.target.value : self.partVal; }
+			});
+			var inodeIn = E('input', {
+				'type': 'number', 'class': 'cbi-input-text', 'style': 'width:5em',
+				'min': 128, 'max': 4096, 'value': String(this.inodeVal || '4096'),
+				'input': function(ev) { self.inodeVal = ev && ev.target ? ev.target.value : self.inodeVal; }
+			});
+			var labelIn = E('input', {
+				'type': 'text', 'class': 'cbi-input-text', 'style': 'width:8em',
+				'value': String(this.labelVal || 'g68data'),
+				'input': function(ev) { self.labelVal = ev && ev.target ? ev.target.value : self.labelVal; }
+			});
+			box.appendChild(E('p', {}, [
+				'大小（MiB）：', szIn,
+				'  inode_size（-I）：', inodeIn,
+				'  卷标：', labelIn, ' ',
+				E('button', {
+					'class': 'cbi-button cbi-button-action important',
+					'click': ui.createHandlerFn(this, function() { return self.handlePartAdd(); })
+				}, '新建分区并格式化 ext4')
+			]));
+			box.appendChild(E('div', { 'style': 'opacity:.8; font-size:.9em' },
+				'新建 → sfdisk --append（1 MiB 对齐）→ 回读校验 → mke2fs -t ext4 -I <inode> -L <label> -F（立即格式化，新分区数据不可恢复）。' +
+				'Docker/overlay 推荐 -I 4096（默认 4096）；MBR 分区表最多 4 个主分区，GPT 无此限制。'));
+		} else {
+			box.appendChild(E('p', { 'style': 'opacity:.85' }, '没有足够的未分配空间（< 8 MiB），无法新建分区。'));
+		}
 	},
 
 	handleGrow: function() {
@@ -471,15 +549,24 @@ return view.extend({
 		if (!dev) return Promise.resolve();
 		var d = this.spaceMap[dev] || {};
 		if (!d.growable) {
-			ui.addNotification(null, E('p', {}, '这块盘现在不能扩容（最后分区不是 ext2/3/4 / 没有空余 / 分区在用）'), 'warning');
+			ui.addNotification(null, E('p', {}, '这块盘现在不能调整大小（最后分区不是 ext2/3/4 / 没有空余 / 分区在用）'), 'warning');
 			return Promise.resolve();
 		}
-		return ui.showModal('分区扩容 /dev/' + dev, [
-			E('p', {}, '把 /dev/' + d.last_part + ' 从 ' + d.last_size_mb + ' MiB 扩到最大（吃掉 '
-				+ (d.free_mb / 1024).toFixed(1) + ' GiB）'),
+		var mb = parseInt(this.ovnVal != null ? this.ovnVal : '', 10);
+		if (!mb || mb <= d.last_size_mb) {
+			ui.addNotification(null, E('p', {}, '请填一个大于当前 ' + d.last_size_mb + ' MiB 的新大小'), 'warning');
+			return Promise.resolve();
+		}
+		if (d.last_max_mb && mb > d.last_max_mb) {
+			ui.addNotification(null, E('p', {}, '超过最大可扩 ' + d.last_max_mb + ' MiB（盘尾空间不够）'), 'warning');
+			return Promise.resolve();
+		}
+		return ui.showModal('调整 OVN 分区 /dev/' + d.last_part, [
+			E('p', {}, '把 /dev/' + d.last_part + ' 从 ' + d.last_size_mb + ' MiB 扩到 ' + mb + ' MiB' +
+				'（剩下约 ' + (d.free_mb / 1024 - (mb - d.last_size_mb) / 1024).toFixed(1) + ' GiB 继续保留为未分配空间）'),
 			E('ul', {}, [
-				E('li', {}, '改分区表（sfdisk -N ' + d.last_num + '）→ e2fsck -p → resize2fs'),
-				E('li', {}, 'ext4 扩容就地做、数据保留；', E('strong', {}, '过程中不要断电')),
+				E('li', {}, '改分区表（sfdisk -N ' + d.last_num + '）→ e2fsck -f -p → resize2fs'),
+				E('li', {}, 'ext4 扩容就地做、数据保留；只能扩不能缩；', E('strong', {}, '过程中不要断电、不要重启')),
 				E('li', {}, '分区在用会被拒绝（脚本不会去卸载别人的分区）')
 			]),
 			E('div', { 'class': 'right' }, [
@@ -487,24 +574,108 @@ return view.extend({
 				' ',
 				E('button', { 'class': 'btn cbi-button-negative', 'click': ui.createHandlerFn(self, function() {
 					ui.hideModal();
-					return self.startGrow(dev);
-				}) }, '确认扩容')
+					return self.startGrow(dev, mb);
+				}) }, '确认调整大小')
 			])
 		]);
 	},
 
-	startGrow: function(dev) {
+	startGrow: function(dev, mb) {
 		var self = this;
 		this.lastOp = 'grow';
 		this.growPending = true;
 		this.growDone = false;
-		ui.addNotification(null, E('p', {}, '已开始扩容 /dev/' + dev + ' —— 请勿重启、不要断电（e2fsck + resize2fs 需要时间），进度看下面'), 'info');
+		ui.addNotification(null, E('p', {}, '已开始把 /dev/' + dev + ' 扩到 ' + mb + ' MiB —— 请勿重启、不要断电（e2fsck + resize2fs 需要时间），进度看下面'), 'info');
 		this.renderStatus();
-		return execT([ 'grow', dev, '--bg' ], 15000).then(function() {
+		return execT([ 'grow', dev, String(mb), '--bg' ], 15000).then(function() {
 			return self.pollStatus();
 		}).catch(function(e) {
 			ui.addNotification(null, E('p', {}, '启动扩容失败: ' + errText(e)), 'error');
 			self.setDiag('启动扩容失败：' + errText(e));
+		});
+	},
+
+	handlePartAdd: function() {
+		var self = this, dev = this.sel;
+		if (!dev) return Promise.resolve();
+		var d = this.spaceMap[dev] || {};
+		var size = parseInt(this.partVal, 10);
+		var inode = parseInt(this.inodeVal || '4096', 10);
+		var label = String(this.labelVal || 'g68data').replace(/[^A-Za-z0-9_.-]/g, '');
+		if (!size || size < 8) {
+			ui.addNotification(null, E('p', {}, '请填写新分区大小（MiB，至少 8）'), 'warning');
+			return Promise.resolve();
+		}
+		if (size > d.free_mb) {
+			ui.addNotification(null, E('p', {}, '空间不足：要 ' + size + ' MiB，剩余只有 ' + d.free_mb + ' MiB'), 'warning');
+			return Promise.resolve();
+		}
+		if (!inode || inode < 128 || inode > 4096) {
+			ui.addNotification(null, E('p', {}, 'inode_size（-I）填 128~4096；Docker 推荐 4096'), 'warning');
+			return Promise.resolve();
+		}
+		if (!label) label = 'g68data';
+		return ui.showModal('新建分区并格式化 ext4', [
+			E('p', {}, '在 /dev/' + dev + ' 盘尾未分配空间新建 ' + size + ' MiB 分区，并立即用 mke2fs 格式化为 ext4' +
+				'（卷标 ' + label + '，inode_size -I ' + inode + '）。'),
+			E('ul', {}, [
+				E('li', {}, 'sfdisk --append（1 MiB 对齐）→ 回读 sysfs 校验 → mke2fs -t ext4 -I ' + inode + ' -L ' + label + ' -F'),
+				E('li', {}, E('strong', {}, '新分区会被立即格式化，里面的数据不可恢复')),
+				E('li', {}, 'Docker/overlay 推荐 -I 4096（默认就是 4096）'),
+				E('li', {}, '只动剩余未分配空间，不影响已有分区；MBR 最多 4 个主分区')
+			]),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, '返回（不做任何改动）'),
+				' ',
+				E('button', { 'class': 'btn cbi-button-negative', 'click': ui.createHandlerFn(self, function() {
+					ui.hideModal();
+					return self.startPartAdd(dev, size, inode, label);
+				}) }, '确认新建并格式化')
+			])
+		]);
+	},
+
+	startPartAdd: function(dev, size, inode, label) {
+		var self = this;
+		this.lastOp = 'partadd';
+		ui.addNotification(null, E('p', {}, '已开始新建分区：' + size + ' MiB ext4（-I ' + inode + '，卷标 ' + label + '）'), 'info');
+		return execT([ 'partadd', dev, String(size), '--inode', String(inode), '--label', String(label), '--bg' ], 15000).then(function() {
+			return self.pollStatus();
+		}).catch(function(e) {
+			ui.addNotification(null, E('p', {}, '启动新建分区失败: ' + errText(e)), 'error');
+			self.setDiag('启动新建分区失败：' + errText(e));
+		});
+	},
+
+	handlePartDel: function(dev, num, part) {
+		var self = this;
+		return ui.showModal('删除分区 /dev/' + part, [
+			E('p', {}, '确认删除 /dev/' + part + '？该分区上的数据会丢失，空间回收为未分配。'),
+			E('ul', {}, [
+				E('li', {}, 'sfdisk --force --delete ' + dev + ' ' + num),
+				E('li', {}, '分区在用（挂载/swap）会被拒绝，脚本不会去卸载'),
+				E('li', {}, E('strong', {}, '删除不可恢复（除非重新新建）'))
+			]),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, '返回（不做任何改动）'),
+				' ',
+				E('button', { 'class': 'btn cbi-button-negative', 'click': ui.createHandlerFn(self, function() {
+					ui.hideModal();
+					return self.startPartDel(dev, num);
+				}) }, '确认删除分区')
+			])
+		]);
+	},
+
+	startPartDel: function(dev, num) {
+		var self = this;
+		this.lastOp = 'partdel';
+		ui.addNotification(null, E('p', {}, '已开始删除分区 /dev/' + dev + ' 的第 ' + num + ' 个分区'), 'info');
+		return execT([ 'partdel', dev, String(num), '--bg' ], 15000).then(function() {
+			return self.pollStatus();
+		}).catch(function(e) {
+			ui.addNotification(null, E('p', {}, '启动删除分区失败: ' + errText(e)), 'error');
+			self.setDiag('启动删除分区失败：' + errText(e));
 		});
 	},
 
@@ -582,53 +753,45 @@ return view.extend({
 			//   写镜像成功 → **自动**把最后一个分区扩到最大（用户要求：默认就扩开）
 			//   扩容成功/失败 / 其它失败 → 给明确提示
 			if (wasRunning && !st.running) {
-				var op = self.lastOp;
+				var op = st.op || self.lastOp;
 				if (st.exit === '0' && self.sel) {
-					// v0.6.8：写镜像成功 → **先**挂上「扩容排队」标记再异步探空余；
-					//   探测的这几十~几百毫秒里也绝不能渲染出「重启进入新系统」按钮
-					//   （真机反馈：扩容还没开始就差点点了重启）。
-					if (op === 'image') {
-						self.growPending = true;
-						self.growDone = false;
-						self.renderStatus();
-					}
+					// v0.6.9：不再自动把最后分区扩到最大！只刷新空间/分区表并提示用户自己指定大小或新建分区。
+					self.growPending = false;
 					self.detectSpace(self.sel).then(function(d) {
-						if (op === 'image' && d && d.growable) {
+						if (op === 'image' && d) {
 							ui.addNotification(null, E('p', {},
-								'镜像写完，正在自动把 /dev/' + d.last_part + ' 扩到最大（+' +
-								(d.free_mb / 1024).toFixed(1) + ' GiB）—— e2fsck + resize2fs 需要时间' +
-								'（几百 GiB 可能几分钟）：请勿重启、不要断电；完成后这里会出现' +
-								'「重启进入新系统（扩容已完成）」'), 'info');
-							return self.startGrow(self.sel);
-						}
-						if (op === 'image') {
-							self.growPending = false;
-							self.renderStatus();
-						}
-						if (op === 'grow' && d) {
-							self.growPending = false;
+								'镜像写完：/dev/' + self.sel + ' 还剩 ' + (d.free_mb / 1024).toFixed(1) +
+								' GiB 未分配 —— 可在下面指定 OVN 分区大小，或在剩余空间新建/删除分区' +
+								'（新建默认格式化 ext4，Docker 推荐 -I 4096）；系统不会自动扩容/重启。'), 'info');
+						} else if (op === 'grow' && d) {
 							self.growDone = true;
 							ui.addNotification(null, E('p', {},
-								'分区扩容完成：/dev/' + d.last_part + ' 现在 ' + d.last_size_mb + ' MiB，' +
+								'分区调整完成：/dev/' + d.last_part + ' 现在 ' + d.last_size_mb + ' MiB，' +
 								'盘尾还剩 ' + (d.free_mb / 1024).toFixed(1) + ' GiB —— 现在可以安全重启了'), 'info');
 							self.renderStatus();
-						} else if (d && d.growable) {
+						} else if (op === 'partadd' && d) {
 							ui.addNotification(null, E('p', {},
-								'检测到 /dev/' + self.sel + ' 还有 ' + (d.free_mb / 1024).toFixed(1) +
-								' GiB 未分配 —— 点上面的「全部并入 /dev/' + d.last_part + '」扩容'), 'info');
-						} else if (d && d.last_in_use) {
+								'新分区已新建并格式化 ext4（-I ' + (self.inodeVal || '4096') + '）—— 剩余 ' +
+								(d.free_mb / 1024).toFixed(1) + ' GiB 未分配'), 'info');
+						} else if (op === 'partdel' && d) {
 							ui.addNotification(null, E('p', {},
-								'/dev/' + d.last_part + ' 正在使用（' + d.last_in_use + '），扩容被跳过'), 'warning');
+								'分区已删除，空间已回收 —— 现在剩余 ' + (d.free_mb / 1024).toFixed(1) + ' GiB 未分配'), 'info');
 						}
 					});
 				} else if (st.exit && st.exit !== '0' && st.exit !== '-') {
 					self.growPending = false;
 					self.growDone = false;
 					self.renderStatus();
-					if (self.lastOp === 'grow' || st.op === 'grow') {
+					if (op === 'grow') {
 						ui.addNotification(null, E('p', {},
-							'扩容没有完成（退出码 ' + st.exit + '）—— 不会强行重启；看下面日志，' +
-							'重启后可在页面重新点「把 N GiB 全部并入 /dev/…」再试'), 'warning');
+							'分区调整没有完成（退出码 ' + st.exit + '）—— 不会强行重启；看下面日志，' +
+							'可在下面重新指定大小再试'), 'warning');
+					} else if (op === 'partadd') {
+						ui.addNotification(null, E('p', {},
+							'新建分区没有完成（退出码 ' + st.exit + '）—— 看下面日志（分区可能已建好但没格式化）'), 'warning');
+					} else if (op === 'partdel') {
+						ui.addNotification(null, E('p', {},
+							'删除分区没有完成（退出码 ' + st.exit + '）—— 看下面日志'), 'warning');
 					} else {
 						self.setDiag('上一次操作失败（退出码 ' + st.exit + '）—— 看下面的日志尾部');
 					}

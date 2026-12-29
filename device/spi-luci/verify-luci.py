@@ -540,8 +540,9 @@ def check_v067(entries):
         return ["rootfs 里缺 g68-install / install.js"]
 
     if "usr/sbin/resize2fs" not in entries:
-        problems.append("rootfs 里没有 /usr/sbin/resize2fs —— luci-rootfs.py 的 SEEDS 要加 \"resize2fs\""
-                        "（e2fsprogs 包里没有它；缺了「一键扩容」必失败）")
+        problems.append("rootfs 里没有 /usr/sbin/resize2fs —— luci-rootfs.py 的 SEEDS 要加 \"resize2fs\"")
+    if "usr/sbin/mke2fs" not in entries:
+        problems.append("rootfs 里没有 /usr/sbin/mke2fs —— 新建分区默认格式化 ext4 要用它（e2fsprogs 包）")
     for anchor, why in (
         ("space_json", "g68-install 缺 space 命令（页面靠它检测未分配空间）"),
         ("run_grow", "g68-install 缺 grow 命令（扩到最大 / 新建 Docker 分区）"),
@@ -554,17 +555,28 @@ def check_v067(entries):
         ("resize2fs", "grow 没有调 resize2fs（分区变大但文件系统没跟上）"),
         ("请勿重启", "grow 日志缺「请勿重启、不要断电」提示（扩容要跑几分钟）"),
         ("OPF", "g68-install 没记录当前动作（/tmp/g68-install.op）→ 页面刷新后认不出扩容在进行"),
+        ("run_partadd", "g68-install 缺 partadd（新建分区 + 默认格式化）"),
+        ("run_partdel", "g68-install 缺 partdel（删除分区）"),
+        ("sfdisk --force --append", "partadd 没有用 sfdisk --append 新建分区"),
+        ("sfdisk --force --delete", "partdel 没有用 sfdisk --force --delete 删除分区"),
+        ("mke2fs -t ext4 -I", "partadd 没有用 mke2fs -t ext4 -I（Docker 推荐 -I 4096）格式化"),
+        ("--inode", "partadd 不支持 --inode（mke2fs -I inode_size）"),
     ):
         if anchor not in sh:
             problems.append(f"g68-install 缺锚点 {anchor!r}：{why}")
     for anchor, why in (
         ("spaceBox", "安装页没有「未分配空间」那一块"),
         ("detectSpace", "页面没有自动检测未分配空间（space）"),
-        ("handleGrow", "页面没有扩容入口（把最后一个分区扩到最大）"),
+        ("handleGrow", "页面没有调整最后分区大小的入口（grow 指定大小）"),
         ("'grow'", "页面没有调用 g68-install grow"),
         ("growPending", "页面没有「扩容排队/进行中」标记（扩容期间会误显示重启按钮）"),
         ("请勿重启", "扩容进行中没有醒目的「请勿重启、不要断电」提示"),
         ("扩容已完成", "扩容完成后重启按钮没写明「扩容已完成」"),
+        ("handlePartAdd", "页面没有「新建分区并格式化 ext4」入口"),
+        ("handlePartDel", "页面没有「删除分区」入口"),
+        ("inode_size", "新建分区表单缺 inode_size(-I) 输入（Docker 推荐 4096）"),
+        ("partadd", "页面没有调用 g68-install partadd"),
+        ("partdel", "页面没有调用 g68-install partdel"),
     ):
         if anchor not in js:
             problems.append(f"install.js 缺锚点 {anchor!r}：{why}")

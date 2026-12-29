@@ -4,9 +4,10 @@
 > 本仓库维护 **SPI 应急系统（OpenWrt + LuCI，Release 标签 `spi-luci-v*`）与 SPI 引导镜像**（独立构建、独立发布）。核心能力：**冷启时 SPL 直接从 SPI NOR 的 FIT (`0x60000`) 加载 U-Boot proper，不再经 eMMC（`Trying to boot from MMC1`）**。这让**无 eMMC 的 SPI + NVMe 机器**也能自行开机，并按 `usb → mmc0 → nvme → dhcp` 轮询引导 U 盘 / eMMC / NVMe 上的系统（含飞牛 fnOS）。**该能力已于 2026-12-21 在本板真机 TTL 验证通过**（见 [真机验证状态](#真机验证状态)）。
 
 > [!IMPORTANT]
-> **当前版本：SPI 应急系统 v0.6.8（2026-12-29）** —— v0.6.7 真机已验：写 `SPI-full-luci-…-32MiB.img`（解压后 32 MiB）到 SPI NOR `0x0` → 成功；冷启扫不到外部可引导盘 → 落到 SPI 应急系统 → 成功；LuCI 登录（`root` / 空口令）；**NVMe 整盘刷写 + 自动扩容真机通过**（nvme0n1p3 2048 → 243110 MiB，3 分 18 秒）；v0.6.8 在此基础上加「扩容中请勿重启」醒目提示 + 不显示/拒绝重启按钮（**不会自动重启**）。
+> **当前版本：SPI 应急系统 v0.6.9（2026-12-29）** —— v0.6.7 真机已验：写 `SPI-full-luci-…-32MiB.img`（解压后 32 MiB）到 SPI NOR `0x0` → 成功；冷启扫不到外部可引导盘 → 落到 SPI 应急系统 → 成功；LuCI 登录（`root` / 空口令）；**NVMe 整盘刷写 + 扩容真机通过**。
+> **v0.6.9 起不再自动把最后分区扩到最大**：写镜像完只显示剩余空间，由你**指定 OVN（rootfs_data）大小**，并可在网页**手动新建/删除分区**（新建默认立即格式化 ext4，支持 `mke2fs -I`，Docker/overlay 推荐 `-I 4096`）；扩容/分区操作期间提示「请勿重启、不要断电」，系统不会自动重启。
 > 使用说明见 [`device/spi-luci/README.md`](device/spi-luci/README.md#完整使用说明上电--进后台--刷固件)。
-> 产物与 sha256 以 Releases 页为准：`spi-luci-v0.6.8`（[releases](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest)）。
+> 产物与 sha256 以 Releases 页为准：`spi-luci-v0.6.9`（[releases](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest)）。
 > 旧版 v0.6.7 真机 NVMe 扩容日志见[下方](#nvme-真机刷机--自动扩容日志v067-实测参考)。
 >
 > 入口 → [SPI 应急系统（OpenWrt + LuCI）](#spi-应急系统openwrt--luci)。
@@ -53,17 +54,19 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 | 5 个物理网口（RTL8367S 交换芯片）→ 任意插一个都能自动拿 IP | ✅ **真机通过**（2026-12-27 逐口实测） |
 | LuCI「系统安装」→ **写入现成镜像**：http 拉 `.img.gz` 写 U 盘 `/dev/sda` | ✅ **真机通过（15 GiB U 盘，100%）** |
 | 写完重启 → **从该 U 盘启动进去** | ✅ **真机通过** |
-| **NVMe 整盘刷写**（`/dev/nvme0n1`）+ 写完后**自动扩容**最后一个分区（v0.6.7） | ✅ **真机通过（2026-12-29：nvme0n1p3 2048 → 243110 MiB，3 分 18 秒）** |
-| 扩容期间提示「请勿重启、不要断电」+ **不强行/误点重启**（v0.6.8） | ✅ 代码 + 72 项 JS 回归 + CI loop 真跑通过，待真机点一次 |
+| **NVMe 整盘刷写**（`/dev/nvme0n1`） | ✅ **真机通过（2026-12-29）** |
+| **指定 OVN（rootfs_data）分区大小**（`grow <盘> <MiB>`，不再自动扩到最大） | ✅ 代码 + 72 项 CLI 回归 + CI loop 真跑通过，待真机点一次 |
+| **网页新建/删除分区**（`partadd` 默认格式化 ext4 + `-I 4096`；`partdel` 回收空间） | ✅ 代码 + 85 项 JS 回归 + CI loop 真跑通过，待真机点一次 |
+| 扩容/分区操作期间提示「请勿重启、不要断电」+ 不显示/拒绝重启（v0.6.8） | ✅ **真机已验 v0.6.7 日志**，v0.6.8/0.6.9 待真机点一次 |
 | 「写入现成镜像」的来源选 **U 盘里的本地文件**（`/mnt/media0/xxx.img.gz`） | ⚠ 后端已扫到；写盘本身待真机复测 |
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 脚本测试通过，真机未点过 |
 
-**产物**（Release [`spi-luci-v0.6.8`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6.8)）
+**产物**（Release [`spi-luci-v0.6.9`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6.9)）
 
 | 文件 | 用途 |
 | --- | --- |
-| `sys-luci-v0.6.8-g68.itb` | 只换应急系统：`usb reset ; fatload usb 0:1 0x00c00800 sys-luci-v0.6.8-g68.itb ; bootm 0x00c00800` |
-| `SPI-full-luci-v0.6.8-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），SPINOR 写 `0x0` |
+| `sys-luci-v0.6.9-g68.itb` | 只换应急系统：`usb reset ; fatload usb 0:1 0x00c00800 sys-luci-v0.6.9-g68.itb ; bootm 0x00c00800` |
+| `SPI-full-luci-v0.6.9-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），SPINOR 写 `0x0` |
 
 **起来之后（上电 → 进后台 → 刷固件，完整版见 [`device/spi-luci/README.md`](device/spi-luci/README.md)）**
 
@@ -74,12 +77,13 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 3. **登录**：账号 `root`，**密码栏留空**直接进（命令行备用口 `:8081`，串口 `UART2 1500000 8-N-1`）。
 4. **刷固件**：侧栏「系统安装」→ 选目标盘 → 填镜像地址（`http://…` 或下拉选本地镜像）→ 「把镜像写到选中磁盘…」→ 确认 →
    等进度跑完（真正写盘那一段会停在 100% 不动，正常 1~5 分钟，**别断电**）→
-   **v0.6.7：写完会自动把最后一个分区扩到最大**（页面提示「正在自动把 /dev/nvme0n1p3 扩到最大」，
-   也可以手动点「全部并入」；分区在用会被拒绝，不会替你卸载）→ 再点「重启进入新系统」。
-   ⚠ **扩容需要时间**（243 GiB 实测 3 分 18 秒）：v0.6.8 起扩容期间页面顶部黄条大字
-   「⏳ 正在扩容文件系统（e2fsck + resize2fs）——请勿重启、不要断电」，**不显示重启按钮**；
-   扩容完成后按钮才变成「重启进入新系统（扩容已完成）」。系统**不会自动重启**。
-   要单独的 Docker 分区，进新系统后自己在磁盘管理里划。
+   **v0.6.9：写完不再自动扩到最大** → 页面显示剩余未分配空间与分区表 →
+   - **指定 OVN 大小**：在「OVN / 最后分区」区块填新大小（MiB，最大 `last_max_mb`）→「调整 … 大小」→ 确认
+   （`sfdisk -N` → `e2fsck -f -p` → `resize2fs`，只扩不缩，数据保留，别断电/别重启）。
+   剩余空间可继续用**新建分区**（大小 + `inode_size -I` 默认 **4096**（Docker/overlay 推荐）+ 卷标）→
+   **立即格式化 ext4**；也可以点分区行「删除」回收空间（在用分区不给删）。
+   系统**不会自动扩容、不会自动重启**；操作完成后才出现「重启进入新系统」按钮。
+   要 Docker 专用分区就 `-I 4096` 新建一个；要留空间以后自己划就只把 OVN 调到够用大小。
 5. 端口表 + 改端口要动哪些文件：[`device/PORTS.md`](device/PORTS.md)
 
 > [!IMPORTANT] 烧录时有一段会像卡住
@@ -89,7 +93,20 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 > 跑完会变成「上次执行：完成」+ 「重启进入新系统」按钮。想确认还活着：串口跑
 > `g68-install status` / `ps | grep dd` / `g68-install log 20`。
 > 字节级真进度条仍待办（板子 busybox `dd` 没有 `status=progress`，得靠采样 `/sys/block/*/stat`）。
-> v0.6.8 起页面会明确提示「正在扩容 / 请勿重启」并隐藏重启按钮，不会在你不知道的时候重启。
+> v0.6.9 起写完后**不自动扩容/不自动重启**；扩容/新建分区期间页面会提示「请勿重启、不要断电」并隐藏重启按钮。
+
+**分区管理 CLI（v0.6.9）**
+
+```sh
+g68-install space nvme0n1                        # 只读：容量/剩余/分区表/last_max_mb/每分区 in_use
+g68-install grow  nvme0n1 20480                  # 把最后分区（OVN）扩到 20480 MiB（必须给大小；只扩不缩）
+g68-install partadd nvme0n1 10240 --inode 4096 --label docker   # 剩余空间新建并默认 mkfs.ext4（-I 4096）
+g68-install partdel nvme0n1 4                    # 删除未挂载分区（空间回收为未分配）
+# 以上加 --bg 则后台跑、用 g68-install status / log 看进度
+```
+
+> 分区表改动要求目标盘没有分区在用（脚本会检查并拒绝对在用分区操作，不会替你 umount）；
+> `mke2fs -I 4096` 是 inode_size，Docker/overlay 场景推荐；新建/调整后**不会自动重启**。
 
 ### NVMe 真机刷机 + 自动扩容日志（v0.6.7 实测参考）
 

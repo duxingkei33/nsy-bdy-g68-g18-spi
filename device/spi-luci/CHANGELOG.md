@@ -1,5 +1,45 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-29 · v0.6.9：取消「自动扩到最大」→ 指定大小调整 OVN + 网页新建/删除分区（默认格式化 ext4，支持 -I 4096）
+
+真机反馈（v0.6.8 后续）：**强制把最后分区（OVN/rootfs_data）扩到最大有问题**，需求改为：
+1. 不自动扩到最大 —— 让用户**指定空间大小**（OVN 主要给 WRT 插件安装用，够用就行）；
+2. 剩余空间要显示出来，并能在网页上**手动新建/删除分区**；
+3. 新建分区**默认立即格式化**；支持 `mke2fs -I`（inode_size），**Docker/overlay 推荐 4096**。
+
+- **后端 `g68-install`**：
+  - `grow <盘> <新大小MiB> [--bg]`：**必须显式给大小**（不带大小直接报错，不再自动扩到盘尾）；
+    只扩不缩；超过 `last_max_mb` 拒绝；流程不变（`sfdisk -N` 显式 start/size → 回读 sysfs 校验 →
+    `e2fsck -f -p` → `resize2fs`），大小相同则 noop。
+  - `partadd <盘> <大小MiB> [--inode N] [--label NAME] [--bg]`：在盘尾未分配空间**新建分区并默认格式化 ext4**：
+    `sfdisk --force --append`（起点按 1 MiB 对齐，MBR 主分区最多 4 个）→ 回读 sysfs 校验 →
+    `mke2fs -t ext4 -I <inode> -L <label> -F`；`--inode` 默认 **4096**（Docker 推荐）。
+  - `partdel <盘> <分区号> [--bg]`：`sfdisk --force --delete` 删除分区，空间回收为未分配；
+    分区在用（挂载/swap）拒绝，不主动 umount；删完回读 sysfs 确认分区消失。
+  - `space <盘>` JSON 增加 `last_max_mb`（最后分区最大可扩到多少 MiB）和每个分区的 `in_use`。
+  - `spawn_bg` 记录的 `op` 覆盖 `grow/partadd/partdel`；日志加「新建/格式化/删除」明确提示。
+- **前端 `install.js`**：
+  - 写镜像成功后**不再自动 grow**：只重新探测空间并提示
+    「还剩 X GiB 未分配 —— 可在下面指定 OVN 分区大小，或在剩余空间新建/删除分区（新建默认格式化 ext4，Docker 推荐 -I 4096）；系统不会自动扩容/重启」。
+  - 页面显示：总容量 / 剩余未分配、分区表（每行 `/dev/xxx`、大小、文件系统、在用状态）；
+    在用分区标「不能删」，未用分区有「删除」按钮（确认弹窗）。
+  - OVN（最后分区）区块：显示当前大小 + 最大可扩 `last_max_mb`；输入框填新大小（MiB）→ 确认弹窗
+    → `grow <盘> <mb> --bg`；只扩不缩、在用/非 ext 时不给按钮并写明原因。
+  - 新建分区区块：大小（MiB）+ **inode_size（-I，默认 4096）** + 卷标 → 确认弹窗（写明会立即格式化、不可恢复）
+    → `partadd <盘> <mb> --inode 4096 --label <label> --bg`；空间不足 / inode 越界直接拒绝。
+  - 删除分区：确认弹窗 → `partdel <盘> <num> --bg`。
+  - 保留 v0.6.8 的扩容保护：grow 进行中黄条「请勿重启、不要断电」+ 隐藏/拒绝重启按钮。
+- **测试**：
+  - `test-g68-grow.sh` 43 → **72** 项（grow 必须带大小/只扩不缩/超上限；partadd 1MiB 对齐 +
+    mke2fs -I 4096 + 空间不足 + MBR 4 主分区；partdel 在用/不存在/成功删除）；
+  - `test-install-js.js` 72 → **85** 项（写镜像后不自动 grow、分区表/剩余空间展示、指定大小 grow、
+    新建 partadd 带 `--inode 4096 --label`、删除 partdel、在用不能删）；
+  - `test-g68-grow-ci.sh` loop 真盘加：grow 指定 3000 MiB（不扩到盘尾）、partadd 256 MiB（`blkid` ext4 +
+    `dumpe2fs` Inode size 4096）、partdel；GPT 盘同样走一遍指定大小 + partadd/partdel；
+  - `verify-luci.py` 增锚点：rootfs 必须有 `/usr/sbin/mke2fs`；`g68-install` 要有
+    `run_partadd/run_partdel/sfdisk --force --append/sfdisk --force --delete/mke2fs -t ext4 -I/--inode`；
+    `install.js` 要有 `handlePartAdd/handlePartDel/inode_size/partadd/partdel`。
+
 ## 2026-12-29 · v0.6.8：扩容期间明确提示 + 绝不强行/误点重启（v0.6.7 真机 NVMe 实测反馈）
 
 真机反馈（v0.6.7，NVMe 整盘刷机 + 自动扩容已经跑通）：

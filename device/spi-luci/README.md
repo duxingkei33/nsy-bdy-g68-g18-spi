@@ -23,7 +23,38 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 | 镜像写完 → **自动**把最后一个分区扩到最大（MBR + ext4，`sfdisk -N` → 回读 sysfs → `e2fsck -f -p` → `resize2fs`） | ✅ **真机验证（v0.6.7，2026-12-29：nvme0n1p3 2048 → 243110 MiB，用时 3 分 18 秒）** |
 | 「写入现成系统镜像」→ **U 盘本地文件**（页面下拉里选，先拷 `/tmp` 再写盘） | ⚠ 真机只确认 http 路径可用；v0.6.3 修了「点开页面就卡死/扫不到 U 盘」，本地文件写盘本身仍待真机复测 |
 | 镜像写完 → **自动**把最后一个分区扩到最大（v0.6.7） | ⚠ **v0.6.9 已取消此行为**（真机反馈强制扩最大有问题）→ 改为指定大小调整 |
-| **指定 OVN 大小 + 网页新建/删除分区 + 新建默认格式化 ext4（-I 4096）**（v0.6.9） | ✅ 72 项 CLI + 85 项 JS + CI loop 真跑通过，待真机点一次 |
+| **指定 OVN 大小 + 网页新建/删除分区 + 新建默认格式化 ext4（-I 4096）**（v0.6.9） | ✅ 真机 0.6.9 已点；但撞到「内核分区表还是旧的」→ p3 看不见，**v0.6.10 修** |
+| **dd 完镜像让内核重读分区表**（`reread_pt` / `pt_sync` / `g68-install reread`，v0.6.10） | ✅ 83 项 CLI + 96 项 JS 通过，待真机复测 |
+
+### 2026-12-29 v0.6.10：dd 完整盘镜像后让内核重读分区表（页面只看得到旧分区）
+
+真机反馈（v0.6.9，刷完 immortalwrt squashfs 整盘镜像）：
+
+```
+# 磁盘上的新表（fdisk 读盘）
+/dev/nvme0n1p1 * 65536    98303   32768   16M   83 Linux
+/dev/nvme0n1p2   131072 2179071 2048000 1000M   83 Linux
+/dev/nvme0n1p3  2228224 6422527 4194304  2G    83 Linux
+
+# 内核里的旧表（lsblk 读 sysfs）—— 页面显示的也是这个
+nvme0n1  238.5G
+├─nvme0n1p1 511M
+└─nvme0n1p2 2.9G          ← p3 连 /dev/nvme0n1p3 都没有
+```
+
+- **根因**：`dd` 只改磁盘字节，内核分区表不会自己更新；rootfs 里没有 `blockdev`/`partx`，
+  v0.6.9 的 `image` 流程写完盘没让内核重读 → `space`/`list` 都读到旧表，p3 不存在，
+  扩容 / 新建 / 删除分区全都没法做。
+- **修法**：`reread_pt`（`blockdev --rereadpt` → `sfdisk --reapply` → `sfdisk --dump` 原样写回）、
+  `parts_lines_disk`（`sfdisk --dump` 读磁盘，按 `sector-size:` 换算 512B 扇区）、
+  `pt_sync`（比对内核表 vs 磁盘表，不一致就重读再比）；
+  `image` 写完必调；`list/space/grow/partadd/partdel` 开头都 `pt_sync`，**旧表直接拒绝**；
+  `space` 增加 `stale` 字段（`stale=true` → 按磁盘表列出分区、`growable=false`）；
+  新增 `g68-install reread <盘|all>`。
+- **前端**：「重新扫描磁盘」= `reread all` → `list`；`stale` 时黄条「⚠ 内核里的分区表还是旧的」
+  并隐藏调整/新建/删除入口；`status` 轮询超时 8→15 秒，成功即清掉「进度查询失败」提示。
+- **0.6.9 现场临时解法**：`sfdisk --dump /dev/nvme0n1 > /tmp/pt && sfdisk --force /dev/nvme0n1 < /tmp/pt`
+  （表原样写回触发内核重读，分区内容不动）。
 
 ### 2026-12-29 v0.6.9：取消「自动扩到最大」→ 指定 OVN 大小 + 网页新建/删除分区（默认格式化 ext4，支持 -I 4096）
 

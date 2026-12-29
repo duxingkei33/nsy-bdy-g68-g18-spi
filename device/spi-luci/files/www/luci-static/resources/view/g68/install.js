@@ -450,6 +450,19 @@ return view.extend({
 			'（' + d.free_mb + ' MiB）'
 		]));
 
+		// v0.6.10：内核里的分区表还是旧的（dd 完整盘镜像后内核没重读）→ 明确提示，且不给动表。
+		// 真机现场：fdisk 看到 p1 16M / p2 1000M / p3 2G，页面显示 p1 511M / p2 2999M、p3 消失。
+		if (d.stale) {
+			box.appendChild(E('p', {
+				'style': 'background:#fff3cd; border:1px solid #f0c36d; padding:.5em .7em; border-radius:4px'
+			}, [
+				E('strong', {}, '⚠ 内核里的分区表还是旧的（下面列的是磁盘上真正的分区）'),
+				E('br'),
+				'dd 只改了磁盘，内核没重读分区表（/dev 里连 p3 都还没有）—— 这时去改分区会改到旧表上。' +
+					'点「重新扫描磁盘」（会先让内核重读分区表）；不行就重启一次再看。'
+			]));
+		}
+
 		// ---- 分区列表 + 删除（在用 / 挂载的分区不给删） ----
 		var parts = d.parts || [];
 		if (parts.length) {
@@ -459,6 +472,8 @@ return view.extend({
 				];
 				if (p.in_use) {
 					row.push(E('span', { 'style': 'opacity:.85' }, '  （在用：' + p.in_use + '，不能删）'));
+				} else if (d.stale) {
+					row.push(E('span', { 'style': 'opacity:.85' }, '  （内核表还是旧的，重读分区表后才能删）'));
 				} else {
 					row.push(' ');
 					row.push(E('button', {
@@ -471,6 +486,9 @@ return view.extend({
 		} else {
 			box.appendChild(E('p', { 'style': 'opacity:.85' }, '（没有分区 / 没有分区表）'));
 		}
+
+		// v0.6.10：内核表还是旧的 → 上面只列分区，不给调整/新建入口（先在旧表上动会改错）
+		if (d.stale) return;
 
 		// ---- OVN（最后分区）指定大小扩容（只扩不缩；不再自动扩到最大） ----
 		box.appendChild(E('p', { 'style': 'margin:.6em 0 .1em 0' }, [
@@ -743,8 +761,13 @@ return view.extend({
 		var self = this;
 		if (this.pollBusy) return Promise.resolve();
 		this.pollBusy = true;
-		return execT([ 'status' ], 8000).then(function(r) {
+		// v0.6.10：写大盘 / gzip 解压时板子 CPU 和 IO 都满，status 偶尔会超过 8 秒才回来
+		// （真机现场写盘末尾弹了「进度查询失败」）。这里放宽到 15 秒，而且**查询成功就自动清掉**
+		// 那条提示 —— 一次抖动不该让页面永远挂着一句报错，看起来像坏了。
+		return execT([ 'status' ], 15000).then(function(r) {
 			var st = parseJSON(r.stdout, {});
+			if (self.diagMsg && self.diagMsg.indexOf('进度查询失败') === 0)
+				self.setDiag('');
 			var wasRunning = self.lastRunning;
 			self.status = st;
 			self.lastRunning = !!st.running;
@@ -806,13 +829,19 @@ return view.extend({
 
 	handleRefresh: function() {
 		var self = this;
-		return this.load().then(function(data) {
+		// v0.6.10：先让内核重读分区表（dd 完整盘镜像后 sysfs 还是旧表，不重读就永远看到旧分区），
+		// 再去拿磁盘列表 / 空间。重读失败（盘上还有挂载）也不拦着，下面 space 会标 stale 提示。
+		return execT([ 'reread', 'all' ], 8000).catch(function() { return null; }).then(function() {
+			return self.load();
+		}).then(function(data) {
 			self.disks = (data && data[0]) || [];
 			self.status = (data && data[1]) || {};
 			self.sel = null;
+			self.spaceMap = {};
 			self.renderDisks();
 			self.renderStatus();
-			ui.addNotification(null, E('p', {}, '已重新扫描：' + self.disks.length + ' 块磁盘（U 盘镜像在后台再扫一遍，扫完自动列出来）'), 'info');
+			ui.addNotification(null, E('p', {}, '已重新扫描：' + self.disks.length +
+				' 块磁盘（已让内核重读分区表；U 盘镜像在后台再扫一遍，扫完自动列出来）'), 'info');
 			// 镜像扫描不 await：先让磁盘列表出来，扫盘在后台做
 			self.scanImages(false);
 		});

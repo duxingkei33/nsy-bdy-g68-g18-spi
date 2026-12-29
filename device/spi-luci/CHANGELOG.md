@@ -1,5 +1,62 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-29 · v0.6.10：dd 完整盘镜像后让内核重读分区表（页面只看得到旧分区 → 没法扩容/新建分区）
+
+真机反馈（v0.6.9，刷完 immortalwrt squashfs 整盘镜像之后）：
+
+```
+root@(none):~# fdisk /dev/nvme0n1
+Device             Boot   Start      End  Sectors  Size Id Type
+/dev/nvme0n1p1     *     65536     98303    32768   16M 83 Linux
+/dev/nvme0n1p2         131072   2179071  2048000 1000M 83 Linux
+/dev/nvme0n1p3        2228224   6422527  4194304    2G 83 Linux   ← 磁盘上已经是这三块
+
+root@(none):~# lsblk
+nvme0n1  238.5G 0 disk
+├─nvme0n1p1 511M 0 part      ← 内核里还是写盘之前那一套（511M / 2.9G，p3 根本没有）
+└─nvme0n1p2 2.9G 0 part
+```
+
+页面（`g68-install space`）取的是 **sysfs**，所以显示 `p1 511M / p2 2999M`、**没有 p3**；
+`p3` 连 `/dev/nvme0n1p3` 节点都没有 → 扩容 / 新建 / 删除分区全都没法做（"没法烧"）。
+
+- **根因**：`dd` 只改磁盘上的字节，内核里的分区表不会自己更新；rootfs 里既没有 `blockdev`
+  也没有 `partx`，v0.6.9 的 `image` 流程写完盘**从来没让内核重读分区表**。
+- **修法（后端 `g68-install`）**：
+  1. 新增 `reread_pt <盘>`：按可用性依次试 `blockdev --rereadpt` → `sfdisk --reapply`
+     （util-linux ≥ 2.38）→ `sfdisk --dump` 原样写回（sfdisk 写表会自己 `BLKRRPART`）。
+  2. 新增 `parts_lines_disk <盘>`：用 `sfdisk --dump`（读磁盘）取分区表，`sector-size:` ≠ 512 时
+     自动换算成 512B 扇区；解析不出来（空盘/桩）返回空 → 不做判定。
+  3. 新增 `pt_sync <盘>`：比对「内核表（sysfs）」和「磁盘表（sfdisk --dump）」，不一致就先
+     `reread_pt` 再比对（0.3s 后回读）；返回 1 = 内核里还是旧表。
+  4. `image` 写完（`sync` 之后）必调 `reread_pt` + `pt_sync`，日志写明
+     「已让内核重读分区表：…」或「重读没成功（盘上还有挂载/占用？）—— 点「重新扫描磁盘」再试」。
+  5. `list` / `space` / `grow` / `partadd` / `partdel` 开头都先 `pt_sync`；
+     **内核表还是旧的就直接拒绝**（在旧表上 `sfdisk -N/--append/--delete` 会改错位）。
+  6. `space` JSON 增加 `"stale"` 字段；`stale=true` 时**按磁盘上的表**列出分区（p3 不再消失）、
+     `growable=false`（旧表上不许动分区）。
+  7. 新增 CLI `g68-install reread <盘|all>`（返回每个盘 `reread`/`stale` 的 JSON）。
+- **修法（前端 `install.js`）**：
+  1. 「重新扫描磁盘」改为 **先 `reread all` 再 `list`**（提示语写明已让内核重读分区表），
+     并清掉旧的 `spaceMap`。
+  2. `stale=true` 时页面顶部黄条：「⚠ 内核里的分区表还是旧的（下面列的是磁盘上真正的分区）
+     —— dd 只改了磁盘，内核没重读分区表（/dev 里连 p3 都还没有）…点「重新扫描磁盘」；不行就重启」；
+     此时不渲染「调整 … 大小」「新建分区并格式化 ext4」，删除按钮改成
+     「内核表还是旧的，重读分区表后才能删」。
+  3. `status` 轮询超时 **8 秒 → 15 秒**（写大盘 / gzip 解压时板子 CPU+IO 都满，8 秒会误报
+     「进度查询失败」）；且**查询成功就自动清掉**那行提示（一次抖动不该让页面永远挂着报错）。
+- **真机 0.6.9 上的临时解法**（不用重刷 SPI）：
+  `sfdisk --dump /dev/nvme0n1 > /tmp/pt && sfdisk --force /dev/nvme0n1 < /tmp/pt`（表原样写回，
+  触发内核重读；分区内容不动），然后 `lsblk` 应能看到 p3。
+- **测试**：
+  - `test-g68-grow.sh` 72 → **83** 项：新增「内核表旧/磁盘表新」场景（`stale=true`、parts 按磁盘表
+    3 个、`growable=false`、grow 拒绝、先试过 `--reapply`）、一致时 `stale=false`、
+    `reread <盘>` / `reread all` 的 JSON + 实际调了 `sfdisk --reapply`；
+  - `test-install-js.js` 85 → **96** 项：stale 黄条 + 三个入口都被禁、`handleRefresh` 先
+    `reread all` 再 `list`、`status` 超时 15000 + 成功后清 diag；
+  - `verify-luci.py` 增锚点：`reread_pt / parts_lines_disk / pt_sync / "stale":%s`、
+    `install.js` 的「内核里的分区表还是旧的」+ `'reread'`。
+
 ## 2026-12-29 · v0.6.9：取消「自动扩到最大」→ 指定大小调整 OVN + 网页新建/删除分区（默认格式化 ext4，支持 -I 4096）
 
 真机反馈（v0.6.8 后续）：**强制把最后分区（OVN/rootfs_data）扩到最大有问题**，需求改为：

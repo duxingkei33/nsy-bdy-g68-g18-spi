@@ -4,10 +4,11 @@
 > 本仓库维护 **SPI 应急系统（OpenWrt + LuCI，Release 标签 `spi-luci-v*`）与 SPI 引导镜像**（独立构建、独立发布）。核心能力：**冷启时 SPL 直接从 SPI NOR 的 FIT (`0x60000`) 加载 U-Boot proper，不再经 eMMC（`Trying to boot from MMC1`）**。这让**无 eMMC 的 SPI + NVMe 机器**也能自行开机，并按 `usb → mmc0 → nvme → dhcp` 轮询引导 U 盘 / eMMC / NVMe 上的系统（含飞牛 fnOS）。**该能力已于 2026-12-21 在本板真机 TTL 验证通过**（见 [真机验证状态](#真机验证状态)）。
 
 > [!IMPORTANT]
-> **当前版本：SPI 应急系统 v0.6.9（2026-12-29）** —— v0.6.7 真机已验：写 `SPI-full-luci-…-32MiB.img`（解压后 32 MiB）到 SPI NOR `0x0` → 成功；冷启扫不到外部可引导盘 → 落到 SPI 应急系统 → 成功；LuCI 登录（`root` / 空口令）；**NVMe 整盘刷写 + 扩容真机通过**。
+> **当前版本：SPI 应急系统 v0.6.10（2026-12-29）** —— v0.6.7 真机已验：写 `SPI-full-luci-…-32MiB.img`（解压后 32 MiB）到 SPI NOR `0x0` → 成功；冷启扫不到外部可引导盘 → 落到 SPI 应急系统 → 成功；LuCI 登录（`root` / 空口令）；**NVMe 整盘刷写 + 扩容真机通过**。
 > **v0.6.9 起不再自动把最后分区扩到最大**：写镜像完只显示剩余空间，由你**指定 OVN（rootfs_data）大小**，并可在网页**手动新建/删除分区**（新建默认立即格式化 ext4，支持 `mke2fs -I`，Docker/overlay 推荐 `-I 4096`）；扩容/分区操作期间提示「请勿重启、不要断电」，系统不会自动重启。
+> **v0.6.10 修「dd 完镜像页面只有旧分区」**：真机 0.6.9 刷完 immortalwrt 镜像后 `fdisk` 看到 p1 16M/p2 1000M/**p3 2G**，页面却只有 p1 511M/p2 2999M（内核里的分区表还是写盘前那一套）→ 现在写完盘**必让内核重读分区表**，「重新扫描磁盘」也先 `reread all`；内核表仍是旧的就黄条提示并禁止动分区（详见 CHANGELOG v0.6.10）。
 > 使用说明见 [`device/spi-luci/README.md`](device/spi-luci/README.md#完整使用说明上电--进后台--刷固件)。
-> 产物与 sha256 以 Releases 页为准：`spi-luci-v0.6.9`（[releases](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest)）。
+> 产物与 sha256 以 Releases 页为准：`spi-luci-v0.6.10`（[releases](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest)）。
 > 旧版 v0.6.7 真机 NVMe 扩容日志见[下方](#nvme-真机刷机--自动扩容日志v067-实测参考)。
 >
 > 入口 → [SPI 应急系统（OpenWrt + LuCI）](#spi-应急系统openwrt--luci)。
@@ -44,7 +45,7 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 全都找不到可引导系统，才落到它。**不动 U-Boot、不动 SPI 分区表**——就是一个 FIT
 （内核 `Image.gz` + dtb + OpenWrt 24.10.1 官方 ipk 拼的最小 rootfs），起来是完整 LuCI。
 
-**当前版本 v0.6.8（2026-12-29）**（下表 ✅ 项均为 v0.6 起真机验过；v0.6.4~v0.6.8 的修复见 CHANGELOG）
+**当前版本 v0.6.10（2026-12-29）**（下表 ✅ 项均为 v0.6 起真机验过；v0.6.4~v0.6.10 的修复见 CHANGELOG）
 
 | 场景 | 结果 |
 | --- | --- |
@@ -55,18 +56,19 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 | LuCI「系统安装」→ **写入现成镜像**：http 拉 `.img.gz` 写 U 盘 `/dev/sda` | ✅ **真机通过（15 GiB U 盘，100%）** |
 | 写完重启 → **从该 U 盘启动进去** | ✅ **真机通过** |
 | **NVMe 整盘刷写**（`/dev/nvme0n1`） | ✅ **真机通过（2026-12-29）** |
-| **指定 OVN（rootfs_data）分区大小**（`grow <盘> <MiB>`，不再自动扩到最大） | ✅ 代码 + 72 项 CLI 回归 + CI loop 真跑通过，待真机点一次 |
-| **网页新建/删除分区**（`partadd` 默认格式化 ext4 + `-I 4096`；`partdel` 回收空间） | ✅ 代码 + 85 项 JS 回归 + CI loop 真跑通过，待真机点一次 |
-| 扩容/分区操作期间提示「请勿重启、不要断电」+ 不显示/拒绝重启（v0.6.8） | ✅ **真机已验 v0.6.7 日志**，v0.6.8/0.6.9 待真机点一次 |
+| **指定 OVN（rootfs_data）分区大小**（`grow <盘> <MiB>`，不再自动扩到最大） | ✅ 真机 0.6.9 已点（指定大小/grow 流程本身没报错）；0.6.9 遇到的「分区表旧」问题在 v0.6.10 修好 |
+| **网页新建/删除分区**（`partadd` 默认格式化 ext4 + `-I 4096`；`partdel` 回收空间） | ⚠ 真机 0.6.9 点不动 —— 卡在内核分区表还是旧的（v0.6.10 修），修好待真机复测 |
+| **dd 完镜像 → 让内核重读分区表**（`reread_pt` / `pt_sync` / `g68-install reread`，v0.6.10） | ✅ 83 项 CLI + 96 项 JS 回归通过，待真机复测 |
+| 扩容/分区操作期间提示「请勿重启、不要断电」+ 不显示/拒绝重启（v0.6.8） | ✅ **真机已验 v0.6.7 日志**，v0.6.8+ 待真机点一次 |
 | 「写入现成镜像」的来源选 **U 盘里的本地文件**（`/mnt/media0/xxx.img.gz`） | ⚠ 后端已扫到；写盘本身待真机复测 |
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 脚本测试通过，真机未点过 |
 
-**产物**（Release [`spi-luci-v0.6.9`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6.9)）
+**产物**（Release [`spi-luci-v0.6.10`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6.10)）
 
 | 文件 | 用途 |
 | --- | --- |
-| `sys-luci-v0.6.9-g68.itb` | 只换应急系统：`usb reset ; fatload usb 0:1 0x00c00800 sys-luci-v0.6.9-g68.itb ; bootm 0x00c00800` |
-| `SPI-full-luci-v0.6.9-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），SPINOR 写 `0x0` |
+| `sys-luci-v0.6.10-g68.itb` | 只换应急系统：`usb reset ; fatload usb 0:1 0x00c00800 sys-luci-v0.6.10-g68.itb ; bootm 0x00c00800` |
+| `SPI-full-luci-v0.6.10-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），SPINOR 写 `0x0` |
 
 **起来之后（上电 → 进后台 → 刷固件，完整版见 [`device/spi-luci/README.md`](device/spi-luci/README.md)）**
 
@@ -102,8 +104,18 @@ g68-install space nvme0n1                        # 只读：容量/剩余/分区
 g68-install grow  nvme0n1 20480                  # 把最后分区（OVN）扩到 20480 MiB（必须给大小；只扩不缩）
 g68-install partadd nvme0n1 10240 --inode 4096 --label docker   # 剩余空间新建并默认 mkfs.ext4（-I 4096）
 g68-install partdel nvme0n1 4                    # 删除未挂载分区（空间回收为未分配）
+g68-install reread nvme0n1                       # 让内核重读分区表（dd 完镜像后必做；页面「重新扫描磁盘」会先调它）
 # 以上加 --bg 则后台跑、用 g68-install status / log 看进度
 ```
+
+> [!TIP] fdisk 看到 p3、页面却只有 p1/p2？—— 内核分区表还是旧的（v0.6.10 已修）
+> `dd` 整盘镜像**只改磁盘**，内核里的分区表不会自己更新（rootfs 里没有 `blockdev`/`partx`）：
+> 真机 0.6.9 现场 `fdisk` = p1 16M / p2 1000M / **p3 2G**，`lsblk`（sysfs）还是写盘前的
+> p1 511M / p2 2.9G、`/dev/nvme0n1p3` 连节点都没有 → 扩容/新建分区全都没法做。
+> v0.6.10 起：写完盘自动 `reread_pt`；页面「重新扫描磁盘」= `reread all` → `list`；
+> 内核表仍是旧的分区页会黄条提示并禁止动分区（`space` JSON 带 `stale`）。
+> 在老版本（0.6.9）上临时解法：`sfdisk --dump /dev/nvme0n1 > /tmp/pt && sfdisk --force /dev/nvme0n1 < /tmp/pt`
+> （表原样写回、触发内核重读，分区内容不动），之后 `lsblk` 就能看到 p3。
 
 > 分区表改动要求目标盘没有分区在用（脚本会检查并拒绝对在用分区操作，不会替你 umount）；
 > `mke2fs -I 4096` 是 inode_size，Docker/overlay 场景推荐；新建/调整后**不会自动重启**。

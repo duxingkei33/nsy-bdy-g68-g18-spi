@@ -701,6 +701,60 @@ function flush(n) {
 		ck('不再显示「请勿重启」黄条', txt.indexOf('请勿重启') < 0);
 	}
 
+	console.log('== 24) v0.6.10：内核分区表还是旧的（dd 完镜像没重读）→ 黄条提示 + 不给动分区');
+	{
+		const SPACE_STALE = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 240671, free_sectors: 492894208, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: '', last_size_mb: 2048, last_max_mb: 243670, last_in_use: '',
+			growable: false, stale: true,
+			parts: [ { num: 1, part: 'nvme0n1p1', start: 65536, size: 32768, size_mb: 16, fs: '', in_use: '' },
+			         { num: 2, part: 'nvme0n1p2', start: 131072, size: 2048000, size_mb: 1000, fs: '', in_use: '' },
+			         { num: 3, part: 'nvme0n1p3', start: 2228224, size: 4194304, size_mb: 2048, fs: '', in_use: '' } ] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return [{ dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'y', parts: [] }];
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE_STALE;
+			if (args[0] === 'status') return STATUS;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		env.v.sel = 'nvme0n1';
+		await env.v.detectSpace('nvme0n1');
+		const txt = collect(env.v.spaceBox);
+		ck('黄条写明「内核里的分区表还是旧的」', txt.indexOf('内核里的分区表还是旧的') >= 0);
+		ck('黄条指路「重新扫描磁盘」', txt.indexOf('重新扫描磁盘') >= 0);
+		ck('p3 仍然列出来（按磁盘上的表）', txt.indexOf('/dev/nvme0n1p3') >= 0);
+		ck('不给「调整 /dev/nvme0n1p3 大小」按钮', !findButton(env.v.spaceBox, '调整 /dev/nvme0n1p3 大小'));
+		ck('不给「新建分区并格式化 ext4」按钮', !findButton(env.v.spaceBox, '新建分区并格式化 ext4'));
+		ck('删除按钮也禁掉（提示重读后才删）',
+			!findButton(env.v.spaceBox, '删除') && txt.indexOf('重读分区表后才能删') >= 0);
+	}
+
+	console.log('== 25) v0.6.10：「重新扫描磁盘」= reread all → list（先让内核重读分区表）');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'reread') return { status: 'ok', disks: [] };
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'status') return STATUS;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		env.calls.length = 0;
+		await env.v.handleRefresh();
+		const iRe = env.calls.findIndex(function(c) { return / reread all$/.test(c); });
+		const iList = env.calls.findIndex(function(c) { return / list$/.test(c); });
+		ck('调了 reread all', iRe >= 0);
+		ck('reread all 排在 list 前面', iRe >= 0 && iList > iRe);
+		ck('提示里写明「已让内核重读分区表」', env.notes.join('|').indexOf('重读分区表') >= 0);
+	}
+
+	console.log('== 26) v0.6.10：status 轮询不再因为写盘时慢一拍而永久挂着报错');
+	ck('status 超时 8 秒 → 15 秒', /execT\(\[ 'status' \], 15000\)/.test(src));
+	ck('查询成功后清掉「进度查询失败」那行', /indexOf\('进度查询失败'\) === 0/.test(src));
+
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');
 	process.exit(fail === 0 ? 0 : 1);
 })();

@@ -561,6 +561,10 @@ def check_v067(entries):
         ("sfdisk --force --delete", "partdel 没有用 sfdisk --force --delete 删除分区"),
         ("mke2fs -t ext4 -I", "partadd 没有用 mke2fs -t ext4 -I（Docker 推荐 -I 4096）格式化"),
         ("--inode", "partadd 不支持 --inode（mke2fs -I inode_size）"),
+        ("reread_pt", "g68-install 缺 reread_pt（dd 完整盘镜像后没让内核重读分区表 → 页面只有旧分区）"),
+        ("parts_lines_disk", "g68-install 没读磁盘上的分区表（sfdisk --dump）→ 内核表旧的时候没法纠偏"),
+        ("pt_sync", "g68-install 没有「内核表 vs 磁盘表」校验（旧表上动分区会改错）"),
+        ('"stale":%s', "space 没有输出 stale 字段（页面没法提示内核表还是旧的）"),
     ):
         if anchor not in sh:
             problems.append(f"g68-install 缺锚点 {anchor!r}：{why}")
@@ -577,6 +581,8 @@ def check_v067(entries):
         ("inode_size", "新建分区表单缺 inode_size(-I) 输入（Docker 推荐 4096）"),
         ("partadd", "页面没有调用 g68-install partadd"),
         ("partdel", "页面没有调用 g68-install partdel"),
+        ("内核里的分区表还是旧的", "页面内核表 stale 时没有提示条（真机 0.6.9：p3 直接看不见）"),
+        ("'reread'", "页面「重新扫描磁盘」没调 g68-install reread（重读分区表）"),
     ):
         if anchor not in js:
             problems.append(f"install.js 缺锚点 {anchor!r}：{why}")

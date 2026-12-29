@@ -47,6 +47,7 @@ echo "sfdisk $*" >> "$SHIMLOG"
 case "$*" in
   *--dump*)
       printf 'label: %s\n' "${FAKE_TABLE:-dos}"
+      [ -n "${FAKE_DUMP_PARTS:-}" ] && printf '%s\n' "$FAKE_DUMP_PARTS"
       ;;
   *-N*)
       num=$(printf '%s' "$*" | sed -n 's/.*-N \([0-9][0-9]*\).*/\1/p')
@@ -325,6 +326,38 @@ ck "没调 sfdisk --delete"           "! grep -q -- '--delete' \"$SHIMLOG\""
 FAKE_DISK=nvme0n9 sh "$T/g68-install" partdel nvme0n9 9 >/dev/null 2>&1
 ck "不存在的分区 → 退出码 2"        "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
 ck "日志写「不存在」"               "grep -q '不存在' \"$T/tmp/g68-install.log\""
+
+echo "== 14) v0.6.10：内核分区表还是旧的（dd 完镜像没重读）→ 用磁盘表展示 + stale + 禁止动表"
+#  真机现场：fdisk 看到 p1 16M / p2 1000M / p3 2G，但 `lsblk`（sysfs）里只有 p1 511M / p2 2999M、
+#  p3 根本没有 → 页面也看不到 p3，扩容/新建分区全都没法做。dd 只改磁盘，内核没重读分区表。
+mkdisk nvme0n12 "$TOTAL" "$P3"
+rm -rf "$T/sys/block/nvme0n12/nvme0n12p3"; rm -f "$T/dev/nvme0n12p3"   # 内核里只有 p1/p2（旧表）
+export FAKE_DUMP_PARTS="/dev/nvme0n12p1 : start= 2048, size= 32768, type=83
+/dev/nvme0n12p2 : start= 65536, size= 131072, type=83
+/dev/nvme0n12p3 : start= 204800, size= 4194304, type=83"
+: > "$SHIMLOG"
+FAKE_DISK=nvme0n12 sh "$T/g68-install" space nvme0n12 > "$T/out.json" 2>/dev/null
+ck "stale=true（内核表 ≠ 磁盘表）" "[ \"\$(jget 'd[\"stale\"]')\" = True ]"
+ck "parts 按磁盘表列 3 个（p3 不再消失）" "[ \"\$(jget 'len(d[\"parts\"])')\" = 3 ]"
+ck "last_part=nvme0n12p3"           "[ \"\$(jget 'd[\"last_part\"]')\" = nvme0n12p3 ]"
+ck "growable=false（旧表上不许动分区）" "[ \"\$(jget 'd[\"growable\"]')\" = False ]"
+ck "先试了让内核重读（sfdisk --reapply）" "grep -q -- '--reapply' \"$SHIMLOG\""
+FAKE_DISK=nvme0n12 sh "$T/g68-install" grow nvme0n12 4096 >/dev/null 2>&1
+ck "stale 时 grow 也拒绝（退出码 2）"  "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+unset FAKE_DUMP_PARTS
+# 内核表和磁盘表一致时 stale=false（别把正常盘也标 stale）
+FAKE_DISK=nvme0n1 sh "$T/g68-install" space nvme0n1 > "$T/out.json" 2>/dev/null
+ck "一致时 stale=false"             "[ \"\$(jget 'd[\"stale\"]')\" = False ]"
+
+echo "== 15) v0.6.10 reread：CLI 会去重读分区表（「重新扫描磁盘」也调它）"
+: > "$SHIMLOG"
+FAKE_DISK=nvme0n1 sh "$T/g68-install" reread nvme0n1 > "$T/out.json" 2>/dev/null
+ck "合法 JSON"                      "python3 -c 'import json;json.load(open(\"$T/out.json\"))'"
+ck "reread 调了 sfdisk --reapply"   "grep -q -- '--reapply' \"$SHIMLOG\""
+ck "disk=nvme0n1 / reread=true"     "[ \"\$(jget 'd[\"disk\"]')\" = nvme0n1 ] && [ \"\$(jget 'd[\"reread\"]')\" = True ]"
+: > "$SHIMLOG"
+sh "$T/g68-install" reread all > "$T/out.json" 2>/dev/null
+ck "reread all 也是合法 JSON（带 disks 数组）" "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"status\"]==\"ok\"'"
 
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]

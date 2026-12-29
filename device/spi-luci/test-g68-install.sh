@@ -71,15 +71,18 @@ print('  [PASS] list JSON 合法，型号转义正确，2 个分区，fstype 取
 " && pass=$((pass+1)) || { echo "  [FAIL] list JSON"; fail=$((fail+1)); }
 
 echo "== 2) images =="
-out=$(PATH="$T:$PATH" sh "$T/g68-install" images)
+# v0.6.3 起 images 返回的是对象（{status,count,items:[…]}），且根目录可以 G68_IMAGE_ROOTS 注入；
+# 这个用例早先写的是 v0.3 时代的裸数组 + 真 /mnt（已失效）。
+out=$(G68_IMAGE_ROOTS="$T/mnt" PATH="$T:$PATH" sh "$T/g68-install" images)
 echo "$out"
 echo "$out" | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
-assert len(d)==2, d
-names=sorted(x['path'].rsplit('/',1)[1] for x in d)
+assert d['status']=='ok' and d['count']==2, d
+assert d['partial'] is False, d
+names=sorted(x['path'].rsplit('/',1)[1] for x in d['items'])
 assert names==['istoreos.img','openwrt-24.10-rockchip-armv8.img.gz'], names
-assert all(x['size_mb']>=3 for x in d)
+assert all(x['size_mb']>=3 for x in d['items'])
 print('  [PASS] images JSON 合法，扫到 2 个镜像带大小')
 " && pass=$((pass+1)) || { echo "  [FAIL] images JSON"; fail=$((fail+1)); }
 

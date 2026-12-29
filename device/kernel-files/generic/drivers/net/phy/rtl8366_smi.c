@@ -757,6 +757,27 @@ static int rtl8366_init_vlan(struct rtl8366_smi *smi)
 	if (err)
 		return err;
 
+	/* 没有可用的 CPU 口（UINT_MAX，或 DT 里 cpu_port 越界）：
+	 * 原来的写法会拿 (1 << smi->cpu_port) 当成员位图 —— 移位量是 0xffffffff，
+	 * 落到成员掩码(0xff)之外的位被丢掉，结果**每个端口各自一个只有自己的 VLAN**，
+	 * 物理口之间完全隔离、CPU 口一个包也收不到。
+	 * G68 最小系统上板 eth0 RX=0 就是这个（netifd 没跑，没人去重配 VLAN，
+	 * 默认值就永久生效了）。这里退化成"整片交换机一个 VLAN、全口 untag"的
+	 * 傻瓜交换机，保证 CPU 口能看到所有端口。 */
+	if (smi->cpu_port >= smi->num_ports) {
+		u32 all = (1 << smi->num_ports) - 1;
+
+		err = rtl8366_set_vlan(smi, 1, all, all, 0);
+		if (err)
+			return err;
+		for (port = 0; port < smi->num_ports; port++) {
+			err = rtl8366_set_pvid(smi, port, 1);
+			if (err)
+				return err;
+		}
+		return rtl8366_smi_enable_vlan(smi, 1);
+	}
+
 	for (port = 0; port < smi->num_ports; port++) {
 		u32 mask;
 

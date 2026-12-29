@@ -298,7 +298,12 @@
 		mii-bus = <&mdio0>;
 		realtek,id = <29>;
 		phy-id = <29>;
-		cpu_port = <7>;
+		// cpu_port：swconfig 驱动"默认 VLAN"用的 CPU 口（6=SGMII→gmac1/eth0，
+		// 7=RGMII→gmac0/eth1）。板子上 RGMII 那路在本内核里 DMA 起不来
+		// （stmmac: Failed to reset the dma → eth1 打不开），所以默认 VLAN
+		// 挂到 6（eth0）。全量固件由 board.d/02_network 自己配 VLAN，不受影响。
+		// 注意：v0.6 起 rtl8367b 驱动才真正读这个属性（之前写死 UINT_MAX）。
+		cpu_port = <6>;
 
 		//txdelay, rxdelay, mode, ability.force_mode, ability.txpause, ability.rxpause, ability.link, ability.duplex, speed
 		//sgmii,

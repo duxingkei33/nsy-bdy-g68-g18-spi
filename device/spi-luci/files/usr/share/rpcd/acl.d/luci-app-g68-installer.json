@@ -4,6 +4,7 @@
 		"read": {
 			"file": {
 				"/usr/sbin/g68-install": [ "exec" ],
+				"/etc/g68-release": [ "read" ],
 				"/tmp/g68-install.log": [ "read" ],
 				"/tmp/g68-install.state": [ "read" ]
 			}

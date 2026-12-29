@@ -6,56 +6,143 @@
 
 var EXEC = '/usr/sbin/g68-install';
 
+// build-luci.sh 会把这两个占位符换成真值（v0.6.6 起）。
+// 用途：浏览器可能缓存了**旧版 install.js**（上游的 luci.js?v= 里没有我们的版本号时，
+// 每版 URL 完全一样 → 页面行为永远停在第一次打开的那一版）。加载后用它们和
+// /etc/g68-release 里的 build 比一下，不一致就在页面上红字提示"请 Ctrl+Shift+R 硬刷新"。
+var VIEW_VERSION = '@VERSION@';
+var VIEW_BUILD = '@BUILD@';
+
 function parseJSON(s, dflt) {
 	try { return JSON.parse(s); } catch (e) { return dflt; }
 }
 
+function errText(e) {
+	return (e && e.message) ? e.message : String(e);
+}
+
+// 页面 JS 自带的 build 与系统 /etc/g68-release 的 build 不一致 → 基本就是浏览器缓存了旧 JS。
+// 占位符（@BUILD@，开发态没替换）或读不到 build 时一律不算不一致。
+function vmBuildMismatch(viewBuild, sysBuild) {
+	if (!viewBuild || viewBuild.charAt(0) === '@') return false;
+	if (!sysBuild) return false;
+	return viewBuild !== sysBuild;
+}
+
+// v0.6.4：**每一次** rpcd 调用都套前端超时。
+//
+// 为什么必须这么做（真机上踩过）：rpcd 的 file.exec 默认要等 120 秒才超时（到点 SIGKILL），
+// 页面在那之前只能转圈；更要命的是挂住的 XHR 会占掉浏览器「每主机 6 条连接」的额度，
+// 攒够 6 条以后连 CSS/JS/别的 rpcd 请求都排队 → 点一下就一直 "Loading view…"。
+// 现在每个调用最多等 ms 毫秒，超时就 reject 成普通错误：页面永远画得出来，
+// 诊断区里写明是哪个命令超时，用户点「重新扫描」重试即可。
+function execT(args, ms) {
+	var limit = ms || 15000;
+	var timer = new Promise(function(resolve, reject) {
+		setTimeout(function() {
+			reject(new Error('g68-install ' + args.join(' ') + ' 超过 ' +
+				Math.round(limit / 1000) + ' 秒没返回'));
+		}, limit);
+	});
+	return Promise.race([ fs.exec(EXEC, args), timer ]);
+}
+
+// meta: { disks: [], status: {}, images: [], imgNote: '', imgScanning: false }
 return view.extend({
 	disks: [],
 	images: [],
 	status: {},
+	imgNote: null,
+	imgScanning: false,
+	pollBusy: false,
+	diagMsg: '',
 	sel: null,
-	urlInput: null,
+	srcInput: null,
+	srcNote: null,
 	imgSelect: null,
 	diskBox: null,
+	spaceBox: null,
+	spaceMap: {},
+	lastRunning: false,
+	lastOp: '',
+	// v0.6.8：写镜像完 → 自动扩容「排队/进行中」标记。为 true 时**绝不**渲染
+	// 「重启进入新系统」按钮（真机反馈：扩容要跑 e2fsck + resize2fs，需要时间，
+	// 用户等不及差点点了重启）。扩容成功后才放行，并把按钮文字改成「扩容已完成」。
+	growPending: false,
+	growDone: false,
 	statusBox: null,
+	diagBox: null,
+	titleEl: null,
 
+	// v0.6.3：load() 里**不再** await 'images' —— 那一步要 mount U 盘 + 扫盘，
+	// U 盘文件多时几十秒，rpcd 的 file.exec 默认 120s 一到就 kill 掉进程，
+	// 于是整页空白两分钟、最后还显示"没扫到本地镜像"（v0.6.2 真机 bug）。
+	// v0.6.4：再套 8 秒上限 —— 就算板上 rpcd 卡住（比如某个 exec 挂在 D 状态），
+	// 页面也在 8 秒内画出来，不会一直 "Loading view…"。
 	load: function() {
 		return Promise.all([
-			fs.exec(EXEC, [ 'list' ]).then(function(r) { return parseJSON(r.stdout, []); }).catch(function() { return []; }),
-			fs.exec(EXEC, [ 'status' ]).then(function(r) { return parseJSON(r.stdout, {}); }).catch(function() { return {}; }),
-			fs.exec(EXEC, [ 'images' ]).then(function(r) { return parseJSON(r.stdout, []); }).catch(function() { return []; })
+			execT([ 'list' ], 8000)
+				.then(function(r) { return parseJSON(r.stdout, []); })
+				.catch(function() { return []; }),
+			execT([ 'status' ], 8000)
+				.then(function(r) { return parseJSON(r.stdout, {}); })
+				.catch(function() { return {}; })
 		]);
 	},
 
 	render: function(data) {
+		var self = this;
 		this.disks = (data && data[0]) || [];
 		this.status = (data && data[1]) || {};
-		this.images = (data && data[2]) || [];
 		this.sel = null;
+		this.imgScanning = false;
+		this.pollBusy = false;
+		this.diagMsg = '';
 
 		this.diskBox = E('div', {});
+		// v0.6.7：未分配空间检测 + 一键扩容（只把最后一个分区扩到最大；Docker 分区用户自己进系统里搞）
+		this.spaceBox = E('div', { 'style': 'margin:.5em 0 .2em 0' });
+		this.spaceMap = {};
+		this.lastRunning = false;
+		this.lastOp = '';
+		this.growPending = false;
+		this.growDone = false;
 		this.statusBox = E('div', {});
+		// 诊断区：把"哪一步慢/卡/失败"直接写在页面上（不用开着 F12 才看得到）
+		this.diagBox = E('div', {
+			'style': 'font-size:.9em; opacity:.85; margin:.3em 0 .8em 0; line-height:1.6; ' +
+				'white-space:pre-wrap; font-family:monospace'
+		}, '');
+		this.titleEl = E('h2', {}, '系统安装 · G68 应急系统');
 
-		this.urlInput = E('input', {
+		// 唯一来源：镜像地址（http:// 链接 或 本地文件全路径）。
+		// 下拉框选中、手打路径、写盘全走这一个输入框（v0.6.5）。
+		this.srcInput = E('input', {
 			'type': 'text', 'class': 'cbi-input-text',
 			'style': 'width:60%; min-width:22em',
-			'placeholder': 'http://192.168.1.10/openwrt-24.10-rockchip-armv8.img.gz'
+			'placeholder': 'http://192.168.1.10/openwrt-24.10-rockchip-armv8.img.gz   或   /mnt/0/openwrt-24.10-rockchip-armv8.img.gz',
+			// 手打完本地全路径 → 失焦就探一下在不在（不阻塞：超时 5 秒当"查不到"）
+			'blur': function() { self.probePath(); }
 		});
+		this.srcNote = E('span', { 'style': 'margin-left:.6em; opacity:.8' }, '');
 
-		this.imgSelect = E('select', { 'class': 'cbi-input-select' });
-		if (!this.images.length) {
-			this.imgSelect.appendChild(E('option', { 'value': '' }, '（没扫到本地镜像，见下方说明）'));
-		}
-		else {
-			this.imgSelect.appendChild(E('option', { 'value': '' }, '— 选一个 —'));
-			this.images.forEach(function(it) {
-				this.imgSelect.appendChild(E('option', { 'value': it.path }, it.path + '  (' + it.size_mb + ' MiB)'));
-			}.bind(this));
-		}
+		this.imgSelect = E('select', {
+			'class': 'cbi-input-select',
+			// 下拉框选了 → 自动同步到上面那个「镜像地址」输入框（v0.6.5 的回路）
+			'change': function(ev) {
+				var el = (ev && ev.target) ? ev.target : self.imgSelect;
+				var v = (el && el.value || '').trim();
+				if (v && self.srcInput) {
+					self.srcInput.value = v;
+					self.probePath();
+				}
+			}
+		});
+		this.imgSelect.appendChild(E('option', { 'value': '' }, '正在扫描 U 盘…'));
+		this.imgNote = E('span', { 'style': 'margin-left:.6em; opacity:.8' }, '');
 
 		var out = E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, '系统安装 · G68 应急系统'),
+			this.titleEl,
 			E('div', { 'class': 'cbi-map-descr' },
 				'把本应急系统装到 U 盘 / NVMe / eMMC，装完 U-Boot 会按 usb → mmc0 → nvme 自动从盘上引导；' +
 				'也可以把现成的 .img（OpenWrt / iStoreOS 类）整盘写进去。'),
@@ -64,10 +151,11 @@ return view.extend({
 
 			E('h3', {}, '第 1 步 · 选目标磁盘'),
 			this.diskBox,
+			this.spaceBox,
 			E('p', {}, E('button', {
 				'class': 'cbi-button cbi-button-neutral',
 				'click': ui.createHandlerFn(this, 'handleRefresh')
-			}, '重新扫描磁盘')),
+			}, '重新扫描磁盘 + 镜像')),
 
 			E('h3', {}, '第 2 步 · 安装本应急系统'),
 			E('p', {},
@@ -81,22 +169,182 @@ return view.extend({
 			E('h3', {}, '或者 · 写入现成系统镜像'),
 			E('div', { 'class': 'cbi-map-descr' },
 				'整盘 dd 写进去（不做分区/格式化/引导配置，镜像本身得自带引导）。' +
-				'可以用 URL 在线下（仅 http，板子没有 TLS 库），也可以先把镜像拷到 U 盘/本地再选。'),
-			E('p', {}, [ E('label', {}, '镜像 URL：'), this.urlInput ]),
-			E('p', {}, [ E('label', {}, '或本地文件：'), this.imgSelect ]),
+				'下面这一个输入框就是**唯一的镜像来源**：填 http:// 链接（板子没有 TLS 库，只能是 http），' +
+				'或直接手打本地文件的全路径（例如 /mnt/0/openwrt.img.gz）。'),
+			E('p', {}, [ E('label', {}, '镜像地址：'), this.srcInput, this.srcNote ]),
+			E('p', {}, [ E('label', {}, '或从扫到的本地镜像里选：'), this.imgSelect, this.imgNote ]),
+			E('div', { 'class': 'cbi-map-descr', 'style': 'margin:-.3em 0 .6em 0' },
+				'选了下拉框会自动把它的路径填进上面的「镜像地址」；反过来你在地址栏手打本地全路径也直接生效' +
+				'（失焦会核对文件在不在、多大）。点「把镜像写到选中磁盘…」时**只读地址栏那一格**。'),
+			E('p', {}, [
+				E('button', {
+					'class': 'cbi-button cbi-button-neutral',
+					'click': ui.createHandlerFn(this, function() {
+						ui.addNotification(null, E('p', {}, '正在重新扫描 U 盘…'), 'info');
+						return this.scanImages(false);
+					})
+				}, '重新扫描镜像'),
+				' ',
+				E('button', {
+					'class': 'cbi-button cbi-button-neutral',
+					'click': ui.createHandlerFn(this, function() {
+						ui.addNotification(null, E('p', {}, '正在深扫（3 层）…'), 'info');
+						return this.scanImages(true);
+					})
+				}, '深扫 3 层')
+			]),
+			E('div', { 'style': 'font-size:.92em; opacity:.85; margin:-.4em 0 .8em 0; line-height:1.6' },
+				'U 盘里放什么：整盘镜像文件，扩展名 `.img` 或 `.gz`（`.img.gz` 也可以；大小写都认，' +
+				'`IMG.GZ` 这类大写名也扫得到）。**默认只扫 U 盘根目录**（秒出，最多等 8 秒），' +
+				'放在子目录里的要点「深扫 3 层」。'
+				+ '\n先扫**已经挂好**的目录（自己 mount 的 /mnt/0、上次扫过留下的 /mnt/mediaN）：这种是秒回、'
+				+ '完全不碰盘；一个镜像都没扫到才去只读挂 U 盘分区（/mnt/media*，每个分区最多等 5 秒）。'
+				+ '\n本页只**读**不写 U 盘 —— 插上 U 盘后点「重新扫描镜像」即可，' +
+				'**不用刷新整个页面**（页面不会卡住，扫描在后台做，扫到什么就立刻列出来）。'
+				+ '\n压缩包会边解压边写盘，不用手工解压。'
+				+ '\n**本地文件会先整份拷到内存 /tmp 再写盘**（/tmp 是内存盘，镜像太大时会提示放不下）'
+				+ '—— 所以就算你把装着镜像的那块 U 盘自己选成目标盘，也不会边读边写把自己写坏。'
+				+ '\n注意：板子只有 http，网上的地址请填 http:// 开头（https 会失败）。'),
 			E('p', {}, E('button', {
 				'class': 'cbi-button cbi-button-action',
 				'click': ui.createHandlerFn(this, 'handleImage')
 			}, '把镜像写到选中磁盘…')),
 
 			E('h3', {}, '进度 / 日志'),
-			this.statusBox
+			// v0.6.7：把「写盘那一段会像卡住」直接写在页面上（用户反馈最多的疑惑）
+			E('div', { 'class': 'alert-message warning', 'style': 'font-size:.92em' }, [
+				'⚠ 真正写盘（dd）那一段会停在 100% 不动、日志也不动 —— 这是正常的，不是卡死：'
+				+ '解压后 ~600 MB 约 30 秒~2 分钟（U 盘 15~30 MB/s），1.6 GB 约 2~5 分钟，之后 sync 再 5~30 秒。',
+				E('strong', {}, '不要断电、不要拔盘'),
+				'；跑完会变成「上次执行：完成」+「重启进入新系统」按钮。'
+				+ '还在写的话串口里 ps | grep dd / g68-install status 能看出来。'
+			]),
+			this.statusBox,
+			this.diagBox
 		]);
 
 		this.renderDisks();
+		this.detectAllSpaces();          // v0.6.7：开页面就报「哪块盘还有未分配空间」
 		this.renderStatus();
+		this.readVersion();
 		poll.add(L.bind(this.pollStatus, this), 3);
+		// 先拿上次的缓存秒填下拉框，再后台重扫一遍。两步都不 await，页面立刻可用。
+		this.loadCachedImages().then(function() { return this.scanImages(false); }.bind(this));
 		return out;
+	},
+
+	// 诊断区：把「哪一步慢/超时/失败」写在页面上，省得用户开 F12
+	setDiag: function(text) {
+		if (!text || text === this.diagMsg) return;
+		this.diagMsg = text;
+		if (this.diagBox) this.diagBox.textContent = text;
+	},
+
+	// 标题上带版本号 + build（来自 /etc/g68-release），出问题时一眼知道刷的是哪一版
+	readVersion: function() {
+		var self = this;
+		Promise.race([
+			fs.read('/etc/g68-release'),
+			new Promise(function(resolve) { setTimeout(function() { resolve(''); }, 4000); })
+		]).then(function(s) {
+			var v = /(^|\n)version=([^\n]+)/.exec(s || '');
+			var b = /(^|\n)build=([^\n]+)/.exec(s || '');
+			if (self.titleEl && (v || b)) {
+				self.titleEl.textContent = '系统安装 · G68 应急系统' +
+					(v ? ' v' + v[2].trim() : '') + (b ? ' · build ' + b[2].trim() : '');
+			}
+			// 浏览器缓存了旧 JS？（页面带的 build ≠ 系统里的 build）
+			var sysBuild = b ? b[2].trim() : '';
+			if (vmBuildMismatch(VIEW_BUILD, sysBuild)) {
+				self.setDiag('⚠ 这个页面的 JS 是旧缓存（页面 build ' + VIEW_BUILD +
+					' ≠ 系统 build ' + sysBuild + '）—— 请按 Ctrl+Shift+R 硬刷新；' +
+					'下面的扫描/烧录仍是旧逻辑，可能扫不到镜像。');
+				if (ui.addNotification)
+					ui.addNotification(null, E('p', {},
+						'页面 JS 是旧缓存（' + VIEW_BUILD + ' ≠ ' + sysBuild + '），请 Ctrl+Shift+R 硬刷新'),
+						'warning');
+			}
+		}).catch(function() { /* 读不到版本不影响页面 */ });
+	},
+
+	// ---------- 本地镜像扫描（v0.6.3：不阻塞页面；v0.6.4：全部带前端超时） ----------
+	setImgNote: function(text) {
+		if (this.imgNote) this.imgNote.textContent = text || '';
+	},
+
+	applyImages: function(d, fromCache) {
+		// 兼容老后端的输出形状（v0.6.2 是裸数组）—— 页面被缓存成旧 JS 时至少还能列出镜像
+		var items = (d && d.items) || (Array.isArray(d) ? d : []) || [];
+		this.images = items;
+		if (!this.imgSelect) return;
+		while (this.imgSelect.firstChild)
+			this.imgSelect.removeChild(this.imgSelect.firstChild);
+
+		if (!items.length) {
+			this.imgSelect.appendChild(E('option', { 'value': '' },
+				'（没扫到本地镜像 — U 盘根目录要放 .img / .img.gz / .gz）'));
+		} else {
+			this.imgSelect.appendChild(E('option', { 'value': '' }, '— 选一个 —'));
+			items.forEach(function(it) {
+				this.imgSelect.appendChild(E('option', { 'value': it.path },
+					it.path + '  (' + it.size_mb + ' MiB)'));
+			}.bind(this));
+		}
+
+		// 下拉框 ↔ 地址栏 双向同步（v0.6.5）
+		if (this.srcInput) {
+			var cur = (this.srcInput.value || '').trim();
+			if (cur) {
+				for (var i = 0; i < items.length; i++) {
+					if (items[i].path === cur) { this.imgSelect.value = cur; break; }
+				}
+			} else if (items.length === 1) {
+				// 只扫到一个镜像、地址栏还空着 → 直接填上，省一次点选
+				this.srcInput.value = items[0].path;
+				this.imgSelect.value = items[0].path;
+			}
+		}
+
+		var note = '找到 ' + items.length + ' 个';
+		if (d && d.depth) note += '（深度 ' + d.depth + '）';
+		if (d && d.took !== undefined && d.took !== null) note += '，耗时 ' + d.took + 's';
+		if (d && d.partial) note += ' · ⚠ 扫描超时被截断，只列了已扫到的（把镜像放 U 盘根目录，或点「深扫 3 层」）';
+		if (fromCache) note += ' · 上次结果';
+		this.setImgNote(note);
+
+		if (d && d.roots && !fromCache)
+			this.setDiag('扫描根目录: ' + String(d.roots).replace(/\s+/g, ' ') + '  ·  找到 ' + items.length + ' 个');
+	},
+
+	// 上次扫描的缓存（/tmp/g68-images.json）：秒回，纯为让页面立刻有内容
+	loadCachedImages: function() {
+		var self = this;
+		return execT([ 'images', '--cached' ], 6000).then(function(r) {
+			var d = parseJSON(r.stdout, null);
+			if (d && d.items && d.items.length) self.applyImages(d, true);
+		}).catch(function() { /* 缓存拿不到不影响 */ });
+	},
+
+	scanImages: function(deep) {
+		var self = this;
+		if (this.imgScanning) {
+			ui.addNotification(null, E('p', {}, '上一次扫描还在跑，稍等…'), 'info');
+			return Promise.resolve();
+		}
+		this.imgScanning = true;
+		this.setImgNote(deep ? '正在深扫（最多 3 层，8 秒预算）…' : '正在扫描 U 盘根目录…');
+		// 后端预算 8 秒；前端最多等到 20 秒（预算 + 挂载/JSON 的余量），
+		// 超时就当失败处理，绝不把页面吊死
+		return execT(deep ? [ 'images', '--deep' ] : [ 'images' ], 20000).then(function(r) {
+			var d = parseJSON(r.stdout, null);
+			if (!d) throw new Error('g68-install images 返回的不是 JSON');
+			self.applyImages(d, false);
+		}).catch(function(e) {
+			self.setImgNote('扫描失败/超时：' + errText(e) + ' —— 可点「重新扫描镜像」再试');
+			self.setDiag('扫描失败：' + errText(e));
+		}).then(function() {
+			self.imgScanning = false;
+		});
 	},
 
 	renderDisks: function() {
@@ -107,13 +355,15 @@ return view.extend({
 		if (!this.disks.length) {
 			box.appendChild(E('p', {}, '没扫到磁盘（/sys/block 里没有 sd* / nvme*n* / mmcblk*）。' +
 				'插上 U 盘或确认 NVMe 识别后再点「重新扫描磁盘」。'));
+			this.renderSpace();
 			return;
 		}
 
 		this.disks.forEach(function(d) {
 			var radio = E('input', {
 				'type': 'radio', 'name': 'g68disk', 'value': d.dev,
-				'click': function() { self.sel = d.dev; }
+				// v0.6.7：选中就顺手检测这块盘有没有未分配空间（只读 sysfs，< 100ms）
+				'click': function() { self.sel = d.dev; self.detectSpace(d.dev); self.renderSpace(); }
 			});
 			var plist = (d.parts || []).map(function(p) {
 				return p.name + '(' + p.size + (p.fstype ? ',' + p.fstype : '') + ')';
@@ -127,6 +377,135 @@ return view.extend({
 					(d.parts && d.parts.length) ? ('分区: ' + plist) : '空盘/无分区表')
 			]));
 		});
+		this.renderSpace();
+	},
+
+	// ---------- v0.6.7：未分配空间 → 一键扩容 / 新建 Docker 分区 ----------
+	// 真机场景：页面把镜像 dd 到 NVMe 之后，镜像自带的最后一个分区（rootfs_data）只有 2 GiB，
+	// 盘尾还空着 235 GiB。`g68-install space <盘>` 读 sysfs（只读、< 100ms）报空余，这里自动提示，
+	// 只做一件事：把最后一个分区扩到盘尾（extend）。单独划 Docker 分区让用户进系统后自己在磁盘管理里搞。
+	// 写镜像成功后**自动**跑一次；也可以点按钮手动扩。
+	detectSpace: function(dev, quiet) {
+		var self = this;
+		if (!dev) return Promise.resolve(null);
+		return execT([ 'space', dev ], 8000).then(function(r) {
+			var d = parseJSON(r.stdout, null);
+			if (!d || d.status !== 'ok') return null;
+			self.spaceMap[dev] = d;
+			if (!quiet) self.renderSpace();
+			return d;
+		}).catch(function() { return null; });
+	},
+
+	// 页面一打开就把每块盘的空余探一遍（后端只读 sysfs，几十毫秒）
+	// 这样"刷完镜像再刷新页面"也能立刻看到「还有 235 GiB 未分配」的提示，不用先去点单选框。
+	detectAllSpaces: function() {
+		var self = this, ps = [];
+		(this.disks || []).slice(0, 6).forEach(function(d) {
+			ps.push(self.detectSpace(d.dev, true));
+		});
+		return Promise.all(ps).then(function() { self.renderSpace(); });
+	},
+
+	renderSpace: function() {
+		var box = this.spaceBox, self = this, dev = this.sel;
+		if (!box) return;
+		while (box.firstChild)
+			box.removeChild(box.firstChild);
+
+		if (!dev) {
+			box.appendChild(E('p', { 'style': 'opacity:.85; font-size:.92em' },
+				'↑ 选一块磁盘：这里会自动显示盘尾还有多少未分配空间，可以一键并进最后一个分区，' +
+				'或者先划一个 Docker 分区。'));
+			Object.keys(this.spaceMap).forEach(function(k) {
+				var sd = self.spaceMap[k];
+				if (sd && sd.status === 'ok' && sd.free_mb >= 1024) {
+					box.appendChild(E('p', { 'style': 'font-size:.92em' }, [
+						E('strong', {}, '⚠ /dev/' + k + ' 盘尾还有 ' + (sd.free_mb / 1024).toFixed(1) + ' GiB 未分配'),
+						' —— 选上它就能一键扩容（或先划 Docker 分区）'
+					]));
+				}
+			});
+			return;
+		}
+		var d = this.spaceMap[dev];
+		if (!d) {
+			box.appendChild(E('p', { 'style': 'opacity:.85' }, '正在检测 /dev/' + dev + ' 的未分配空间…'));
+			return;
+		}
+		var freeGiB = (d.free_mb / 1024).toFixed(1);
+		if (!d.free_sectors || d.free_mb < 1) {
+			box.appendChild(E('p', { 'style': 'opacity:.85' },
+				'/dev/' + dev + '（' + d.table + '）：盘尾没有未分配空间（最后分区 /dev/' + d.last_part + '）。'));
+			return;
+		}
+
+		box.appendChild(E('p', {}, [
+			E('strong', {}, '未分配空间：'),
+			'/dev/' + dev + ' 盘尾还有 ' + E('strong', {}, freeGiB + ' GiB'),
+			' 没分区（最后分区 ', E('code', {}, '/dev/' + d.last_part),
+			' 是 ' + (d.last_fs || '未知') + ' / ' + d.last_size_mb + ' MiB）'
+		]));
+
+		if (!d.growable) {
+			var why = d.last_in_use ? ('目标分区正在使用：' + d.last_in_use + ' —— 先 unmount 再扩')
+				: '（最后一个分区不是 ext2/3/4，或盘尾空余太小 —— 一键扩容只支持 ext2/3/4）';
+			box.appendChild(E('p', { 'style': 'opacity:.85' }, why));
+			return;
+		}
+
+		box.appendChild(E('p', {}, [
+			E('button', {
+				'class': 'cbi-button cbi-button-action important',
+				'click': ui.createHandlerFn(this, function() { return self.handleGrow(); })
+			}, '把 ' + freeGiB + ' GiB 全部并入 /dev/' + d.last_part)
+		]));
+		box.appendChild(E('div', { 'style': 'opacity:.8; font-size:.9em' },
+			'扩容 = 改分区表（sfdisk）→ e2fsck -p + resize2fs，ext4 就地扩、数据保留，别断电。'
+			+ '目标分区必须先 unmount（脚本会检查，在用就拒绝，不会去卸别人的分区）。'
+			+ '要单独的 Docker 分区请在系统里用磁盘管理自己划 —— 这里只负责把最后一个分区扩到最大。'));
+	},
+
+	handleGrow: function() {
+		var self = this, dev = this.sel;
+		if (!dev) return Promise.resolve();
+		var d = this.spaceMap[dev] || {};
+		if (!d.growable) {
+			ui.addNotification(null, E('p', {}, '这块盘现在不能扩容（最后分区不是 ext2/3/4 / 没有空余 / 分区在用）'), 'warning');
+			return Promise.resolve();
+		}
+		return ui.showModal('分区扩容 /dev/' + dev, [
+			E('p', {}, '把 /dev/' + d.last_part + ' 从 ' + d.last_size_mb + ' MiB 扩到最大（吃掉 '
+				+ (d.free_mb / 1024).toFixed(1) + ' GiB）'),
+			E('ul', {}, [
+				E('li', {}, '改分区表（sfdisk -N ' + d.last_num + '）→ e2fsck -p → resize2fs'),
+				E('li', {}, 'ext4 扩容就地做、数据保留；', E('strong', {}, '过程中不要断电')),
+				E('li', {}, '分区在用会被拒绝（脚本不会去卸载别人的分区）')
+			]),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, '返回（不做任何改动）'),
+				' ',
+				E('button', { 'class': 'btn cbi-button-negative', 'click': ui.createHandlerFn(self, function() {
+					ui.hideModal();
+					return self.startGrow(dev);
+				}) }, '确认扩容')
+			])
+		]);
+	},
+
+	startGrow: function(dev) {
+		var self = this;
+		this.lastOp = 'grow';
+		this.growPending = true;
+		this.growDone = false;
+		ui.addNotification(null, E('p', {}, '已开始扩容 /dev/' + dev + ' —— 请勿重启、不要断电（e2fsck + resize2fs 需要时间），进度看下面'), 'info');
+		this.renderStatus();
+		return execT([ 'grow', dev, '--bg' ], 15000).then(function() {
+			return self.pollStatus();
+		}).catch(function(e) {
+			ui.addNotification(null, E('p', {}, '启动扩容失败: ' + errText(e)), 'error');
+			self.setDiag('启动扩容失败：' + errText(e));
+		});
 	},
 
 	renderStatus: function() {
@@ -134,10 +513,16 @@ return view.extend({
 		while (box.firstChild)
 			box.removeChild(box.firstChild);
 
+		// 正在扩容（自动扩容刚排上队也算）：st.op 由后端写（/tmp/g68-install.op），
+		// 页面刷新后不知道 lastOp 也能认出来。
+		var op = st.op || this.lastOp || '';
+		var growBusy = this.growPending || (st.running && op === 'grow');
 		var pct = Math.max(0, Math.min(100, parseInt(st.percent || '0', 10) || 0));
 		var line = st.running ? ('正在执行: ' + (st.progress || '…') + '（' + pct + '%）')
 			: (st.exit && st.exit !== '0' && st.exit !== '-' ? ('上次失败，退出码 ' + st.exit)
 				: (st.exit === '0' ? '上次执行：完成' : '空闲'));
+		if (growBusy)
+			line += ' —— 正在扩容，请勿重启、不要断电（盘越大越久，可能几分钟）';
 
 		box.appendChild(E('p', {}, line));
 		box.appendChild(E('div', {
@@ -149,35 +534,124 @@ return view.extend({
 					'; transition:width .3s'
 			})
 		]));
+
+		// v0.6.8：扩容进行中的大号提示（别再让人以为卡住去点重启）
+		if (growBusy) {
+			box.appendChild(E('p', {
+				'style': 'background:#fff3cd; border:1px solid #f0c36d; padding:.6em .8em; ' +
+					'border-radius:4px; margin:.4em 0; font-size:1.02em'
+			}, [
+				E('strong', {}, '⏳ 正在扩容文件系统（e2fsck + resize2fs）——请勿重启、不要断电。'),
+				E('br'), '大分区（几百 GiB）这一步要做几分钟，页面每 3 秒自动刷新；' +
+					'完成后这里会出现「重启进入新系统（扩容已完成）」按钮，届时再重启。'
+			]));
+		}
+
 		box.appendChild(E('pre', {
 			'style': 'max-height:22em; overflow:auto; padding:.6em; background:#111; color:#ddd; font-size:12px'
 		}, st.log_tail || '(暂无日志)'));
 
-		if (!st.running && st.exit === '0') {
+		// 重启按钮的显示条件（v0.6.8 收紧）：
+		//   · 后台必须确实空闲（running=false）且上次成功（exit=0）
+		//   · **不能**有排队中/进行中的扩容（growPending / st.op=grow 且还在跑）
+		//   · 自动扩容成功后才显示，按钮文字写明「扩容已完成」
+		var growOk = this.growDone || (op === 'grow' && !st.running && st.exit === '0');
+		if (!st.running && !this.growPending && st.exit === '0') {
 			box.appendChild(E('p', {}, [
 				E('button', {
 					'class': 'cbi-button cbi-button-action important',
 					'click': ui.createHandlerFn(this, 'handleReboot')
-				}, '重启进入新系统')
+				}, growOk ? '重启进入新系统（扩容已完成）' : '重启进入新系统')
 			]));
 		}
 	},
 
+	// 每 3 秒查一次进度。**上一次没回来就跳过这一拍**：
+	// 否则 rpcd 一卡，挂住的请求会越攒越多，把浏览器每主机的 6 条连接占满。
 	pollStatus: function() {
 		var self = this;
-		return fs.exec(EXEC, [ 'status' ]).then(function(r) {
-			self.status = parseJSON(r.stdout, {});
+		if (this.pollBusy) return Promise.resolve();
+		this.pollBusy = true;
+		return execT([ 'status' ], 8000).then(function(r) {
+			var st = parseJSON(r.stdout, {});
+			var wasRunning = self.lastRunning;
+			self.status = st;
+			self.lastRunning = !!st.running;
 			self.renderStatus();
-		}).catch(function() { /* 忽略：下一轮再试 */ });
+			// v0.6.7：后台任务跑完 → 重新看一眼空余空间
+			//   写镜像成功 → **自动**把最后一个分区扩到最大（用户要求：默认就扩开）
+			//   扩容成功/失败 / 其它失败 → 给明确提示
+			if (wasRunning && !st.running) {
+				var op = self.lastOp;
+				if (st.exit === '0' && self.sel) {
+					// v0.6.8：写镜像成功 → **先**挂上「扩容排队」标记再异步探空余；
+					//   探测的这几十~几百毫秒里也绝不能渲染出「重启进入新系统」按钮
+					//   （真机反馈：扩容还没开始就差点点了重启）。
+					if (op === 'image') {
+						self.growPending = true;
+						self.growDone = false;
+						self.renderStatus();
+					}
+					self.detectSpace(self.sel).then(function(d) {
+						if (op === 'image' && d && d.growable) {
+							ui.addNotification(null, E('p', {},
+								'镜像写完，正在自动把 /dev/' + d.last_part + ' 扩到最大（+' +
+								(d.free_mb / 1024).toFixed(1) + ' GiB）—— e2fsck + resize2fs 需要时间' +
+								'（几百 GiB 可能几分钟）：请勿重启、不要断电；完成后这里会出现' +
+								'「重启进入新系统（扩容已完成）」'), 'info');
+							return self.startGrow(self.sel);
+						}
+						if (op === 'image') {
+							self.growPending = false;
+							self.renderStatus();
+						}
+						if (op === 'grow' && d) {
+							self.growPending = false;
+							self.growDone = true;
+							ui.addNotification(null, E('p', {},
+								'分区扩容完成：/dev/' + d.last_part + ' 现在 ' + d.last_size_mb + ' MiB，' +
+								'盘尾还剩 ' + (d.free_mb / 1024).toFixed(1) + ' GiB —— 现在可以安全重启了'), 'info');
+							self.renderStatus();
+						} else if (d && d.growable) {
+							ui.addNotification(null, E('p', {},
+								'检测到 /dev/' + self.sel + ' 还有 ' + (d.free_mb / 1024).toFixed(1) +
+								' GiB 未分配 —— 点上面的「全部并入 /dev/' + d.last_part + '」扩容'), 'info');
+						} else if (d && d.last_in_use) {
+							ui.addNotification(null, E('p', {},
+								'/dev/' + d.last_part + ' 正在使用（' + d.last_in_use + '），扩容被跳过'), 'warning');
+						}
+					});
+				} else if (st.exit && st.exit !== '0' && st.exit !== '-') {
+					self.growPending = false;
+					self.growDone = false;
+					self.renderStatus();
+					if (self.lastOp === 'grow' || st.op === 'grow') {
+						ui.addNotification(null, E('p', {},
+							'扩容没有完成（退出码 ' + st.exit + '）—— 不会强行重启；看下面日志，' +
+							'重启后可在页面重新点「把 N GiB 全部并入 /dev/…」再试'), 'warning');
+					} else {
+						self.setDiag('上一次操作失败（退出码 ' + st.exit + '）—— 看下面的日志尾部');
+					}
+				}
+			}
+		}).catch(function(e) {
+			self.setDiag('进度查询失败：' + errText(e) + '（页面其它功能不受影响）');
+		}).then(function() {
+			self.pollBusy = false;
+		});
 	},
 
 	handleRefresh: function() {
 		var self = this;
 		return this.load().then(function(data) {
 			self.disks = (data && data[0]) || [];
+			self.status = (data && data[1]) || {};
 			self.sel = null;
 			self.renderDisks();
-			ui.addNotification(null, E('p', {}, '已重新扫描：' + self.disks.length + ' 块磁盘'), 'info');
+			self.renderStatus();
+			ui.addNotification(null, E('p', {}, '已重新扫描：' + self.disks.length + ' 块磁盘（U 盘镜像在后台再扫一遍，扫完自动列出来）'), 'info');
+			// 镜像扫描不 await：先让磁盘列表出来，扫盘在后台做
+			self.scanImages(false);
 		});
 	},
 
@@ -212,11 +686,49 @@ return view.extend({
 
 	startInstall: function(dev) {
 		var self = this;
+		this.lastOp = 'install';
 		ui.addNotification(null, E('p', {}, '已开始安装 /dev/' + dev + '，进度看下面'), 'info');
-		return fs.exec(EXEC, [ 'install', dev, '--bg' ]).then(function() {
+		return execT([ 'install', dev, '--bg' ], 15000).then(function() {
 			return self.pollStatus();
 		}).catch(function(e) {
-			ui.addNotification(null, E('p', {}, '启动安装失败: ' + (e && e.message ? e.message : e)), 'error');
+			ui.addNotification(null, E('p', {}, '启动安装失败: ' + errText(e)), 'error');
+			self.setDiag('启动安装失败：' + errText(e));
+		});
+	},
+
+	// v0.6.5：镜像来源只有「镜像地址」输入框这一个地方（http:// 链接 或 本地全路径）。
+	// 下拉框选中会自动填进这一格，所以这里**只读 srcInput**；imgSelect 仅作兜底。
+	imageSource: function() {
+		var v = (this.srcInput && this.srcInput.value || '').trim();
+		if (v) return v;
+		return (this.imgSelect && this.imgSelect.value || '').trim();
+	},
+
+	// 填完本地路径核对一下在不在、多大（只读 stat，不读文件内容；5 秒超时当查不到）
+	probePath: function() {
+		var self = this;
+		var p = (this.srcInput && this.srcInput.value || '').trim();
+		if (!this.srcNote) return Promise.resolve();
+		if (!p) { this.srcNote.textContent = ''; return Promise.resolve(); }
+		if (/^https?:\/\//i.test(p)) {
+			this.srcNote.textContent = '（http 链接）';
+			return Promise.resolve();
+		}
+		if (p.charAt(0) !== '/') {
+			this.srcNote.textContent = '（既不是 http:// 链接，也不是以 / 开头的本地全路径）';
+			return Promise.resolve();
+		}
+		this.srcNote.textContent = '（核对中…）';
+		return execT([ 'probe', p ], 5000).then(function(r) {
+			var d = parseJSON(r.stdout, null);
+			if (!d) throw new Error('probe 返回的不是 JSON');
+			if (d.exists) {
+				self.srcNote.textContent = '（本地文件存在，' + d.size_mb + ' MiB）';
+			} else {
+				self.srcNote.textContent = '（⚠ 板子上找不到这个文件 —— 路径/挂载点再看一下，或点「重新扫描镜像」）';
+			}
+		}).catch(function(e) {
+			self.srcNote.textContent = '（核对失败：' + errText(e) + '）';
 		});
 	},
 
@@ -226,17 +738,17 @@ return view.extend({
 			ui.addNotification(null, E('p', {}, '先在第 1 步选一块目标磁盘'), 'warning');
 			return Promise.resolve();
 		}
-		var url = (this.urlInput && this.urlInput.value || '').trim();
-		var local = (this.imgSelect && this.imgSelect.value || '').trim();
-		var src = url || local;
+		var src = this.imageSource();
 		if (!src) {
-			ui.addNotification(null, E('p', {}, '镜像来源没填：写个 http:// 地址，或选一个本地镜像文件'), 'warning');
+			ui.addNotification(null, E('p', {}, '镜像来源没填：在「镜像地址」里写 http:// 链接或本地全路径（也可以从下拉框选一个）'), 'warning');
 			return Promise.resolve();
 		}
+		var isUrl = /^https?:\/\//i.test(src);
+		var kind = isUrl ? 'http 链接' : (src.charAt(0) === '/' ? '本地文件' : '⚠ 既不是 http:// 也不是 / 开头，写盘会失败');
 
 		return ui.showModal('确认整盘写入 /dev/' + dev, [
 			E('p', {}, '下面把镜像整盘 dd 到 /dev/' + dev + '，该盘所有数据/分区表都会被覆盖。'),
-			E('p', {}, [ E('strong', {}, '镜像来源：'), E('code', {}, src) ]),
+			E('p', {}, [ E('strong', {}, '镜像来源：'), E('code', {}, src), E('span', {}, '  （' + kind + '）') ]),
 			E('p', { 'class': 'cbi-map-descr' },
 				'写入完成后按镜像自带的引导方式启动；若该镜像没有 U-Boot 可识别的引导配置，' +
 				'就要靠它自己的内核/引导（extlinux.conf / boot.scr）—— 写完后点「重启进入新系统」试。'),
@@ -256,17 +768,27 @@ return view.extend({
 
 	startImage: function(src, dev) {
 		var self = this;
+		this.lastOp = 'image';
 		ui.addNotification(null, E('p', {}, '已开始写镜像到 /dev/' + dev), 'info');
-		return fs.exec(EXEC, [ 'image', src, dev, '--bg' ]).then(function() {
+		return execT([ 'image', src, dev, '--bg' ], 15000).then(function() {
 			return self.pollStatus();
 		}).catch(function(e) {
-			ui.addNotification(null, E('p', {}, '启动写镜像失败: ' + (e && e.message ? e.message : e)), 'error');
+			ui.addNotification(null, E('p', {}, '启动写镜像失败: ' + errText(e)), 'error');
+			self.setDiag('启动写镜像失败：' + errText(e));
 		});
 	},
 
 	handleReboot: function() {
+		var st = this.status || {};
+		// v0.6.8：后台还在跑（尤其是扩容 e2fsck/resize2fs）时，重启按钮不该出现；
+		//   万一被点到也直接拒绝，绝不「强行重启」。
+		if (st.running || this.growPending || st.op === 'grow' && st.exit !== '0') {
+			ui.addNotification(null, E('p', {},
+				'后台任务还在跑（扩容中），现在不能重启 —— 等它完成，页面会自动出现可点的重启按钮'), 'warning');
+			return Promise.resolve();
+		}
 		return ui.showModal('重启', [
-			E('p', {}, '确认重启？重启后 SPI 里的应急系统仍然在，U-Boot 会先试 U 盘 / eMMC / NVMe。'),
+			E('p', {}, '确认重启？重启不会自动发生，只有点「确认重启」才会。重启后 SPI 里的应急系统仍然在，U-Boot 会先试 U 盘 / eMMC / NVMe。'),
 			E('div', { 'class': 'right' }, [
 				E('button', { 'class': 'btn', 'click': ui.hideModal }, '先不重启'),
 				' ',
@@ -275,7 +797,7 @@ return view.extend({
 					'click': ui.createHandlerFn(this, function() {
 						ui.hideModal();
 						return fs.exec('/sbin/reboot', []).catch(function(e) {
-							ui.addNotification(null, E('p', {}, '重启失败: ' + (e && e.message ? e.message : e)), 'error');
+							ui.addNotification(null, E('p', {}, '重启失败: ' + errText(e)), 'error');
 						});
 					})
 				}, '确认重启')

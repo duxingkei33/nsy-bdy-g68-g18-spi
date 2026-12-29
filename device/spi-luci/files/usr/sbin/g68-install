@@ -5,12 +5,19 @@
 #    g68-install list                    磁盘列表（JSON）
 #    g68-install install <盘名> [--bg]   把本应急系统装到该盘（GPT + ext4 + 内核/dtb + extlinux）
 #    g68-install image <url|路径> <盘名> [--bg]   整盘写入现成 .img / .img.gz
-#    g68-install images                  本地能找到的镜像文件（JSON，/mnt /media /root /tmp 里的 *.img*）
+#    g68-install images [--deep] [--cached] [--nomount] [--budget N]
+#                                        本地能找到的镜像文件（JSON；先扫已挂载的挂载点根目录，
+#                                        一个都没扫到才把 U 盘分区只读挂到 /mnt/mediaN 再扫；
+#                                        默认只扫挂载点根目录 + 8 秒预算，超时返回已扫到的）
 #    g68-install status                  上次/当前操作进度（JSON，给网页轮询）
+#    g68-install probe <路径>             本地文件在不在/多大（JSON；页面输入框失焦核对用）
+#    g68-install space <盘名>             盘尾还有多少未分配空间（JSON，只读；页面自动检测用）
+#    g68-install grow <盘名> [--bg]       把最后一个分区扩到盘尾（幂等；分区在用 → FAIL，不 umount）
+#    g68-install diag                     一键自检（纯文本；"页面转圈/扫不到镜像"先跑它）
 #    g68-install log [行数]               日志尾部
 #
-#  安装逻辑全部复用 /usr/local/bin/g68-installer.sh 里的 install_core（和 A 方案
-#  的 dialog 向导同一套代码），这里只负责「不需要人点」的编排 + 状态输出。
+#  安装逻辑全部在 /usr/local/bin/g68-installer.sh 的 install_core 里（device/spi-common），
+#  这里只负责「不需要人点」的编排 + 状态输出。
 # =============================================================================
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -21,10 +28,23 @@ export G68_INSTALLER_LIB
 LOG=/tmp/g68-install.log
 PIDF=/tmp/g68-install.pid
 STAT=/tmp/g68-install.state
+OPF=/tmp/g68-install.op       # v0.6.8：正在跑/上次跑的是哪个动作（image/install/grow）→ 页面据此判断「扩容中别重启」
+IMGCACHE=/tmp/g68-images.json
+PROCMOUNTS=${G68_PROC_MOUNTS:-/proc/mounts}
 export LOG
 
 jsq() { sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r'; }
 tail_log() { tail -n "${1:-40}" "$LOG" 2>/dev/null | jsq; }
+
+# 把 /dev/sda1、/dev/nvme0n1p1 这类名字归一成"整盘"名（sda / nvme0n1）
+disk_of() {
+	_dn=${1##*/}; _dp=$(readlink -f "/sys/class/block/$_dn" 2>/dev/null)
+	if [ -n "$_dp" ]; then
+		_dpar=$(basename "$(dirname "$_dp")")
+		[ "$_dpar" = block ] || _dn="$_dpar"
+	fi
+	printf '%s\n' "$_dn"
+}
 
 json_disks() {
 	sep=''
@@ -46,7 +66,7 @@ json_disks() {
 			pn=${p##*/}
 			psz=$(cat "$p/size" 2>/dev/null || echo 0)
 			pgb=$(awk -v s="$psz" 'BEGIN { if (s/2048 >= 1024) printf "%.0fG", s/2097152; else printf "%.0fM", s/2048 }')
-			pfst=$(blkid "/dev/$pn" 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')
+			pfst=$(blkid_type "/dev/$pn")
 			parts="${parts}${psep}{\"name\":\"${pn}\",\"size\":\"${pgb}\",\"fstype\":\"${pfst}\"}"
 			psep=','
 		done
@@ -79,24 +99,172 @@ progress_pct() {
 status_json() {
 	run=false; is_running && run=true
 	rc=$(cat "$STAT" 2>/dev/null || echo -)
-	printf '{"running":%s,"step":"%s","percent":%s,"progress":"%s","exit":"%s","log_tail":"%s"}\n' \
+	op=$(cat "$OPF" 2>/dev/null || echo -)
+	printf '{"running":%s,"step":"%s","percent":%s,"progress":"%s","exit":"%s","op":"%s","log_tail":"%s"}\n' \
 		"$run" "$(progress_line | awk '{print $1}' | jsq)" "$(progress_pct)" \
-		"$(progress_line | jsq)" "$rc" "$(tail_log 25)"
+		"$(progress_line | jsq)" "$rc" "$(printf '%s' "$op" | jsq)" "$(tail_log 25)"
+}
+
+# 把 U 盘/读卡器上的分区**只读**挂上来 —— B 方案的 rootfs 没装 block-mount，
+# 插上 U 盘 /mnt 是空的（v0.6 上板就是"网页扫不到我 U 盘里的镜像"）。
+# 挂到 /mnt/mediaN，失败就安静跳过（NTFS 之类内核没驱动的文件系统）。
+#
+# v0.6.4 起 mount 用 tmo_run 套超时（默认 5 秒）—— v0.6.3 用的是 `timeout 5 mount …`，
+# 而 busybox **没有 timeout 命令**（rootfs 里实测为空）→ 那个"5 秒超时"在板上是空操作，
+# 脏分区/FAT 坏链让 mount 卡在 D 状态时整个扫描再也回不来（页面就一直转圈）。
+# 只挂 sd*（U 盘/读卡器）；**不动 mmcblk* / nvme*（板载 eMMC、NVMe 上是用户自己的系统，
+# 不该被我们只读挂上，更不该在写镜像时被挂载占着）。
+G68_MOUNT_TIMEOUT=${G68_MOUNT_TIMEOUT:-5}
+
+mount_ro() {   # mount_ro <设备> <挂载点>；带超时，0=挂上了
+	tmo_run "$G68_MOUNT_TIMEOUT" /dev/null \
+		mount -o ro,nosuid,nodev "$1" "$2"
+}
+
+mount_media() {
+	i=0; _mf=0
+	for d in /dev/sd*[0-9]; do
+		[ -b "$d" ] || continue
+		# 已经挂着的不重复挂
+		awk -v d="$d" '$1==d{f=1} END{exit !f}' "$PROCMOUNTS" 2>/dev/null && continue
+		m="/mnt/media$i"
+		mkdir -p "$m" 2>/dev/null || continue
+		if mount_ro "$d" "$m"; then
+			i=$((i + 1))
+		else
+			rmdir "$m" 2>/dev/null
+			_mf=1
+		fi
+	done
+	[ "$_mf" = 0 ]
+}
+
+# 已经挂好的外接设备挂载点（用户自己挂的 /mnt/0、上次扫描留下的 /mnt/mediaN、block-mount 挂的）
+mounted_roots() {
+	awk '$1 ~ /^\/dev\/(sd|nvme|mmcblk)/ {print $2}' "$PROCMOUNTS" 2>/dev/null
+}
+
+# 扫描的"根目录"清单（按优先级）：
+#   1) /proc/mounts 里外接设备的挂载点（装了 block-mount / 手工 mount 到别处的）
+#   2) 我们自己的 /mnt/mediaN
+#   3) /mnt /media /root /tmp 兜底（镜像直接拷在系统盘 /tmp 的情况）
+#   G68_IMAGE_ROOTS：测试/调试用，直接指定根目录（跳过 mount，见 test-g68-scan.sh）
+image_roots() {
+	if [ -n "${G68_IMAGE_ROOTS:-}" ]; then
+		printf '%s\n' $G68_IMAGE_ROOTS
+		return 0
+	fi
+	{
+		mounted_roots
+		for r in /mnt/media* /mnt /media /root /tmp; do [ -d "$r" ] && printf '%s\n' "$r"; done
+	} | awk '!seen[$0]++'
+}
+
+# 扫一批根目录：把 *.img / *.gz（大小写不敏感）追加进 $4。
+#   $1=根目录清单文件  $2=深度  $3=截止 epoch  $4=输出文件
+#   被预算截断/某个根目录超时就打印 "1"（partial）。
+#   每个根目录各自套 tmo_run（到点只 kill 不 wait），一个卡住的挂载点不会拖垮整轮扫描。
+scan_roots() {
+	_sr_depth="$2"; _sr_end="$3"; _sr_out="$4"
+	_sr_part=0
+	while IFS= read -r r; do
+		[ -n "$r" ] && [ -d "$r" ] || continue
+		_sr_rem=$(( _sr_end - $(date +%s) ))
+		if [ "$_sr_rem" -le 0 ]; then _sr_part=1; break; fi
+		_sr_one=/tmp/g68-scan.$$.out
+		: > "$_sr_one"
+		if ! tmo_run "$_sr_rem" "$_sr_one" find "$r" -maxdepth "$_sr_depth" -type f \
+			\( -iname '*.img' -o -iname '*.gz' \); then
+			_sr_part=1
+		fi
+		cat "$_sr_one" >> "$_sr_out" 2>/dev/null
+		rm -f "$_sr_one"
+		[ "$_sr_part" = 1 ] && break
+	done < "$1"
+	[ "$_sr_part" = 1 ] && printf '1'
+	return 0
 }
 
 # 本地镜像文件（网页里给个下拉选，省得手打路径）
+#   v0.6.4 起（先扫已挂载的，秒回；没有才去挂 U 盘）：
+#   · 第一轮只扫**已经挂好**的根目录（用户自己挂的 /mnt/0、上次留下的 /mnt/mediaN）——0 挂载开销
+#   · 第一轮一个都没扫到 → 才 mount U 盘分区（每个分区 5s 超时）再扫一轮（--nomount 可关）
+#   · 默认只扫**挂载点根目录**（maxdepth 1）—— U 盘根目录抓 *.img / *.gz，秒回
+#   · 带**时间预算**（默认 8 秒）：超时先返回已经扫到的（partial:true），绝不卡死页面
+#   · --deep    扫到 3 层（老行为；U 盘文件多时几十秒，只在根目录没找到时才用）
+#   · --cached  直接吐上次结果（页面先秒开，后台再重扫）
+#   · --budget N  时间预算（秒），也可用环境变量 G68_SCAN_BUDGET
+#   · 大小写不敏感：U 盘上常见 IMG.GZ / xxx.IMG
+#   · 最多列 20 个；结果写缓存 $IMGCACHE
 json_images() {
-	sep=''
-	printf '['
-	for f in /mnt/*.img /mnt/*.img.gz /media/*/*.img /media/*/*.img.gz \
-		/media/*.img /media/*.img.gz /root/*.img /root/*.img.gz /tmp/*.img /tmp/*.img.gz; do
-		[ -f "$f" ] || continue
-		sz=$(wc -c < "$f" 2>/dev/null || echo 0)
-		mb=$(awk -v s="$sz" 'BEGIN { printf "%.0f", s / 1048576 }')
-		printf '%s{"path":"%s","size_mb":%s}' "$sep" "$(printf '%s' "$f" | jsq)" "$mb"
-		sep=','
+	deep=0; use_cache=0; nomount=0; budget=${G68_SCAN_BUDGET:-8}
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--deep)   deep=1 ;;
+			--cached) use_cache=1 ;;
+			--nomount) nomount=1 ;;
+			--budget) shift; budget=${1:-8} ;;
+		esac
+		shift
 	done
-	printf ']\n'
+	case "$budget" in ''|*[!0-9]*) budget=8 ;; esac
+
+	if [ "$use_cache" = 1 ]; then
+		if [ -s "$IMGCACHE" ]; then
+			cat "$IMGCACHE"
+		else
+			printf '{"status":"empty","cached":true,"partial":false,"count":0,"items":[]}\n'
+		fi
+		return 0
+	fi
+
+	_t0=$(date +%s)
+	_end=$(( _t0 + budget ))
+	depth=1; [ "$deep" = 1 ] && depth=3
+
+	cand=/tmp/g68-images.$$.lst
+	rootsf=/tmp/g68-images.$$.roots
+	: > "$cand"
+	image_roots > "$rootsf"
+	partial=false
+	[ "$(scan_roots "$rootsf" "$depth" "$_end" "$cand")" = 1 ] && partial=true
+
+	# 第一轮（已挂载的）一个都没扫到、预算还剩、也没被截断 → 挂 U 盘分区再扫一轮
+	if [ "$nomount" = 0 ] && [ ! -s "$cand" ] && [ "$partial" = false ] \
+	   && [ $(( _end - $(date +%s) )) -gt 0 ] && [ -z "${G68_IMAGE_ROOTS:-}" ]; then
+		# 挂载超时/失败也算"被截断"：页面上要明确提示"有的分区没挂上/没扫完"
+		mount_media || partial=true
+		image_roots > "$rootsf"
+		[ "$(scan_roots "$rootsf" "$depth" "$_end" "$cand")" = 1 ] && partial=true
+	fi
+
+	roots=$(grep -v '^$' "$rootsf" 2>/dev/null)
+	sort -u "$cand" > "$cand.s" 2>/dev/null || cp -f "$cand" "$cand.s" 2>/dev/null
+
+	items=/tmp/g68-images.$$.json
+	: > "$items"
+	n=0
+	while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		# 用 ls -ln 拿大小：**不能**用 `wc -c < 文件` —— 那是把 1~2GB 的镜像整份读一遍，
+		# U 盘上要几十秒（v0.6.3 真机上"扫盘很慢"的元凶之一）
+		sz=$(ls -ln "$f" 2>/dev/null | awk '{print $5}')
+		case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+		printf '{"path":"%s","size_mb":%s,"size_bytes":%s}\n' \
+			"$(printf '%s' "$f" | jsq)" "$(( sz / 1048576 ))" "$sz" >> "$items"
+		n=$((n + 1))
+		[ "$n" -ge 20 ] && break
+	done < "$cand.s"
+
+	took=$(( $(date +%s) - _t0 ))
+	json=$(printf '{"status":"ok","cached":false,"partial":%s,"depth":%s,"budget":%s,"took":%s,"count":%s,"roots":"%s","items":[%s]}' \
+		"$partial" "$depth" "$budget" "$took" "$n" \
+		"$(printf '%s' "$roots" | tr '\n' ' ' | jsq)" \
+		"$(awk 'NR>1{printf ","} {printf "%s", $0}' "$items" 2>/dev/null)")
+	printf '%s\n' "$json"
+	# 缓存：下次打开页面先秒开这个（"--cached"），再后台重扫
+	printf '%s\n' "$json" > "$IMGCACHE.tmp" 2>/dev/null && mv "$IMGCACHE.tmp" "$IMGCACHE" 2>/dev/null
+	rm -f "$cand" "$cand.s" "$items"
 }
 
 # ---- install / image 的实际动作（由 --bg 时在后台跑） ----
@@ -125,26 +293,94 @@ run_image() {
 	: > "$LOG"
 	[ -b "/dev/$pick" ] || { echo "没有 /dev/$pick" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
 	dev="/dev/$pick"
-	progress "1/1 write-image $src -> $dev"
-	log "g68-install image: $src -> $dev"
+
 	case "$src" in
 		http://*|https://*)
+			progress "1/1 write-image $src -> $dev"
+			log "g68-install image: $src -> $dev"
 			case "$src" in
-				*.gz) wget -q -O - "$src" 2>>"$LOG" | gzip -dc | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
-				*)    wget -q -O - "$src" 2>>"$LOG" | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+				*.[gG][zZ]) { wget -q -O - "$src" 2>>"$LOG" || echo "WGET_FAIL" >>"$LOG"; } |
+					    { gzip -dc || echo "GZIP_FAIL" >>"$LOG"; } | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+				*)          { wget -q -O - "$src" 2>>"$LOG" || echo "WGET_FAIL" >>"$LOG"; } |
+					    dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
 			esac
 			rc=$?
 			;;
 		*)
 			[ -f "$src" ] || { echo "找不到本地镜像 $src" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
+			# 先判断**源文件在哪块盘**：
+			#   · 源盘 == 目标盘 → 必须先整份拷到 /tmp（tmpfs）再从副本写。
+			#     直接"读源盘 → 写同一块盘"是自杀：边读边 dd 写进去的是自己刚覆盖的数据，
+			#     镜像必坏（还可能把源盘读坏）。拷的是**压缩包原件**（不先解压）。
+			#   · 源盘 ≠ 目标盘（典型：镜像在 U 盘 /dev/sdb，目标是 /dev/sda）→ 直接流式读，
+			#     不占内存（/tmp 只有内存一半，大 gz 根本放不下），也不用白拷一趟。
+			_srcdev=$(df -P "$src" 2>/dev/null | awk 'NR==2{print $1}')
+			_sd=""; _same=1
+			if [ -n "$_srcdev" ]; then
+				_sd=$(disk_of "$_srcdev")
+				case "$_srcdev" in
+					/*) [ "$_sd" = "$(disk_of "/dev/$pick")" ] || _same=0 ;;
+					*)  _same=1 ;;   # 认不出源在哪块盘（overlay/tmpfs…）→ 保守走拷贝
+				esac
+			fi
+			if [ "$_same" = 0 ]; then
+				progress "1/1 write-image $src -> $dev"
+				log "本地镜像 $src 在 $_srcdev（整盘 $_sd）≠ 目标盘 /dev/$pick → 直接流式写，不拷 /tmp"
+				case "$src" in
+					*.[gG][zZ]) { gzip -dc "$src" 2>>"$LOG" || echo "GZIP_FAIL" >>"$LOG"; } | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+					*)          dd if="$src" of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+				esac
+				rc=$?
+			else
+			_sz=$(wc -c < "$src" 2>/dev/null || echo 0)
+			df -k /tmp >>"$LOG" 2>&1
+			_avail=$(df -k /tmp 2>/dev/null | awk 'NR==2{print $4*1024}')
+			case "$_avail" in ''|*[!0-9]*) _avail=0 ;; esac
+			log "本地镜像 $src（$_sz 字节）与目标盘同一块（${_sd:-未知}），/tmp 可用 $_avail 字节 → 先拷到 /tmp"
+			# 只有确认"放不下"才拒；df 读不出可用空间（0）时照拷，让 cp 自己去撞 ENOSPC
+			if [ "$_avail" -gt 0 ] && [ "$_sz" -gt "$_avail" ]; then
+				log "FAIL: /tmp 放不下（需要 $_sz，可用 $_avail）→ 改用 http:// 来源，或换更小的镜像"
+				echo 2 > "$STAT"; exit 2
+			fi
+			_tmpcopy="/tmp/g68-image.$$"
+			progress "1/2 copy-image $src -> $_tmpcopy"
+			if ! cp "$src" "$_tmpcopy" >>"$LOG" 2>&1; then
+				log "FAIL: 拷贝到 $_tmpcopy 失败"; rm -f "$_tmpcopy"; echo 2 > "$STAT"; exit 2
+			fi
+			_tmpsz=$(wc -c < "$_tmpcopy" 2>/dev/null || echo 0)
+			if [ "$_tmpsz" != "$_sz" ]; then
+				log "FAIL: 副本大小不符（$_tmpsz != $_sz）"; rm -f "$_tmpcopy"; echo 2 > "$STAT"; exit 2
+			fi
+			# 副本已在内存里 → 先卸掉外接挂载（/mnt/mediaN + 用户自己挂的 /mnt/0 之类），
+			# 写盘期间不能有挂载占着同一块盘（否则是"写自己正在用的文件系统"）
+			for _m in /mnt/media* $(mounted_roots); do
+				[ -d "$_m" ] || continue
+				umount "$_m" 2>/dev/null
+				case "$_m" in /mnt/media*) rmdir "$_m" 2>/dev/null ;; esac
+			done
+			progress "2/2 write-image $_tmpcopy -> $dev"
+			log "从 /tmp 的副本写盘: $_tmpcopy -> $dev"
 			case "$src" in
-				*.gz) gzip -dc "$src" | dd of="$dev" bs=1M >>"$LOG" 2>&1; rc=$? ;;
-				*)    dd if="$src" of="$dev" bs=1M >>"$LOG" 2>&1; rc=$? ;;
+				*.[gG][zZ]) { gzip -dc "$_tmpcopy" || echo "GZIP_FAIL" >>"$LOG"; } | dd of="$dev" bs=1M >>"$LOG" 2>&1 ;;
+				*)          dd if="$_tmpcopy" of="$dev" bs=1M >>"$LOG" 2>&1 ;;
 			esac
+			rc=$?
+			rm -f "$_tmpcopy"
+			fi
 			;;
 	esac
+	# 流式那几条（wget|gzip|dd）只看得到最后一段 dd 的 rc —— 上游失败要单独判
+	if [ "$rc" = 0 ] && grep -qE 'WGET_FAIL|GZIP_FAIL' "$LOG" 2>/dev/null; then
+		rc=1
+		log "FAIL: 下载/解压那一段出错了（见上面日志里的 WGET_FAIL/GZIP_FAIL）"
+	fi
 	sync
-	if [ "$rc" = 0 ]; then progress "1/1 done"; log "OK: 镜像已写入 $dev"; else log "FAIL: 写入 $dev 失败 rc=$rc"; fi
+	if [ "$rc" = 0 ]; then
+		progress "1/1 done"
+		log "OK: 镜像已写入 $dev"
+	else
+		log "FAIL: 写入 $dev 失败 rc=$rc"
+	fi
 	echo "$rc" > "$STAT"
 	return "$rc"
 }
@@ -152,6 +388,7 @@ run_image() {
 # 后台模式：自己再 invoke 一次，去掉 --bg
 #  用 setsid 脱离 rpcd 的进程组，免得 ubus/file.exec 会话结束后把子进程一起收走
 spawn_bg() {
+	printf '%s\n' "$1" > "$OPF" 2>/dev/null
 	if command -v setsid >/dev/null 2>&1; then
 		setsid "$0" "$@" </dev/null >/dev/null 2>&1 &
 	else
@@ -162,11 +399,321 @@ spawn_bg() {
 	printf '{"started":true,"pid":%s}\n' "$(cat "$PIDF" 2>/dev/null || echo 0)"
 }
 
+# 探一个本地路径在不在、多大（给页面「镜像地址」输入框失焦核对用）
+#   只 stat，不读文件内容（用 ls -ln 拿大小）—— 1~2GB 的镜像也不会卡
+probe_json() {   # probe_json <路径>
+	_p="$1"
+	if [ -n "$_p" ] && [ -f "$_p" ]; then
+		_sz=$(ls -ln "$_p" 2>/dev/null | awk '{print $5}')
+		case "$_sz" in ''|*[!0-9]*) _sz=0 ;; esac
+		printf '{"path":"%s","exists":true,"size_mb":%s,"size_bytes":%s}\n' \
+			"$(printf '%s' "$_p" | jsq)" "$(( _sz / 1048576 ))" "$_sz"
+	else
+		printf '{"path":"%s","exists":false,"size_mb":0,"size_bytes":0}\n' \
+			"$(printf '%s' "$_p" | jsq)"
+	fi
+}
+
+# =============================================================================
+#  v0.6.7：未分配空间检测 + 把最后一个分区扩到最大
+#
+#  真机场景：页面把 immortalwrt 的 sysupgrade 整盘镜像 dd 到 NVMe 之后，
+#  镜像自带的最后一个分区（rootfs_data）只有 2 GiB，盘尾还剩 235 GiB 没分区；
+#  v0.6.6 之前只能自己 e2fsck + resize2fs（rescue 里连 resize2fs 都没有）甚至重来一遍。
+#
+#  现在（v0.6.7 只做「扩到最后分区」，Docker 之类的新分区让用户进系统后自己在设置里搞）：
+#    space <盘>                读 sysfs 报空余空间 + 能不能扩（JSON，只读，几十毫秒）
+#    grow <盘> [--bg]          sfdisk -N <最后分区> size=+ → e2fsck -p → resize2fs
+#
+#  四条真机坑（都是豆包评审 + 真机反馈指出的，别再改回去）：
+#   1) **分区表写完必须回读 sysfs 校验**：sfdisk 2.40 走整表 BLKRRPART，盘上有挂载/占用时
+#      内核拒绝重读但 sfdisk 照样返回 0；那样 e2fsck/resize2fs 看到的是旧尺寸，
+#      resize2fs 会 "already N blocks long" 后退出 0 → 页面报「已扩到 235 GiB」而一个字节没多。
+#      所以判据只有一个：/sys/class/block/<分区>/size == 期望值，不等就 FAIL。
+#   2) **目标分区在用就拒绝，不主动 umount**（别人的数据盘/overlay upperdir 不能被我们卸载）：
+#      一边挂载一边 resize2fs 会走内核在线扩容路径（撞 reserved GDT/EINVAL，真机踩过），
+#      而且 BLKRRPART 也必然失败。要么 unmount 干净、要么 FAIL 让人去处理。
+#   3) **幂等**：最后分区已经在盘尾（空余 < 2 MiB）→ 直接 noop 成功返回，重复点不会重复动表。
+#   4) GPT 盘尾保留扇区按逻辑块大小算（512B → 33；4K → 5 = 1 个头 + 4 个表扇区）。
+#
+#  取数全走 sysfs（/sys/block/<盘>/size、<盘>/<分区>/start|size、queue/logical_block_size）；
+#  G68_SYSFS 是给测试用的 sysfs 前缀（默认 /sys）。
+# =============================================================================
+SYS=${G68_SYSFS:-/sys}
+
+disk_sectors() { cat "$SYS/block/$1/size" 2>/dev/null || echo 0; }
+
+part_bn() {   # part_bn <盘名> <分区号> → sysfs 里的分区目录名（nvme0n1p3 / sda3 / loop3p2）
+	# 内核的规则很简单：盘名末尾是数字就加 p（nvme0n1p3 / mmcblk0p1 / loop3p2 / nbd0p1），
+	# 不然直接接（sda3）。以前只写了 nvme*/mmcblk*，loop 盘就拼成 loop32 这种不存在的名字
+	# → blkid 读不到 fs → space 永远 growable=false（CI loop 真跑第一把就撞上了）。
+	case "$1" in
+		*[0-9]) printf '%sp%s\n' "$1" "$2" ;;
+		*)      printf '%s%s\n' "$1" "$2" ;;
+	esac
+}
+
+part_sectors() {   # part_sectors <盘名> <分区号> → 分区大小（512B 扇区）
+	cat "$SYS/block/$1/$(part_bn "$1" "$2")/size" 2>/dev/null || echo 0
+}
+
+lbs_of() {   # 逻辑块大小（512 / 4096）
+	_lb=$(cat "$SYS/block/$1/queue/logical_block_size" 2>/dev/null || echo 512)
+	case "$_lb" in ''|*[!0-9]*) _lb=512 ;; esac
+	printf '%s\n' "$_lb"
+}
+
+gpt_rsv() {   # GPT 盘尾保留扇区（按 512B 扇区计）：1 个头 + 16384/lbs 个表扇区
+	_lb=$(lbs_of "$1")
+	_r=$(( 1 + 16384 / _lb ))
+	printf '%s\n' "$_r"
+}
+
+parts_lines() {   # parts_lines <盘名> → "num:start:size" 每行，按分区号升序
+	_pd=$1
+	for _pp in "$SYS/block/$_pd/${_pd}p"* "$SYS/block/$_pd/${_pd}"[0-9]*; do
+		[ -d "$_pp" ] || continue
+		_pn=${_pp##*/}
+		case "$_pn" in
+			"${_pd}p"*) _num=${_pn#"${_pd}p"} ;;
+			*)          _num=${_pn#"${_pd}"} ;;
+		esac
+		case "$_num" in ''|*[!0-9]*) continue ;; esac
+		_ps=$(cat "$_pp/start" 2>/dev/null || echo 0)
+		_pz=$(cat "$_pp/size" 2>/dev/null || echo 0)
+		case "$_ps" in ''|*[!0-9]*) _ps=0 ;; esac
+		case "$_pz" in ''|*[!0-9]*) _pz=0 ;; esac
+		printf '%s:%s:%s\n' "$_num" "$_ps" "$_pz"
+	done | sort -t: -k1,1n
+}
+
+table_of() {   # 分区表类型：dos / gpt（sfdisk --dump 第一行 label:）
+	sfdisk --dump "/dev/$1" 2>/dev/null | sed -n 's/^label: *//p' | head -1
+}
+
+dev_in_use() {   # dev_in_use <设备全路径> → 有挂载/swap 就打印原因（空 = 没在用）
+	_dv=$1
+	awk -v d="$_dv" '$1==d{print "挂载在 "$2}' "$PROCMOUNTS" 2>/dev/null
+	[ -r /proc/swaps ] && awk -v d="$_dv" 'NR>1 && $1==d{print "被用作 swap"}' /proc/swaps 2>/dev/null
+	return 0
+}
+
+free_sectors() {   # free_sectors <盘名> <表类型> → 盘尾未分配扇区数（已扣 GPT 保留）
+	_ft=$(disk_sectors "$1")
+	_fe=0
+	for _l in $(parts_lines "$1"); do
+		_p1=${_l%%:*}; _p2=${_l#*:}
+		_pst=${_p2%%:*}; _psz=${_p2#*:}
+		_pe=$(( _pst + _psz ))
+		[ "$_pe" -gt "$_fe" ] && _fe=$_pe
+	done
+	_fr=$(( _ft - _fe ))
+	[ "$2" = gpt ] && _fr=$(( _fr - $(gpt_rsv "$1") ))
+	[ "$_fr" -lt 0 ] && _fr=0
+	printf '%s\n' "$_fr"
+}
+
+space_json() {   # space_json <盘名>
+	_sd="${1:-}"
+	if [ -z "$_sd" ] || [ ! -d "$SYS/block/$_sd" ]; then
+		printf '{"status":"error","disk":"%s","error":"没有这块盘"}\n' "$(printf '%s' "$_sd" | jsq)"
+		return 1
+	fi
+	_tot=$(disk_sectors "$_sd")
+	_tbl=$(table_of "$_sd"); [ -n "$_tbl" ] || _tbl=unknown
+	_pl=$(parts_lines "$_sd")
+	_last=$(printf '%s\n' "$_pl" | tail -1)
+	_lnum=$(printf '%s' "$_last" | cut -d: -f1)
+	_lst=$(printf '%s' "$_last" | cut -d: -f2)
+	_lsz=$(printf '%s' "$_last" | cut -d: -f3)
+	case "$_lnum" in ''|*[!0-9]*) _lnum=0 ;; esac
+	case "$_lst" in ''|*[!0-9]*) _lst=0 ;; esac
+	case "$_lsz" in ''|*[!0-9]*) _lsz=0 ;; esac
+	_free=$(free_sectors "$_sd" "$_tbl")
+	_lfs=""; _lpart=""; _luse=""
+	if [ "$_lnum" -gt 0 ]; then
+		_lpart=$(part_bn "$_sd" "$_lnum")
+		_lfs=$(blkid_type "$(part_dev "$_sd" "$_lnum")")
+		_luse=$(dev_in_use "$(part_dev "$_sd" "$_lnum")")
+	fi
+	# 能不能扩：盘尾有空余（≥ 2 MiB）+ 最后分区 ext2/3/4 + 没被挂载/占用
+	_grow=false
+	case "$_lfs" in
+		ext2|ext3|ext4) [ "$_free" -ge 4096 ] && [ -z "$_luse" ] && _grow=true ;;
+	esac
+
+	_pj=''; _psep=''
+	for _l in $_pl; do
+		_pn=$(printf '%s' "$_l" | cut -d: -f1)
+		_pst=$(printf '%s' "$_l" | cut -d: -f2)
+		_psz=$(printf '%s' "$_l" | cut -d: -f3)
+		_pbn=$(part_bn "$_sd" "$_pn")
+		_pfs=$(blkid_type "/dev/$_pbn")
+		_pj="${_pj}${_psep}{\"num\":${_pn},\"part\":\"$(printf '%s' "$_pbn" | jsq)\",\"start\":${_pst},\"size\":${_psz},\"size_mb\":$(( _psz / 2048 )),\"fs\":\"$(printf '%s' "$_pfs" | jsq)\"}"
+		_psep=','
+	done
+
+	printf '{"status":"ok","disk":"%s","table":"%s","total_mb":%s,"free_mb":%s,"free_sectors":%s,"last_num":%s,"last_part":"%s","last_fs":"%s","last_size_mb":%s,"last_in_use":"%s","growable":%s,"parts":[%s]}\n' \
+		"$(printf '%s' "$_sd" | jsq)" "$_tbl" "$(( _tot / 2048 ))" "$(( _free / 2048 ))" "$_free" \
+		"$_lnum" "$_lpart" "$_lfs" "$(( _lsz / 2048 ))" "$(printf '%s' "$_luse" | jsq)" "$_grow" "$_pj"
+}
+
+run_grow() {   # run_grow <盘名>   —— 把最后一个分区扩到盘尾（幂等；在用就拒）
+	_gd="${1:-}"
+	: > "$LOG"
+	[ -n "$_gd" ] || { echo "用法: grow <盘名>" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
+	[ -b "/dev/$_gd" ] || { echo "没有 /dev/$_gd" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
+
+	_tot=$(disk_sectors "$_gd")
+	_tbl=$(table_of "$_gd"); [ -n "$_tbl" ] || _tbl=unknown
+	_pl=$(parts_lines "$_gd")
+	_last=$(printf '%s\n' "$_pl" | tail -1)
+	_lnum=$(printf '%s' "$_last" | cut -d: -f1)
+	_lst=$(printf '%s' "$_last" | cut -d: -f2)
+	_lsz=$(printf '%s' "$_last" | cut -d: -f3)
+	_free=$(free_sectors "$_gd" "$_tbl")
+	log "grow: disk=$_gd table=$_tbl last=p$_lnum start=$_lst size=$_lsz free=$_free lbs=$(lbs_of "$_gd")"
+	log "提示：扩容要对最后一个分区跑 e2fsck -f -p + resize2fs，盘越大越久（可能几分钟）——请勿重启、不要断电"
+
+	if [ "${_lnum:-0}" -lt 1 ]; then
+		log "FAIL: $_gd 上没有任何分区（先用「安装本应急系统」重新分区）"; echo 2 > "$STAT"; exit 2
+	fi
+	_pdev=$(part_dev "$_gd" "$_lnum")
+
+	# 幂等：已经到盘尾了就直接成功（重复点 / 写完镜像自动扩一次后又点一次都不会动表）
+	if [ "$_free" -lt 4096 ]; then
+		progress "1/1 noop"
+		log "OK: /dev/$_gd 已经是最大（最后分区 $(part_bn "$_gd" "$_lnum") = $(( _lsz / 2048 )) MiB，没有可扩空间）"
+		echo 0 > "$STAT"; return 0
+	fi
+
+	_lfs=$(blkid_type "$_pdev")
+	case "$_lfs" in
+		ext2|ext3|ext4) ;;
+		*) log "FAIL: 最后分区 $(part_bn "$_gd" "$_lnum") 是「${_lfs:-未知}」文件系统，只支持 ext2/3/4（f2fs 没有 resize 工具）"
+		   echo 2 > "$STAT"; exit 2 ;;
+	esac
+
+	# 在用就拒绝（不主动卸载别人的分区；挂载着做 resize2fs 会走在线路径撞 reserved GDT/EINVAL，
+	# 而且 BLKRRPART 必然失败 → 假成功）
+	_use=$(dev_in_use "$_pdev")
+	if [ -n "$_use" ]; then
+		log "FAIL: 目标分区 $_pdev 正在使用（$_use）—— 请先 unmount（或在没挂载它的环境里跑），"
+		log "      挂着 resize2fs 会走在线扩容路径（reserved GDT / EINVAL），内核也不会重读分区表"
+		echo 2 > "$STAT"; exit 2
+	fi
+
+	_rsv=0; [ "$_tbl" = gpt ] && _rsv=$(gpt_rsv "$_gd")
+	_want=$(( _tot - _rsv - _lst ))     # 扩完后 p$_lnum 期望的扇区数
+
+	progress "1/3 sfdisk -N $_lnum"
+	log "扩分区 $(part_bn "$_gd" "$_lnum"): 显式 start=$_lst size=$_want（期望 $(( _want / 2048 )) MiB）"
+	# 写显式绝对值，不用 named-fields 的 `size=+`：util-linux 2.37 会报
+	# 「line 1: unsupported command」（CI loop 真跑实测），2.40 才认。显式值和 size=+ 等价，
+	# 而且和我们下面的回读期望值完全一致，可校验。
+	if ! printf 'start=%s, size=%s\n' "$_lst" "$_want" | sfdisk --force -N "$_lnum" "/dev/$_gd" >>"$LOG" 2>&1; then
+		log "FAIL: sfdisk -N $_lnum 扩容失败（看上面的输出）"
+		sfdisk --dump "/dev/$_gd" >>"$LOG" 2>&1
+		echo 2 > "$STAT"; exit 2
+	fi
+
+	# ---- 唯一的判据：内核里的分区尺寸（sysfs）必须等于期望值 ----
+	_c=0; _got=0
+	while [ "$_c" -lt 12 ]; do
+		_got=$(part_sectors "$_gd" "$_lnum")
+		[ "$_got" = "$_want" ] && break
+		sleep 0.5; _c=$(( _c + 1 ))
+	done
+	if [ "$_got" != "$_want" ]; then
+		log "FAIL: 内核未重读分区表（got=$_got want=$_want）—— 分区表已写入，重启后重跑 grow；"
+		log "      常见原因：这块盘上还有分区被挂载/占用（umount 全部后再来）"
+		echo 2 > "$STAT"; exit 2
+	fi
+	log "回读校验通过：sysfs 里 $(part_bn "$_gd" "$_lnum") = $_got 扇区（$(( _got / 2048 )) MiB）"
+
+	progress "2/3 e2fsck -f -p $_pdev"
+	# 必须 -f：`e2fsck -p` 对干净的文件系统是空操作，resize2fs 随后会报
+	# 「Please run 'e2fsck -f /dev/xxx' first.」直接失败（CI loop 真跑实测）。
+	e2fsck -f -p "$_pdev" >>"$LOG" 2>&1; _frc=$?
+	if [ "$_frc" -ge 4 ]; then
+		log "FAIL: e2fsck $_pdev 报错 rc=$_frc（看上面的输出）"; echo 2 > "$STAT"; exit 2
+	fi
+
+	progress "3/3 resize2fs $_pdev"
+	if ! resize2fs "$_pdev" >>"$LOG" 2>&1; then
+		log "FAIL: resize2fs $_pdev 失败（看上面的输出）"; echo 2 > "$STAT"; exit 2
+	fi
+	sync
+	progress "3/3 done"
+	log "OK: /dev/$_gd 已扩到最大（$(part_bn "$_gd" "$_lnum") $(( _lsz / 2048 )) → $(( _want / 2048 )) MiB）——扩容完成，现在可以安全重启"
+	echo 0 > "$STAT"
+	return 0
+}
+
+# 一键自检（纯文本，串口/ttyd 里直接看）：
+#   g68-install diag   —— 页面转圈、扫不到 U 盘镜像这类问题，先跑它把现场记下来
+#   每一步都套了超时，任何一步卡住都会打印「超时」而不是把整个自检挂住。
+diag_text() {
+	_d0=$(date +%s)
+	echo "== G68 应急系统 自检 =="
+	echo "版本: v$(sed -n 's/^version=//p' /etc/g68-release 2>/dev/null | head -1)  build $(sed -n 's/^build=//p' /etc/g68-release 2>/dev/null | head -1)"
+	echo "uptime: $(cut -d' ' -f1 /proc/uptime 2>/dev/null)s"
+	if command -v timeout >/dev/null 2>&1; then
+		echo "timeout 命令: 有（$(command -v timeout)）"
+	else
+		echo "timeout 命令: 没有 → mount/blkid/find 都用脚本自带的 tmo_run 超时"
+	fi
+	echo "-- 块设备（/sys/block）--"
+	for d in /sys/block/*; do
+		n=${d##*/}
+		case "$n" in sd*|nvme[0-9]n[0-9]|mmcblk[0-9]|loop*) ;; *) continue ;; esac
+		echo "  $n: $(cat "$d/size" 2>/dev/null) 扇区  可移动=$(cat "$d/removable" 2>/dev/null)  模型=$(cat "$d/device/model" 2>/dev/null)"
+		for p in /sys/block/"$n"/"$n"p* /sys/block/"$n"/"$n"[0-9]*; do
+			[ -d "$p" ] || continue
+			echo "    ${p##*/}: $(cat "$p/size" 2>/dev/null) 扇区  fstype=$(blkid_type "/dev/${p##*/}")"
+		done
+	done
+	echo "-- 已挂载的外接设备（/proc/mounts）--"
+	_r=$(mounted_roots)
+	if [ -n "$_r" ]; then printf '  %s\n' $_r; else echo "  （无）"; fi
+	echo "-- 扫描根目录 --"
+	for r in $(image_roots); do
+		[ -d "$r" ] || continue
+		_o=/tmp/g68-diag.$$.out
+		if tmo_run 3 "$_o" ls -1A "$r"; then
+			echo "  $r: $(grep -c . "$_o" 2>/dev/null) 个条目  $(grep -ciE '\.(img|gz)$' "$_o" 2>/dev/null) 个 .img/.gz"
+		else
+			echo "  $r: 超时/读不出"
+		fi
+		rm -f "$_o"
+	done
+	echo "-- images（不挂载，只扫已挂载的）--"
+	echo "  $(json_images --nomount --budget 4 2>/dev/null | cut -c1-300)"
+	echo "-- 页面 JS / 缓存键 --"
+	echo "  resource_version=$(sed -n 's/.*luci\.js?v=\([^\"]*\)\".*/\1/p' /usr/share/ucode/luci/template/header.ut 2>/dev/null | head -1)"
+	echo "  install.js: $(ls -ln /www/luci-static/resources/view/g68/install.js 2>/dev/null | awk '{print $5" 字节  "$6" "$7" "$8}')  md5=$(md5sum /www/luci-static/resources/view/g68/install.js 2>/dev/null | cut -c1-8)"
+	echo "-- 计时 --"
+	_t=$(date +%s); json_disks >/dev/null 2>&1; echo "  list: $(( $(date +%s) - _t ))s"
+	_t=$(date +%s); status_json >/dev/null 2>&1; echo "  status: $(( $(date +%s) - _t ))s"
+	echo "  diag 总耗时: $(( $(date +%s) - _d0 ))s"
+}
+
 cmd="${1:-}"; [ $# -gt 0 ] && shift
 case "$cmd" in
 	list|disks)   json_disks ;;
-	images)       json_images ;;
+	images)       json_images "$@" ;;
 	status)       status_json ;;
+	probe)        probe_json "${1:-}" ;;
+	space)        space_json "${1:-}" ;;
+	grow)
+		gd="${1:-}"
+		[ -n "$gd" ] || { echo '{"error":"用法: g68-install grow <盘名> [--bg]"}'; exit 2; }
+		case "${2:-}" in
+			--bg) echo 0 > "$STAT"; spawn_bg grow "$gd" ;;
+			*)    run_grow "$gd" ;;
+		esac
+		;;
+	diag)         diag_text ;;
 	log)          tail -n "${1:-40}" "$LOG" 2>/dev/null ;;
 	install)
 		pick="${1:-}"; [ -n "$pick" ] || { echo '{"error":"用法: g68-install install <盘名> [--bg]"}'; exit 2; }
@@ -184,7 +731,7 @@ case "$cmd" in
 		esac
 		;;
 	*)
-		echo "用法: g68-install {list|images|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|status|log [n]}"
+		echo "用法: g68-install {list|images [--deep] [--cached] [--nomount] [--budget N]|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|space <盘名>|grow <盘名> [--bg]|status|probe <路径>|diag|log [n]}"
 		exit 2
 		;;
 esac

@@ -3,3 +3,9 @@
 upstream.commit
 __pycache__/
 *.pyc
+# 本地构建产物（scripts/local-build.sh 的输出；带前导 / 只忽略仓库根目录下的，
+# 注意别写成 spi-luci/ —— 那会把 device/spi-luci/ 也忽略掉）
+/out/
+/spi-luci/
+/spi-v2-build/
+/istoreos/

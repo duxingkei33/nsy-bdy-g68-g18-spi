@@ -1,58 +1,269 @@
-# device/spi-luci —— SPI 应急系统 B 方案（OpenWrt + LuCI）
+# device/spi-luci —— SPI 应急系统（OpenWrt + LuCI）
 
-和 A 方案（`device/spi-system`，Alpine + ttyd + dialog）同一套 U-Boot / 同一套内核，
-只把 **rootfs 换成 OpenWrt 24.10.1 官方 aarch64 包拼出来的最小系统**，因此自带：
+SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到任何可引导的盘
+（usb → mmc0 → nvme → dhcp 全失败）才会落到它。**不动 U-Boot、不动 SPI 分区表**，
+就是一个 FIT（kernel `Image.gz` + dtb + rootfs cpio.gz）。
 
-- **LuCI**（`http://<板子IP>/`，root / `g68rescue`，可在 `G68_ROOT_PASS` 改）
-- **ttyd** 浏览器终端（`http://<板子IP>:8081/`）
-- uci / ubus / procd / netifd / uhttpd 全在 → 后面加「安装到磁盘」的 LuCI 页面（B2）不用自己写后端框架
+用的是 **OpenWrt 24.10.1 官方 aarch64 ipk 拼出来的最小 rootfs**（不编 OpenWrt），所以自带：
 
-## 怎么拼出来的（不用编 OpenWrt，直接下官方 ipk）
+- **LuCI** `http://<板子IP>/`（账号 **root**，**密码为空** → 密码栏留空直接登录；要设口令：构建期 `G68_ROOT_PASS=xxx`）
+- 侧栏 **「系统安装」**：把本应急系统装到 U 盘 / NVMe / eMMC，或把现成 `.img/.img.gz` 整盘写入
+- 侧栏 **「命令行」** + `:8081` 的 ttyd（`/bin/login`）
+- uci / ubus / procd / netifd / uhttpd 全在
+
+## 真机状态（2026-12-29）
+
+| 项 | 状态 |
+|---|---|
+| RKDevTool 强制按地址把 `SPI-full-luci-v0.6-g68-32MiB.img`（解压后 32 MiB）写到 SPI NOR `0x0` | ✅ **真机验证** |
+| 冷启自动循环扫描 usb → mmc0 → nvme → dhcp；**一个外部盘都没找到 → 从 SPI `0x200000` 的应急系统启动** | ✅ **真机验证** |
+| 起来后 LuCI 后台能登录（`root` / 口令为空 → 直接登录）、DHCP 自动拿 IP | ✅ **真机验证**（v0.6 当时是 `g68rescue`；v0.6.2 起改空口令） |
+| 「写入现成系统镜像」→ **http 拉 `.img.gz`** 整盘写 U 盘 `/dev/sda` → 重启从该 U 盘启动 | ✅ **真机验证（100%，新系统能正常起来）** |
+| 「写入现成系统镜像」→ **NVMe 目标盘** `/dev/nvme0n1`（整盘刷写） | ✅ **真机验证（v0.6.7，2026-12-29）** |
+| 镜像写完 → **自动**把最后一个分区扩到最大（MBR + ext4，`sfdisk -N` → 回读 sysfs → `e2fsck -f -p` → `resize2fs`） | ✅ **真机验证（v0.6.7，2026-12-29：nvme0n1p3 2048 → 243110 MiB，用时 3 分 18 秒）** |
+| 「写入现成系统镜像」→ **U 盘本地文件**（页面下拉里选，先拷 `/tmp` 再写盘） | ⚠ 真机只确认 http 路径可用；v0.6.3 修了「点开页面就卡死/扫不到 U 盘」，本地文件写盘本身仍待真机复测 |
+| 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 逻辑与脚本测试通过，**未真机点过** |
+
+### 2026-12-29 v0.6.8：扩容期间醒目提示 + 绝不强行/误点重启
+
+- 真机（v0.6.7）反馈：NVMe 刷机 + 自动扩容都跑通了，**但扩容要 3 分多钟（243 GiB）**，
+  页面当时没有醒目提示，差点没等完就点了重启。
+- `install.js`：写镜像完成后**先**挂 `growPending` 再异步探空余（堵住那几百毫秒的「重启按钮空窗」）；
+  扩容期间顶部黄条大字「⏳ 正在扩容文件系统（e2fsck + resize2fs）——请勿重启、不要断电」，
+  进度行也追加「正在扩容，请勿重启」；**扩容期间绝不渲染重启按钮**，成功后才出现
+  「重启进入新系统（扩容已完成）」。
+- `handleReboot` 加护栏：后台在跑 / `growPending` / 上次扩容失败时直接拒绝（「后台任务还在跑（扩容中），现在不能重启」）；
+  确认弹窗写明「重启不会自动发生，只有点确认重启才会」。
+- `g68-install`：`spawn_bg` 把动作写 `/tmp/g68-install.op`，`status` JSON 多一个 `op` 字段
+  （页面刷新后也能认出扩容在跑）；`grow` 日志首尾加「请勿重启、不要断电」和「扩容完成，现在可以安全重启」。
+- 测试：`test-install-js.js` 66 → **72** 项；`verify-luci.py` 增 `growPending` / `请勿重启` / `扩容已完成` / `OPF` 守卫。
+
+### 2026-12-27 v0.6.7：镜像写完**自动**把最后一个分区扩到最大（只扩最后分区）
+
+- 真机（v0.6.6）：页面整盘 dd 完镜像后，最后分区（rootfs_data）只有 2 GiB，盘尾 235 GiB 空着；
+  而且 rescue 里**没有 `resize2fs`**（`e2fsprogs` 包里只有 e2fsck 和建文件系统那两个）→ 只能自己折腾。
+- 后端新增 `g68-install space <盘>`（只读 sysfs，报空余/最后分区/是否可扩/是否在用）与
+  `g68-install grow <盘> [--bg]`：`sfdisk -N <最后分区>` 传 `size=+` → **回读 sysfs 校验** →
+  `e2fsck -p` → `resize2fs`。
+- 四条加固：① 判据只有「sysfs 里分区尺寸 == 期望值」（sfdisk 整表重读失败也返回 0 → 假成功）；
+  ② 分区在用（挂载/swap）就拒绝、**不主动 umount** 别人的分区；③ 已在盘尾 → 幂等 noop；
+  ④ GPT 盘尾保留按逻辑块大小算（512B→33 / 4K→5）。
+- 页面：开页面就把每块盘探一遍；**写镜像成功后自动扩一次**（用户要求「搞了镜像就扩开」）；
+  也可手动点「把 N GiB 全部并入 /dev/xpN」；在用 / f2fs → 按钮不出现并写明原因；
+  「进度 / 日志」上方写了写盘耗时提示。
+- **只扩最后一个分区**：Docker 之类的新分区不进这里，用户需要就进系统后在磁盘管理里自己划。
+- rootfs：`luci-rootfs.py` 的 SEEDS 加 `resize2fs`（OpenWrt 单独的包）。
+- **CI 里 loop 设备真跑**（job `growtest`，4 GiB MBR + 3 GiB GPT）：真 `sfdisk -N` 写表 → 回读
+  `/sys/class/block/*/size` → `e2fsck` → `resize2fs` → `dumpe2fs` 比对；挂载着跑必须 rc=2。
+  第一把就抓出一个真 bug：`part_bn`/`part_dev` 只认 `nvme*`/`mmcblk*`，`loop3` 被拼成 `loop32`
+  → `blkid` 读不到 fs → `space` 永远 `growable=false`。已改成内核规则「盘名末尾是数字才加 p」。
+- 测试：`test-g68-grow.sh` **43** 项 + `test-install-js.js` **66** 项 + 新增 CI job **`growtest`**
+  （loop device 上真跑 sfdisk -N / 回读 / e2fsck / resize2fs，含「挂载时被拒」）；`verify-luci.py` 增 `check_v067`。
+
+### 2026-12-27 v0.6.6：页面「没扫到镜像」的真凶 = 浏览器缓存了旧 install.js
+
+- 真机 `diag` 证明后端 1 秒返回 4 个镜像，页面却仍显示"没扫到" → 页面跑的是**旧 JS**。
+- 原因：`luci.js?v=` 的缓存键里只有 `{{ pkgs_update_time }}`（= `/usr/lib/opkg/status` mtime），
+  我们的 rootfs 里没这个文件 → 恒为 `0`，cpio mtime 又是 1970 → **每版 URL 一模一样**，
+  浏览器永远用第一次打开的那份 JS。
+- 修：覆盖 `header.ut` 把 `-v@VERSION@-@BUILD@` 拼进 `?v=`（每版都会变）；
+  `install.js` 自带 `VIEW_BUILD`，和 `/etc/g68-release` 的 `build=` 比对，不一致就红字提示
+  「旧缓存，请 Ctrl+Shift+R」；`diag` 打印 `resource_version` + install.js 的 md5；
+  `applyImages` 兼容旧后端的裸数组形状。
+
+### 2026-12-27 v0.6.5：镜像地址栏（http 或本地全路径）+ 下拉框自动同步
+
+- 「镜像 URL」改成 **「镜像地址」**：一格同时吃 `http://` 链接和本地全路径（`/mnt/0/xxx.img.gz`）。
+- 下拉框选了镜像 → 自动填进地址栏；地址栏手打且正好在列表里 → 下拉框也跟着选中；
+  只扫到 1 个、地址栏空着 → 直接填上。
+- 地址栏失焦 → `g68-install probe <路径>` 核对（存在/多大、找不到会红字提示、http 链接只标注类型）。
+- 「把镜像写到选中磁盘…」只读地址栏这一格；确认弹窗标出它是 `http 链接` 还是 `本地文件`。
+- 测试 `test-install-js.js` **41** 项 + `test-g68-scan.sh` **33** 项全过。
+
+### 2026-12-27 v0.6.4：抬头带版本 + 页面还是转圈（三个真 bug，已修）
+
+真机反馈：切到「系统安装」还是转圈 `Loading view…`，而且 U 盘明明已经挂在 `/mnt/0` 里、gz 镜像就在那。
+
+拆 v0.6.3 的 ITB 逐条核出来的三个原因（都是硬错，不是"扫得慢"）：
+
+1. **`timeout` 命令在板子上不存在** —— rootfs 里 `bin/ sbin/ usr/bin/ usr/sbin/` 没有 `timeout`
+   （busybox 1.36.1 没编它）。v0.6.3 写的 `timeout 5 mount …` 在板上就是裸 `mount`，
+   那个"5 秒超时"是空操作；mount/blkid/find 卡进 D 状态 ⇒ `images` 永不返回 ⇒ 一直转圈。
+2. **挂住的 rpcd 调用没人收** —— rpcd `file.exec` 默认等 120 秒，前端 `fs.exec` 无超时；
+   挂住的 XHR 会占满浏览器每主机 6 条连接，之后连 CSS/JS/别的 rpcd 请求都排队 → 整页卡在
+   `Loading view…`。
+3. **量大小用 `wc -c < 镜像文件`** —— 那是把 1~2GB 整份读一遍，U 盘上几十秒；而且每开一次页面
+   都无条件遍历 `/dev/sd*` 重新 mount（即使镜像已经挂在 `/mnt/0`），还会把 eMMC/NVMe 也挂上。
+
+修法：
+- `installer.sh` 里自带 `tmo_run`（到点只 kill **不 wait**；子进程 stdout 一律重定向到文件，
+  免得卡住的孤儿进程攥着 rpcd 的 stdout 管道）→ mount 超时才是真的超时；`blkid` 也套 2s 超时；
+- `images` 改成**两轮**：先扫**已经挂好**的根目录（`/mnt/0`、`/mnt/mediaN`）——0 挂载开销、秒回；
+  一个都没扫到才只读挂 U 盘分区（只挂 `sd*`，不动 eMMC/NVMe），每个分区 5s 超时，超时算 `partial`；
+  大小改用 `ls -ln`；新增 `--nomount` 与 `g68-install diag` 一键自检；
+- 前端：**每次** rpcd 调用都套超时（`load` 8s / 扫描 20s / 进度 8s），进度轮询上一次没回来就跳过这一拍，
+  页面上有诊断区（扫了哪些根目录、找到几个、哪个命令超时），标题带 `v0.6.4 · build xxxxxxx`；
+- 串口 banner 抬头加版本号 + build（`device/spi-luci/VERSION` → `/etc/g68-release` 的 `version=`）；
+- 回归测试 `test-g68-scan.sh` **29** 项（含"mount 睡 60s 也不拖死 images""已挂载目录有镜像时 0 次 mount"）
+  + `test-install-js.js` **29** 项（含"rpcd 全卡住 8 秒内降级渲染""轮询不叠加"）全过；
+  `verify-luci.py` 新增守卫：再出现 `timeout N` 调用、`wc -c < 镜像`、banner 缺版本、缺 `execT/pollBusy/diagBox`
+  一律 REJECTED（拿 v0.6.3 的 ITB 实测被拦下来）。
+
+### 2026-12-27 v0.6.3：页面卡死 = 扫盘阻塞 + rpcd 120 秒超时（已修）
+
+- 现象：切到「系统安装」页就卡住，U 盘一直闪，等很久也列不出镜像。
+- 原因：页面 `load()` 里 `await g68-install images`，而 `images` 会 mount 每个分区 +
+  对整个 U 盘 `find -maxdepth 3`；`fs.exec` 不带超时，rpcd `file.exec` 默认 **120 秒**就把进程杀了
+  → 页面空白两分钟、下拉框显示「没扫到本地镜像」。
+- 现在：`load()` 不再碰 `images`（只取磁盘 + 进度，页面立刻出）；镜像扫描在后台做，
+  **只扫挂载点根目录**（`-maxdepth 1`）+ **8 秒预算**，超时返回已扫到的（`partial:true`）；
+  `mount` 也套 5 秒超时；结果有缓存，页面秒开先显示上次的；新增「重新扫描镜像」「深扫 3 层」按钮。
+  回归测试 `test-g68-scan.sh`(20) + `test-install-js.js`(20) 全过，`verify-luci.py` 会拦回退。
+  ⚠ 注意：这里说的"mount 套 5 秒超时"在 v0.6.3 是**假的**（板子没有 `timeout` 命令），v0.6.4 才真生效。
+
+### 2026-12-26 真机验证记录（用户实测）
+1. 取 Release 里的 `SPI-full-luci-v0.6-g68-32MiB.img.gz` → 解压得 32 MiB `.img`；
+2. `RKDevTool.exe` **强制按地址**写 `0x0`（整片 32 MiB）→ 成功；
+3. 不插任何可引导盘冷启：U-Boot 自动循环扫描各启动目标，全失败后**落到 SPI 里的应急系统** → 正常；
+4. 板子自动 DHCP 拿到 IP，浏览器进 LuCI → 正常；
+5. 页面「写入现成系统镜像」用 **http://** 载入 gz 固件写到 U 盘 → 写完能启动 → 正常；
+   说明"仅 http 路径确认可用"，U 盘本地文件（拷 /tmp 再写）路径本次未验证。
+
+### 待办（下一步要查的）
+
+- [ ] 用真机复测「U 盘本地镜像 → 写盘」（v0.6.5 已支持地址栏填本地全路径，写盘逻辑未变，
+  但**本地文件路径仍未真机跑通一次**）。
+- [x] ~~真机 NVMe 实测~~ —— 2026-12-29 验证通过：NVMe 整盘刷写完自动扩容，
+  `nvme0n1p3` 2048 MiB → **243110 MiB**（MBR、sfdisk 2.40、`e2fsck -f -p` + `resize2fs` 共 3 分 18 秒），
+  完整日志见 [CHANGELOG.md](CHANGELOG.md) v0.6.8 条目。
+- [ ] （可选，**默认不改**）`CONFIG_BOOTDELAY` 2 → 5，把串口打断窗口从 2 秒拉长到 5 秒。
+  代价：每次冷启多等 3 秒。**没有 `saveenv`**（构建无 env 存储区），只能重编 U-Boot。
+  打断用法见 [`device/uboot/spi/v2/README.md`](../uboot/spi/v2/README.md) 的「串口打断 U-Boot」。
+- [ ] （可选）写盘字节级真进度条：板子 busybox `dd` 没有 `status=progress`，得采样
+  `/sys/block/<盘>/stat` 第 7 列（sectors written）+ `/proc/<dd pid>/io` 的 `rchar`；
+  本地镜像分母已知（`.gz` 尾 4 字节 ISIZE），http 来源拿不到分母只能显示已写 MiB + 速度。
+
+## 怎么拼出来的
 
 `luci-rootfs.py`：
 1. 拉 `downloads.openwrt.org/releases/24.10.1` 的 4 个 Packages 索引
    （`targets/rockchip/armv8` + `packages/aarch64_cortex-a53/{base,luci,packages}`）
 2. 从 seed 列表（base-files/busybox/procd/uci/rpcd/ubus/netifd/uhttpd + luci-base/luci-mod-*/luci-app-ttyd/ttyd +
-   e2fsprogs/sfdisk/blkid/lsblk/fdisk）递归解析 Depends（支持 Provides: 虚拟包名），
-   忽略 kmod/libc 这类由我们内建内核提供的依赖 → 87 个包 ≈ 5.4 MiB ipk
+   e2fsprogs/sfdisk/blkid/lsblk/fdisk + dnsmasq + uclient-fetch）递归解析 Depends
+   （支持 `Provides:` 虚拟包名），忽略 kmod/libc 这类由内建内核提供的依赖
 3. 解包进 rootfs，覆盖 `files/` 下的配置，设 root 口令，建 `/etc/rc.d/S*` 启动链接
-4. `build-luci.sh` 再打 `cpio.gz` + FIT（kernel 与 A 方案完全相同的一份）
+4. 从官方 `armsr/armv8` rootfs 里取 musl 动态加载器 `/lib/ld-musl-aarch64.so.1` 与 `libgcc_s.so.1`
+   （这俩不在任何 ipk 里，缺了所有动态程序 exec 都是 ENOENT）
+5. `build-luci.sh` 打 `cpio.gz` + FIT；内核 `Image.gz` 与 dtb 来自 iStoreOS 编译产物
 
-## 本机实测（2026-12-25）
+`verify-luci.py`（CI 守卫）检查：可执行位、`PT_INTERP` 加载器在 rootfs 内、`DT_NEEDED` 无悬空、
+`dev/console` 是字符设备、端口锚点、`/etc/g68-fit.env` 偏移真指向内核/dtb、
+**内核 Image 里含 `realtek,rtl8367s`（交换驱动内建，=y 不是 =m）**、dtb `/rtlgsw@0 cpu_port == 6`。
 
-- v0.1：rootfs 19 MiB 未压缩 / 5.42 MiB gz → `sys-luci.itb` **12,126,997 B**（11.57 MiB）
-- v0.2（加 dnsmasq + 安装器 + LuCI 页面）：initramfs 5.55 MiB gz → `sys-luci.itb` **12,295,701 B**（11.73 MiB，窗口 16 MiB，余 4.4 MiB）
-- 内含 `/sbin/init`(procd)、`/usr/sbin/uhttpd`、`/usr/bin/ttyd`、`/www/cgi-bin/luci`、`/usr/sbin/dnsmasq`、`/usr/sbin/g68-install`
-- 内含 `/sbin/init`(procd)、`/usr/bin/ucode`、`/usr/bin/ttyd`、`/www/cgi-bin/luci`、`/etc/rc.common`
-
-## 与 A 方案的差异（`files/` 覆盖）
+## `files/` 覆盖（相对上游 OpenWrt 的差异）
 
 | 文件 | 作用 |
 |---|---|
-| `init` | initramfs 的 /init：只挂 proc/sys/dev/tmpfs，然后 `exec /sbin/init`(procd) |
+| `init` | initramfs 的 /init：挂 proc/sys/dev/tmpfs，然后 `exec /sbin/init`(procd) |
+| `etc/init.d/rcS` | 官方包集合里没有 `/etc/init.d/rcS`，按同样语义自己实现（跑 `/etc/rc.d/S*`） |
 | `etc/config/network` + `etc/uci-defaults/99-g68-network` | 自适应网口名写 `lan`，proto dhcp |
-| `etc/config/uhttpd` | 只开 HTTP 80（没有 px5g，不做 https），显式给 `ubus_prefix /ubus` 给 LuCI 用 |
-| `etc/init.d/rcS` | OpenWrt 官方包集合里没有 `/etc/init.d/rcS`，按同样语义自己实现（跑 `/etc/rc.d/S*`） |
-| `etc/init.d/g68-fallback` | 18s 没拿到 DHCP 就给网口加静态 `192.168.99.99/24`，并把 LuCI 地址打到串口 |
+| `etc/config/uhttpd` | 只开 HTTP 80（没有 px5g，不做 https），显式给 `ubus_prefix /ubus` |
 | `etc/config/ttyd` | `@lan` + 8081 + `/bin/login` |
-| `etc/init.d/g68-fallback` | v0.2 起：**所有网口都试 DHCP**（lan=eth0 / lan2=eth1），18s 一个都没拿到 → 第一个有载波的口配静态 `192.168.99.99/24` + **起 dnsmasq 只做 DHCP**（`192.168.99.100-200`）→ 网线直连的电脑自动拿 IP，浏览器开 `http://192.168.99.99/` |
-| `etc/uci-defaults/99-g68-network` | 首次启动把所有物理网口都写成 proto dhcp 的接口（lan / lan2 …） |
-| `usr/sbin/g68-install` | 非交互安装 CLI：`list`（磁盘 JSON）/ `install <盘> [--bg]` / `image <url\|路径> <盘> [--bg]` / `status`（进度 JSON）/ `log` |
-| `usr/share/luci/menu.d/luci-app-g68-installer.json` | LuCI 侧栏加一级菜单「**系统安装**」 |
-| `usr/share/rpcd/acl.d/luci-app-g68-installer.json` | 给该页面 rpcd 权限：`g68-install` exec、日志 read、`reboot` exec |
-| `www/luci-static/resources/view/g68/install.js` | **LuCI 页面**：列出扫描到的磁盘+分区 → 点选 → 「安装到选中磁盘…」弹确认（默认在「返回（不做任何改动）」）→ 后台跑 `g68-install install <盘> --bg` → 每 3 秒轮询进度/日志 |
+| `etc/init.d/g68-fallback` | 所有网口都试 DHCP；**3~4 秒**探测无应答 → 第一个有载波的口配静态 `192.168.99.99/24` + 起 dnsmasq 只做 DHCP（`192.168.99.100-200`）→ 网线直连的电脑自动拿 IP；之后 2 分钟内每 5 秒复探，发现外部 DHCP 服务器就撤掉兜底 |
+| `usr/sbin/g68-install` | 非交互安装 CLI：`list` / `images [--deep] [--cached] [--budget N]`（默认只扫挂载点根目录 + 8s 预算，超时返回已扫到的）/ `install <盘> [--bg]` / `image <url\|路径> <盘> [--bg]` / **`space <盘>`**（盘尾未分配空间，只读 sysfs）/ **`grow <盘> [--bg]`**（把最后一个分区扩到盘尾）/ `status` / `probe <路径>` / `diag` / `log` |
+| `usr/share/luci/menu.d/*.json`、`rpcd/acl.d/*.json` | 侧栏一级菜单「系统安装」「命令行」+ rpcd 权限（`g68-install` exec、日志 read、`reboot`） |
+| `www/luci-static/resources/view/g68/install.js` | LuCI 页面：扫盘 → 点选 → 确认擦除（默认光标在「返回」）→ 后台跑 `g68-install … --bg` → 每 3 秒轮询进度/日志；**本地镜像在页面渲染之后后台扫**（`--cached` 秒填 + 异步重扫，不带阻塞） |
+| `www/luci-static/resources/view/g68/shell.js` | LuCI 页面：iframe 指向 `:8081` |
 
-## 安装逻辑复用 A 方案
+## 完整使用说明（上电 → 进后台 → 刷固件）
 
-安装（GPT 256MiB /boot + 剩余 /、mke2fs、从 SPI FIT 按偏移取内核+dtb 并校验 sha256、写 fstab + extlinux.conf）
-**只有一份代码**：`device/spi-system/installer.sh` 里的 `install_core <盘> <boot_uuid> <root_uuid>`。
-- A 方案：dialog 向导（`install_wizard`）调它，出错弹窗
-- B 方案：`g68-install` CLI 调它，进度写 `PROGRESS n/6 xxx` 到 `/tmp/g68-install.log`，状态写 `/tmp/g68-install.state`
-- `build-luci.sh` 会把 `/etc/g68-fit.env`（内核/dtb 在 FIT 里的偏移+sha256）两遍收敛生成 —— 和 A 一样的做法
+### 1. 上电
 
-装完不动 SPI、不写 bootloader：U-Boot bootstd 扫 usb → mmc0 → nvme 时读盘上的 `/boot/extlinux/extlinux.conf`。
+SPI 里的应急系统是**兜底**：冷启时 U-Boot 按 `usb → mmc0 → nvme → dhcp` 找可引导系统，
+**一个都找不到**才会落进它（这时串口会打印）：
 
-## CI
+```
+NSY G68-PLUS SPI rescue (OpenWrt + LuCI) v0.6.8  build xxxxxxx
+   LuCI : http://<IP>/        (账号 root，密码为空 —— 密码栏留空直接登录)
+   ttyd : http://<IP>:8081/
+   UART2: 1500000 8-N-1
+```
 
-`spi-release.yml` 新增：`with_luci` 输入（默认 false）、`luci` job、`pack-luci` job；
-`with_luci=true` 时产出 `sys-luci.itb` 与整机 `SPI-full-luci.img`（U-Boot 与 A 方案共用）。
+### 2. 接网线 —— 5 个网口任意一个都行
+
+板载 RTL8367S 交换芯片（4 LAN + 1 WAN），**5 个口都插得**，插哪个都会自动获取 IP
+（用户 2026-12-27 逐口实测）。`eth0`(SGMII) / `eth1`(RGMII) 两个 CPU 口都写成 `proto dhcp`。
+
+### 3. 拿 IP：分两种情况
+
+| 场景 | 板子怎么做 | 你怎么进后台 |
+|---|---|---|
+| 网线插**路由器 / 有 DHCP 的交换机** | 自动 DHCP（hostname **`g68rescue`**），约 1~3 秒拿到 | 看串口日志 `[g68] eth0: http://192.168.x.x/`；或在路由器设备列表里找 `g68rescue`；**地址是路由器分的，不固定** |
+| 网线**直连电脑**（没有 DHCP 服务器） | 上电探测 3~4 秒没人应答 → 自己配 **`192.168.99.99/24`** + 起 dnsmasq 给电脑发地址（池 `192.168.99.100-200`，网关/DNS 都指 .99） | 电脑网卡设成自动获取 IP，等 5~10 秒，浏览器开 **`http://192.168.99.99/`** |
+
+> 兜底后 2 分钟内每 5 秒复探一次：一旦发现**外部** DHCP 服务器（路由器其实在，只是刚起来慢了），
+> 立刻关掉自己的 dnsmasq、撤掉静态地址、改用 DHCP —— 不会在正常网络里乱发地址。
+> 所以 192.168.99.99 是「**没路由器时**」的固定入口；接了路由器时用路由器分的那个 IP。
+
+### 4. 登录
+
+浏览器开 `http://<IP>/` → 账号 **`root`**，**密码栏留空直接进**
+（构建期 `G68_ROOT_PASS=xxx` 可设口令）。命令行备用入口：`http://<IP>:8081/`（ttyd）或串口 `UART2 1500000 8-N-1`。
+
+### 5. 侧栏「系统安装」→ 刷固件
+
+1. 第 1 步选目标盘（`/dev/sda` = 你的 U 盘）；
+2. 「镜像地址」填 `http://<你的电脑IP>/xxx.img.gz`，**或**从下拉框选 U 盘里扫到的本地镜像（会自动填进地址栏）；
+3. 点「把镜像写到选中磁盘…」→ 弹窗点「确认整盘写入」；
+4. 等下面「进度 / 日志」跑完 → 页面会出现「重启进入新系统」按钮（**不会自动重启**，只有你点了确认才会）；
+5. **v0.6.7：分区自动扩到最大** —— 镜像写完页面会**自己**跑一次扩容（提示「正在自动把
+   /dev/nvme0n1p3 扩到最大」→「分区扩容完成：… 现在 243110 MiB」），不用你点；
+   也可以选中那块盘，第 1 步下面会出现「把 N GiB 全部并入 /dev/nvme0n1p3」按钮手动补一刀。
+   命令行等价：`g68-install space nvme0n1` / `g68-install grow nvme0n1`。
+   ⚠ **扩容要时间（243 GiB 实测 3 分 18 秒，e2fsck + resize2fs）**：v0.6.8 起扩容期间页面顶部
+   会显示黄色大字「⏳ 正在扩容文件系统 —— 请勿重启、不要断电」，并且**不会出现重启按钮**；
+   等扩容完成、按钮变成「重启进入新系统（扩容已完成）」再重启（**系统不会自动重启**）。
+   ⚠ 要单独划 Docker 分区不在这里做 —— 进新系统后在磁盘管理里自己划。
+
+### ⚠ 烧录时有一段会像卡住 —— 这是正常的
+
+| 阶段 | 大概耗时 | 页面表现 |
+|---|---|---|
+| `1/2 copy-image`（只有「镜像就在目标盘上」时才走这条，先整份拷进内存 `/tmp`） | 165 MB ≈ 10~30 秒；1.6 GB ≈ 1~2 分钟 | 进度条 50% 不动 |
+| **`1/1 write-image` 真正写盘（dd）** | 解压后 ~600 MB ≈ **30 秒~2 分钟**（U 盘写速 15~30 MB/s）；1.6 GB 镜像 ≈ **2~5 分钟**；烂 U 盘/大镜像可能到 10 分钟 | 进度条**一上来就是 100% 然后停住**，日志区也不动 |
+| `sync` 收尾 | 5~30 秒 | 同上 |
+
+- 页面上会一直显示「正在执行: …（100%）」而**不报错**，这就是在写 —— **不要断电、不要拔盘**，
+  跑完会变成「上次执行：完成」+ 绿条 + 「重启进入新系统」按钮。
+- 想确认它真在干活（不是真卡死）：串口/ttyd 里跑 `g68-install status`，或
+  `ps | grep dd` 看 dd 在不在、`g68-install log 20` 看日志。
+- 为什么进度条不涨：`dd` 只在**结束时**才打印「N bytes copied」；v0.6.6 及之前没有字节级进度
+  （板子的 busybox `dd` 没有 `status=progress`）。v0.6.7 起页面顶部就有这段提示文案；
+  **字节级真进度条仍在待办里**（见下）。
+
+## 烧录器（「写入现成系统镜像」）怎么用
+
+1. **在线**：填 `http://<你的电脑IP>/<镜像>.img.gz`（板子只有 http，没有 TLS 库）
+2. **U 盘**：把 `.img` / `.img.gz` / `.gz` 放 U 盘根目录或子目录（≤3 层）→ 页面下拉里会出现
+   - 扫描**大小写不敏感**（`IMG.GZ`、`UPPER.IMG` 都认），`*.gz` 一律按"整盘镜像的 gz"边解压边写
+   - 页面会先把 `/dev/sd*[0-9]`、`/dev/nvme*n*p*`、`/dev/mmcblk*p*` **只读**挂到 `/mnt/media*`
+     再扫（rootfs 没装 block-mount，默认插 U 盘 `/mnt` 是空的）；挂不上的文件系统（如 NTFS）安静跳过
+3. 选目标盘 → 点「把镜像写到选中磁盘…」→ 确认擦除
+
+⚠ 装/写都是**整盘擦除**。写现成镜像不做分区/格式化/引导配置，镜像本身必须自带引导
+（Rockchip 官方/immortalwrt/iStoreOS 的 sysupgrade ext4 镜像都行）。
+
+## 安装逻辑只有一份
+
+`device/spi-common/installer.sh` 里的 `install_core <盘> <boot_uuid> <root_uuid>`：
+GPT（p1 256MiB /boot + p2 剩余 /）→ mke2fs → 从 SPI flash 的 FIT 按偏移取内核 + dtb（sha256 校验）
+→ 拷当前 rootfs → 写 fstab + extlinux.conf → sync。`g68-install` 加载它并输出 `PROGRESS n/6 xxx`
+给网页轮询。装完不动 SPI、不写 bootloader：U-Boot bootstd 扫盘时读 `/boot/extlinux/extlinux.conf`。
+
+## CI / 产物
+
+`spi-release.yml`：`luci` job（~50 分钟，编译内核 + 拼 rootfs + FIT）→ `pack-luci` job
+（合并 `SPI-full-luci.img` = U-Boot + sys-luci.itb，32 MiB；main 上 `publish=true` 时打 Release）。
+
+- 产物：`sys-luci.itb`（只换系统）/ `SPI-full-luci.img`（整片 32 MiB）
+- 内核 `Image.gz` ~6.4 MiB、`sys-luci.itb` ~12.6 MiB，U-Boot 读取窗口 16 MiB（余 ~3.4 MiB）

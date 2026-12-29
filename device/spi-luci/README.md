@@ -229,7 +229,7 @@ SPI 里的应急系统是**兜底**：冷启时 U-Boot 按 `usb → mmc0 → nvm
 **一个都找不到**才会落进它（这时串口会打印）：
 
 ```
-NSY G68-PLUS SPI rescue (OpenWrt + LuCI) v0.6.9  build xxxxxxx
+NSY G68-PLUS SPI rescue (OpenWrt + LuCI) v0.6.10  build xxxxxxx
    LuCI : http://<IP>/        (账号 root，密码为空 —— 密码栏留空直接登录)
    ttyd : http://<IP>:8081/
    UART2: 1500000 8-N-1

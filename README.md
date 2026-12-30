@@ -12,6 +12,7 @@
 > **v0.6.13 修「点新建分区后没反馈 / 重启按钮不见了」**：进度条加斜纹动画（`@keyframes g68stripes`）并在状态行解析心跳 `⏳ 已跑 N 秒（该盘已写 X MiB）` + 步骤链；`inode_size(-I)` 改成**下拉预设（256/512/1024/2048/4096/128 + 自定义）＋右边可手打**，选到就出说明并实时算 inode 数（Docker→4096、普通数据盘→256）；那一栏换成醒目黄条（流程/默认值/风险/MBR 4 主分区限制）；**重启按钮固定到页面底部「第 3 步 · 收尾」**，忙时在但禁用、空闲即可点（不再要求上次 exit=0）；后端 `partadd` 在动盘前校验 `-I` 必须是 2 的幂。
 > **v0.6.14 修「分区 2 GiB 但正式系统 overlay 只有几 MB」**：新增 `ext4_fs_mb`（读 ext4 超级块算文件系统实际大小，rootfs 里没有 dumpe2fs → 用 busybox `hexdump`）；`space` 多报 `last_fs_mb` / `fs_short`；新命令 `resizefs`（`e2fsck -f -p` + `resize2fs`，**只动文件系统不动分区表**）；页面在 `fs_short` 时弹黄条 + 一键「把 ext4 扩到分区大小」。
 > **进应急系统免编译入口**：U 盘根目录放 Release 里的 `boot.scr`（`bootflow` 认它）→ 上电即进 SPI 应急系统；拔盘恢复正常启动。详见 [`device/spi-luci/README.md`](device/spi-luci/README.md)。
+> **U-Boot 里原生刷 SPI（不用 RKDevTool）**：产物里 `sf read/write/erase/update`、`fatload`/`ext4load`、`cmp.b`、`usb start` 都有（`mtd` 命令没有）→ 串口里 `fatload usb 0:1 0x10000000 <32MiB img>` → `sf update 0x10000000 0x0 0x2000000` → `sf read` + `cmp.b` 回读核对 → `reset`。也能只刷 `0x200000` 的 itb；还给了自动版 `g68-flash-spi.scr`（改名 `boot.scr` + U 盘放 `g68-flash-spi.img`，插上上电即刷）。完整命令/风险/回退见 [`docs/UBOOT-FLASH-SPI.md`](docs/UBOOT-FLASH-SPI.md)。
 > 使用说明见 [`device/spi-luci/README.md`](device/spi-luci/README.md#完整使用说明上电--进后台--刷固件)。
 > 产物与 sha256 以 Releases 页为准：`spi-luci-v0.6.14`（[releases](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest)）。
 > 旧版 v0.6.7 真机 NVMe 扩容日志见[下方](#nvme-真机刷机--自动扩容日志v067-实测参考)。

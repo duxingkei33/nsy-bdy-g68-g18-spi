@@ -55,6 +55,26 @@ OpenWrt 首启只在「没有 / 不认识的 rootfs_data」时才自己格式化
 mkimage -A arm64 -O linux -T script -C none -n g68rescue -d g68-emergency.cmd boot.scr
 ```
 
+### U-Boot 里原生刷 SPI（不用 RKDevTool / 不用 MaskROM）
+
+这个 U-Boot 产物里 `sf read/write/erase/update`、`fatload`/`ext4load`、`cmp.b`、`usb start` **都在**
+（`mtd` 命令没有，所以用 `sf`）。串口打断 autoboot 后在 `=>` 里：
+
+```sh
+usb start
+fatload usb 0:1 0x10000000 SPI-full-luci-v0.6.14-g68-32MiB.img   # 必须是未压缩的 32 MiB img
+sf probe
+sf update 0x10000000 0x0 0x2000000                              # 擦+写（相同扇区会跳过）
+sf read 0x12000000 0x0 0x2000000
+cmp.b 0x10000000 0x12000000 0x2000000                           # 必须 "Total of 33554432 bytes were the same"
+reset
+```
+
+只换应急系统就写 `0x200000` 那一段：`fatload … sys-luci-…-g68.itb` → `sf update 0x10000000 0x200000 0xc774dd`。
+自动版：U 盘放 `g68-flash-spi.img`（整片 img）+ 把 `g68-flash-spi.scr` 改名成 `boot.scr` → 插上上电即刷。
+完整说明（含 `sf update` 不自带校验、`.img.gz` 不能直接刷、断电走 MaskROM 等）见
+[`docs/UBOOT-FLASH-SPI.md`](../../../docs/UBOOT-FLASH-SPI.md)。
+
 ### 2026-12-30 v0.6.13：点完新建分区没反馈 + inode 不知道填多少 + 重启按钮不见了
 
 真机现场（v0.6.12，50000 MiB / 卷标 docker / `-I 4096`）：点完「新建分区并格式化」

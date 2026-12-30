@@ -74,7 +74,12 @@ Hit any key to stop autoboot:  2
 1. **拔盘**：bootcmd 是 `while true` 轮询 `usb → mmc0 → nvme → dhcp`（×3 轮）→ 飞牛 NVMe 兜底 → SPI 应急系统，
    把不想要的引导盘拔掉/清掉，它自动落到下一个 —— 不用打断（最省事）。
 2. **把窗口改长**：`CONFIG_BOOTDELAY=5` 重编（代价：每次冷启多等 3 秒）。已列入 v0.6.7 待办（可选，默认不改）。
-3. **完全起不来**：断电按住 Reset 上电 → MaskROM（或短接 SPI 脚 4/6）走 RKDevTool —— 这是刷机救援，不是打断。
+3. **在 U-Boot 里原生刷 SPI**（不用 RKDevTool）：`usb start` → `fatload usb 0:1 0x10000000 <32MiB img>` →
+   `sf probe` → `sf update 0x10000000 0x0 0x2000000` → `sf read 0x12000000 0x0 0x2000000` +
+   `cmp.b 0x10000000 0x12000000 0x2000000` → `reset`（产物里 `sf update/erase/write/read`、`fatload`、
+   `ext4load`、`cmp.b` 都在；`mtd` 命令没有）。顺手也给了自动版 `g68-flash-spi.scr`。详见
+   `docs/UBOOT-FLASH-SPI.md`。
+4. **完全起不来**：断电按住 Reset 上电 → MaskROM（或短接 SPI 脚 4/6）走 RKDevTool —— 这是刷机救援，不是打断。
 
 ## 构建
 

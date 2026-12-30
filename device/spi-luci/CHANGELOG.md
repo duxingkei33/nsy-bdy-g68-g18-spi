@@ -1,5 +1,38 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-30 · v0.6.15：**扫每个分区**（不只最后分区）+ `resizefs` 可指定分区号
+
+用户追问 v0.6.14 的「把 ext4 扩到分区大小（4 → 2048 MiB）」是不是硬编码。核查结论：
+**没有硬编码任何设备名/分区号**（盘名来自页面选中的盘、分区号来自 `sfdisk` 读出来的表、
+fs 大小来自 ext4 超级块），但**只扫「最后分区」**——如果短的是 `p1`/`p2`，页面完全看不到。
+这属于同一类盲区，所以改成全分区扫描。
+
+**修法（后端 `g68-install`）**
+1. `space` 的 `parts[]` 里**每个分区**都读一次 ext4 超级块（原来只有最后一个分区读）：
+   新增字段 `fs_mb`（文件系统实际 MiB）和 `fs_short`（比分区小 8 MiB 以上）。
+2. 顶层新增 `fs_short_n`（异常分区个数）和 `fs_short_parts`（异常分区号数组，如 `[2]`）；
+   原来的 `fs_short` / `last_fs_mb` 保留（还是指最后分区，向后兼容）。
+3. `resizefs` 支持指定分区号：`resizefs <盘名> [分区号] [--bg]`（不写 = 最后一个分区，老用法不变）；
+   按分区号在表里找 start/size，分区号不存在 → 明确 FAIL（「没有第 N 个分区」），
+   不是数字 → CLI 直接报错 exit 2，两者都在动盘前拦住。
+
+**修法（前端 `install.js`）**
+- 顶部黄条按 `parts[].fs_short` 汇总，**列出所有异常分区**（一条一个 `/dev/xxx 的文件系统只有 X MiB，但分区有 Y MiB`），
+  并提示「非最后分区的按钮在上面的分区列表里」。
+- 分区列表里每个异常分区**自己那一行**：红字 `⚠ 文件系统只有 X MiB（分区 Y MiB）` +
+  按钮 **「扩到分区大小（X → Y MiB）」**（在用 / stale 时不给按钮，写明原因）。
+- 最后分区异常仍保留原来的大按钮；确认弹窗 / `resizefs` 调用**显式带分区号**；
+  完成通知按实际扩的那个分区报（`lastResizeNum`）。
+
+**测试**
+- `test-g68-grow.sh` 128 → **143** 项：p2 装 4 MiB fs 而 p3 满 → `fs_short=false` 但
+  `fs_short_n=1` / `fs_short_parts=[2]`、`parts[].fs_mb` 正确；`resizefs <盘> 2` 只打 p2、
+  不动 p3 / 不调 sfdisk；扩完 `fs_short_n=0`；分区号 9 → exit 2「没有第 9 个分区」且不跑 e2fsck；
+  分区号 `abc` → exit 2；不写分区号仍是最后分区 noop。
+- `test-install-js.js` 157 → **169** 项：黄条列 p1；p1 那行有按钮、p2/p3 没有；弹窗针对 p1；
+  确认后发 `resizefs nvme0n1 1 --bg`；p1+p3 都短时两条提示 + 大按钮在且 p3 行不重复。
+- `verify-luci.py`：+5 个 `g68-install` 锚点、+2 个 `install.js` 锚点。
+
 ## 2026-12-30 · v0.6.14：分区 2 GiB 但 overlay 只有几 MB → 检测出来 + 一键扩文件系统（resizefs）
 
 真机反馈：用应急系统装完系统（immortalwrt 整盘镜像），最后分区在应急系统里是 **2 GiB**，

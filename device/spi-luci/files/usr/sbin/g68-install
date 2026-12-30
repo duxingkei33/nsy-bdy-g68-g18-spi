@@ -14,8 +14,9 @@
 #    g68-install space <盘名>             盘尾还有多少未分配空间（JSON，只读；页面自动检测用）
 #    g68-install grow <盘名> <新大小MiB> [--bg]  把最后一个分区扩到**指定大小**（不再默认扩到最大；只能扩不能缩）
 #    g68-install partadd <盘名> <大小MiB> [--inode N] [--label NAME] [--bg]  新建分区并默认格式化 ext4（-I 推荐 4096）
-#    g68-install resizefs <盘名> [--bg]   把最后一个分区的 ext4 **文件系统**扩到整个分区（不动分区表；
-#                                        e2fsck -f -p + resize2fs，数据保留）—— 修「分区 2 GiB 但 overlay 只有几 MB」
+#    g68-install resizefs <盘名> [分区号] [--bg]  把该分区（不写 = 最后一个）的 ext4 **文件系统**扩到整个分区
+#                                        （不动分区表；e2fsck -f -p + resize2fs，数据保留）——
+#                                        修「分区 2 GiB 但 overlay 只有几 MB」；页面会扫**每个**分区来找这种异常
 #    g68-install partdel <盘名> <分区号> [--bg]  删除一个未挂载分区（空间回收为未分配）
 #    g68-install reread <盘名|all> [--write]  让内核重读分区表（dd 完整盘镜像后必做；「重新扫描磁盘」也调它）
 #                                        默认只读（blockdev --rereadpt / sfdisk --reapply）；
@@ -705,7 +706,7 @@ space_json() {   # space_json <盘名>
 	esac
 	[ "$_stale" = true ] && _grow=false     # 内核表还是旧表 → 先重读/重启，别动表
 
-	_pj=''; _psep=''
+	_pj=''; _psep=''; _sn=0; _snp=''
 	for _l in $_pl; do
 		_pn=$(printf '%s' "$_l" | cut -d: -f1)
 		_pst=$(printf '%s' "$_l" | cut -d: -f2)
@@ -713,16 +714,31 @@ space_json() {   # space_json <盘名>
 		_pbn=$(part_bn "$_sd" "$_pn")
 		_pfs=$(blkid_type "/dev/$_pbn")
 		_puse=$(dev_in_use "/dev/$_pbn")
-		_pj="${_pj}${_psep}{\"num\":${_pn},\"part\":\"$(printf '%s' "$_pbn" | jsq)\",\"start\":${_pst},\"size\":${_psz},\"size_mb\":$(( _psz / 2048 )),\"fs\":\"$(printf '%s' "$_pfs" | jsq)\",\"in_use\":\"$(printf '%s' "$_puse" | jsq)\"}"
+		_pmb=$(( _psz / 2048 ))
+		# v0.6.15：**每个**分区都读一次 ext4 超级块（以前只看最后分区，p1/p2 短了就瞎了）
+		#   fs_mb = 文件系统实际 MiB；fs_short = 比分区小 8 MiB 以上（分区大小 ≠ 文件系统大小）
+		_pfsmb=0; _pshort=false
+		case "$_pfs" in
+			ext2|ext3|ext4)
+				_pfsmb=$(ext4_fs_mb "/dev/$_pbn" 2>/dev/null || echo 0)
+				case "$_pfsmb" in ''|*[!0-9]*) _pfsmb=0 ;; esac
+				if [ "$_pfsmb" -gt 0 ] && [ "$_pfsmb" -lt $(( _pmb - 8 )) ]; then
+					_pshort=true
+					_sn=$(( _sn + 1 ))
+					_snp="${_snp}${_snp:+,}${_pn}"
+				fi
+				;;
+		esac
+		_pj="${_pj}${_psep}{\"num\":${_pn},\"part\":\"$(printf '%s' "$_pbn" | jsq)\",\"start\":${_pst},\"size\":${_psz},\"size_mb\":${_pmb},\"fs\":\"$(printf '%s' "$_pfs" | jsq)\",\"fs_mb\":${_pfsmb},\"fs_short\":${_pshort},\"in_use\":\"$(printf '%s' "$_puse" | jsq)\"}"
 		_psep=','
 	done
 	_rsv=0; [ "$_tbl" = gpt ] && _rsv=$(gpt_rsv "$_sd")
 	_maxmb=0
 	[ "${_lnum:-0}" -ge 1 ] && _maxmb=$(( (_tot - _rsv - _lst) / 2048 ))
 
-	printf '{"status":"ok","disk":"%s","table":"%s","total_mb":%s,"free_mb":%s,"free_sectors":%s,"last_num":%s,"last_part":"%s","last_fs":"%s","last_size_mb":%s,"last_fs_mb":%s,"fs_short":%s,"last_max_mb":%s,"last_in_use":"%s","growable":%s,"stale":%s,"parts":[%s]}\n' \
+	printf '{"status":"ok","disk":"%s","table":"%s","total_mb":%s,"free_mb":%s,"free_sectors":%s,"last_num":%s,"last_part":"%s","last_fs":"%s","last_size_mb":%s,"last_fs_mb":%s,"fs_short":%s,"fs_short_n":%s,"fs_short_parts":[%s],"last_max_mb":%s,"last_in_use":"%s","growable":%s,"stale":%s,"parts":[%s]}\n' \
 		"$(printf '%s' "$_sd" | jsq)" "$_tbl" "$(( _tot / 2048 ))" "$(( _free / 2048 ))" "$_free" \
-		"$_lnum" "$_lpart" "$_lfs" "$(( _lsz / 2048 ))" "$_lfsmb" "$_fsshort" "$_maxmb" "$(printf '%s' "$_luse" | jsq)" "$_grow" "$_stale" "$_pj"
+		"$_lnum" "$_lpart" "$_lfs" "$(( _lsz / 2048 ))" "$_lfsmb" "$_fsshort" "$_sn" "$_snp" "$_maxmb" "$(printf '%s' "$_luse" | jsq)" "$_grow" "$_stale" "$_pj"
 }
 
 run_grow() {   # run_grow <盘名> <新大小MiB> —— 扩到指定大小（必须显式；只能扩不能缩；在用就拒）
@@ -840,25 +856,39 @@ run_grow() {   # run_grow <盘名> <新大小MiB> —— 扩到指定大小（�
 	return 0
 }
 
-# v0.6.14：把最后分区的 ext4 **文件系统**扩到整个分区（**不动分区表**）
-#   resizefs <盘名>
+# v0.6.15：把**指定分区**的 ext4 **文件系统**扩到整个分区（**不动分区表**）
+#   resizefs <盘名> [分区号]      —— 不写分区号 = 最后一个分区（保持老用法）
 #   修的真机问题：写 immortalwrt 镜像后分区 2 GiB，但里面那个 ext4 只有几 MB（镜像里
 #   rootfs_data 是小 fs）→ 进正式系统 df /overlay 只有几 MB；手动 mkfs.ext4 一次才好。
 #   这里只跑 e2fsck -f -p + resize2fs（数据保留，比 mkfs 安全）；已经是分区大小就 noop。
 run_resizefs() {
 	_gd="${1:-}"
+	_wnum="${2:-}"
 	: > "$LOG"
-	[ -n "$_gd" ] || { echo "用法: resizefs <盘名>" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
+	[ -n "$_gd" ] || { echo "用法: resizefs <盘名> [分区号]" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
 	[ -b "/dev/$_gd" ] || { echo "没有 /dev/$_gd" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
 	_pl=$(parts_lines "$_gd")
 	_last=$(printf '%s\n' "$_pl" | tail -1)
-	_lnum=$(printf '%s' "$_last" | cut -d: -f1)
-	_lsz=$(printf '%s' "$_last" | cut -d: -f3)
-	case "$_lnum" in ''|*[!0-9]*) _lnum=0 ;; esac
-	case "$_lsz" in ''|*[!0-9]*) _lsz=0 ;; esac
+	if [ -n "$_wnum" ] && [ "$_wnum" != "0" ]; then
+		case "$_wnum" in ''|*[!0-9]*)
+			log "FAIL: 分区号必须是数字（$_wnum）"; echo 2 > "$STAT"; exit 2 ;;
+		esac
+		_lnum="$_wnum"
+	else
+		_lnum=$(printf '%s' "$_last" | cut -d: -f1)
+		case "$_lnum" in ''|*[!0-9]*) _lnum=0 ;; esac
+	fi
 	if [ "$_lnum" -lt 1 ]; then
 		log "FAIL: $_gd 上没有任何分区（先写镜像 / 新建分区）"; echo 2 > "$STAT"; exit 2
 	fi
+	# 按分区号在表里找它的 start/size（指定的分区可能不是最后一个）
+	_line=$(printf '%s\n' "$_pl" | awk -F: -v n="$_lnum" '$1==n{print; exit}')
+	if [ -z "$_line" ]; then
+		log "FAIL: $_gd 上没有第 $_lnum 个分区（现有分区：$(printf '%s' "$_pl" | tr '\n' ' ')）"
+		echo 2 > "$STAT"; exit 2
+	fi
+	_lsz=$(printf '%s' "$_line" | cut -d: -f3)
+	case "$_lsz" in ''|*[!0-9]*) _lsz=0 ;; esac
 	_pdev=$(part_dev "$_gd" "$_lnum")
 	_pbn=$(part_bn "$_gd" "$_lnum")
 	_partmb=$(( _lsz / 2048 ))
@@ -1145,11 +1175,18 @@ case "$cmd" in
 		;;
 	resizefs)
 		rd="${1:-}"; ropt="${2:-}"
-		[ -n "$rd" ] || { echo '{"error":"用法: g68-install resizefs <盘名> [--bg]"}'; exit 2; }
-		case "$ropt" in
-			--bg) echo 0 > "$STAT"; spawn_bg resizefs "$rd" ;;
-			*)    run_resizefs "$rd" ;;
-		esac
+		[ -n "$rd" ] || { echo '{"error":"用法: g68-install resizefs <盘名> [分区号] [--bg]"}'; exit 2; }
+		rnum=""; rbg=0
+		for a in "$ropt" "${3:-}"; do
+			case "$a" in
+				'')     ;;
+				--bg)   rbg=1 ;;
+				*[!0-9]*) echo '{"error":"分区号必须是数字（resizefs <盘名> [分区号] [--bg]）"}'; exit 2 ;;
+				*)      rnum="$a" ;;
+			esac
+		done
+		if [ "$rbg" = 1 ]; then echo 0 > "$STAT"; spawn_bg resizefs "$rd" "$rnum"
+		else run_resizefs "$rd" "$rnum"; fi
 		;;
 	partdel)
 		pd="${1:-}"; pnum="${2:-}"; popt="${3:-}"
@@ -1219,7 +1256,7 @@ case "$cmd" in
 		esac
 		;;
 	*)
-		echo "用法: g68-install {list|images [--deep] [--cached] [--nomount] [--budget N]|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|space <盘名>|grow <盘名> <新大小MiB> [--bg]|partadd <盘名> <大小MiB> [--inode N] [--label NAME] [--bg]|resizefs <盘名> [--bg]|partdel <盘名> <分区号> [--bg]|status|probe <路径>|diag|log [n]}"
+		echo "用法: g68-install {list|images [--deep] [--cached] [--nomount] [--budget N]|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|space <盘名>|grow <盘名> <新大小MiB> [--bg]|partadd <盘名> <大小MiB> [--inode N] [--label NAME] [--bg]|resizefs <盘名> [分区号] [--bg]|partdel <盘名> <分区号> [--bg]|status|probe <路径>|diag|log [n]}"
 		exit 2
 		;;
 esac

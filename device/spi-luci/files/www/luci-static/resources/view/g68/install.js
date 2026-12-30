@@ -566,6 +566,11 @@ return view.extend({
 				var row = [
 					E('code', {}, '/dev/' + p.part), ' ' + p.size_mb + ' MiB  ' + (p.fs || '未知')
 				];
+				// v0.6.15：每个分区的文件系统实际大小都算出来了 —— 比分区小就在这一行标出来
+				if (p.fs_short) {
+					row.push(E('span', { 'style': 'color:#c00' },
+						'  ⚠ 文件系统只有 ' + p.fs_mb + ' MiB（分区 ' + p.size_mb + ' MiB）'));
+				}
 				if (p.in_use) {
 					row.push(E('span', { 'style': 'opacity:.85' }, '  （在用：' + p.in_use + '，不能删）'));
 				} else if (d.stale) {
@@ -576,6 +581,20 @@ return view.extend({
 						'class': 'cbi-button cbi-button-negative',
 						'click': ui.createHandlerFn(self, function() { return self.handlePartDel(dev, p.num, p.part); })
 					}, '删除'));
+				}
+				// 非最后分区的 fs_short → 按钮就在它自己这一行（最后分区的按钮在下面黄条处）
+				if (p.fs_short && p.num !== d.last_num && !d.stale) {
+					if (p.in_use) {
+						row.push(E('span', { 'style': 'opacity:.85' }, '  （在用：先 unmount 才能扩文件系统）'));
+					} else {
+						row.push(' ');
+						row.push(E('button', {
+							'class': 'cbi-button cbi-button-action important',
+							'click': ui.createHandlerFn(self, function() {
+								return self.handleResizeFs(p.num, p.part, p.fs_mb, p.size_mb);
+							})
+						}, '扩到分区大小（' + p.fs_mb + ' → ' + p.size_mb + ' MiB）'));
+					}
 				}
 				box.appendChild(E('p', { 'style': 'margin:.15em 0' }, row));
 			});
@@ -617,25 +636,38 @@ return view.extend({
 				'sfdisk -N → e2fsck -f -p → resize2fs，数据保留，别断电；扩容期间不要重启。'));
 		}
 
-		// ---- v0.6.14：最后分区的文件系统比分区小（OpenWrt 的 rootfs_data / overlay 只有几 MB）----
+		// ---- v0.6.15：**扫描每个分区**（不只最后分区），文件系统比分区小 → 黄条 + 一键扩文件系统 ----
 		//   真机：写完 immortalwrt 镜像，分区 2 GiB，但里面那个 ext4 只有几 MB
 		//   → 进正式系统后 df /overlay 只有几 MB，得自己格式化一次才好。
-		//   这里检测到就黄条提示 + 一键 e2fsck + resize2fs（只动文件系统，数据保留）。
-		if (d.fs_short) {
+		//   后端 `space` 现在对**每个** ext 分区读超级块算 fs_mb / fs_short（原来只看最后一个分区，
+		//   如果短的是 p1 或 p2 就完全看不到）。这里：顶部汇总一条黄条，非最后分区的按钮在分区列表自己那行。
+		var shortParts = (d.parts || []).filter(function(p) { return p.fs_short; });
+		if (!shortParts.length && d.fs_short) {
+			shortParts = [ { num: d.last_num, part: d.last_part, fs_mb: d.last_fs_mb, size_mb: d.last_size_mb } ];
+		}
+		if (shortParts.length) {
+			var shortLines = shortParts.map(function(p) {
+				return '⚠ /dev/' + p.part + ' 的文件系统只有 ' + p.fs_mb + ' MiB，但分区有 ' + p.size_mb + ' MiB。';
+			});
 			box.appendChild(E('div', { 'class': 'alert-message warning', 'style': 'font-size:.93em; margin:.5em 0' }, [
-				E('strong', {}, '⚠ /dev/' + d.last_part + ' 的文件系统只有 ' + d.last_fs_mb +
-					' MiB，但分区有 ' + d.last_size_mb + ' MiB。'),
+				E('strong', {}, shortLines.join(' ')),
 				E('br'), '如果这是 OpenWrt / immortalwrt 的 rootfs_data（overlay），进正式系统后 ' +
 					'df /overlay 就只会有几 MB —— 镜像里那个 ext4 本来就是按几 MB 建的。',
 				E('br'), '点下面的按钮把文件系统扩到整个分区（e2fsck -f -p → resize2fs，**不动分区表、数据保留**，几秒就到），' +
-					'然后重启进正式系统即可。'
+					'然后重启进正式系统即可。',
+				(shortParts.some(function(p) { return p.num !== d.last_num; })
+					? E('div', { 'style': 'margin-top:.3em' },
+						'非最后分区的按钮在上面的分区列表里、它自己那一行（「扩到分区大小…」）。')
+					: '')
 			]));
-			box.appendChild(E('p', {}, [
-				E('button', {
-					'class': 'cbi-button cbi-button-action important',
-					'click': ui.createHandlerFn(this, function() { return self.handleResizeFs(); })
-				}, '把 ext4 扩到分区大小（' + d.last_fs_mb + ' → ' + d.last_size_mb + ' MiB）')
-			]));
+			if (d.fs_short) {
+				box.appendChild(E('p', {}, [
+					E('button', {
+						'class': 'cbi-button cbi-button-action important',
+						'click': ui.createHandlerFn(this, function() { return self.handleResizeFs(); })
+					}, '把 ext4 扩到分区大小（' + d.last_fs_mb + ' → ' + d.last_size_mb + ' MiB）')
+				]));
+			}
 		}
 
 		// ---- 在剩余空间新建分区 + 默认格式化 ext4（-I inode_size，Docker 推荐 4096） ----
@@ -724,17 +756,22 @@ return view.extend({
 		}
 	},
 
-	// v0.6.14：把最后分区的 ext4 文件系统扩到整个分区（e2fsck + resize2fs，不动分区表）
-	handleResizeFs: function() {
+	// v0.6.15：把指定分区的 ext4 文件系统扩到整个分区（e2fsck + resize2fs，不动分区表）
+	//   参数都可省：省了就是最后分区（老用法 / 顶部黄条那个大按钮）
+	handleResizeFs: function(pnum, pbn, fsMb, partMb) {
 		var self = this, dev = this.sel;
 		if (!dev) return Promise.resolve();
 		var d = this.spaceMap[dev] || {};
-		if (!d.last_part) return Promise.resolve();
-		return ui.showModal('把 /dev/' + d.last_part + ' 的 ext4 扩到分区大小', [
-			E('p', {}, '/dev/' + d.last_part + '：文件系统现在 ' + (d.last_fs_mb || '?') +
-				' MiB，分区 ' + d.last_size_mb + ' MiB。'),
+		pnum = pnum || d.last_num;
+		pbn = pbn || d.last_part;
+		fsMb = fsMb || d.last_fs_mb || 0;
+		partMb = partMb || d.last_size_mb || 0;
+		if (!pbn) return Promise.resolve();
+		return ui.showModal('把 /dev/' + pbn + ' 的 ext4 扩到分区大小', [
+			E('p', {}, '/dev/' + pbn + '：文件系统现在 ' + fsMb +
+				' MiB，分区 ' + partMb + ' MiB。'),
 			E('ul', {}, [
-				E('li', {}, 'e2fsck -f -p /dev/' + d.last_part + ' → resize2fs /dev/' + d.last_part),
+				E('li', {}, 'e2fsck -f -p /dev/' + pbn + ' → resize2fs /dev/' + pbn),
 				E('li', {}, ['只动文件系统，', E('strong', {}, '不动分区表'), '；数据保留（这不是重新格式化）']),
 				E('li', {}, '分区正在挂载/使用时会被拒绝（脚本不会去卸载别人的分区）')
 			]),
@@ -743,20 +780,24 @@ return view.extend({
 				' ',
 				E('button', { 'class': 'btn cbi-button-negative', 'click': ui.createHandlerFn(self, function() {
 					ui.hideModal();
-					return self.startResizeFs(dev);
+					return self.startResizeFs(dev, pnum, pbn);
 				}) }, '确认扩容文件系统')
 			])
 		]);
 	},
 
-	startResizeFs: function(dev) {
+	startResizeFs: function(dev, pnum, pbn) {
 		var self = this;
 		this.lastOp = 'resizefs';
+		this.lastResizeNum = pnum || null;
 		this.growPending = true;      // 复用扩容的「进行中」横幅 + 禁止重启
 		ui.addNotification(null, E('p', {},
-			'已开始把 /dev/' + dev + ' 最后分区的 ext4 扩到分区大小（e2fsck + resize2fs）—— 请勿重启、不要断电'), 'info');
+			'已开始把 /dev/' + (pbn || dev) + ' 的 ext4 扩到分区大小（e2fsck + resize2fs）—— 请勿重启、不要断电'), 'info');
 		this.renderStatus();
-		return execT([ 'resizefs', dev, '--bg' ], 15000).then(function() {
+		var args = [ 'resizefs', dev ];
+		if (pnum) args.push(String(pnum));
+		args.push('--bg');
+		return execT(args, 15000).then(function() {
 			return self.pollStatus();
 		}).catch(function(e) {
 			ui.addNotification(null, E('p', {}, '启动扩容文件系统失败: ' + errText(e)), 'error');
@@ -1050,9 +1091,15 @@ return view.extend({
 								'（新建默认格式化 ext4，Docker 推荐 -I 4096）；系统不会自动扩容/重启。'), 'info');
 						} else if (op === 'resizefs' && d) {
 							self.growDone = false;
+							// v0.6.15：现在能扩任意分区 —— 按 lastOpArg 里记的分区号报，报不到就退回最后分区
+							var rp = null, rnum = self.lastResizeNum;
+							(d.parts || []).forEach(function(p) { if (rnum && p.num === rnum) rp = p; });
+							var rtxt = rp
+								? ('/dev/' + rp.part + ' 现在 ' + (rp.fs_mb || '?') + ' MiB（分区 ' + rp.size_mb + ' MiB）')
+								: ('/dev/' + d.last_part + ' 现在 ' + (d.last_fs_mb || '?') +
+									' MiB（分区 ' + d.last_size_mb + ' MiB）');
 							ui.addNotification(null, E('p', {},
-								'文件系统扩容完成：/dev/' + d.last_part + ' 现在 ' + (d.last_fs_mb || '?') +
-								' MiB（分区 ' + d.last_size_mb + ' MiB）—— 现在可以重启进正式系统看 df /overlay'), 'info');
+								'文件系统扩容完成：' + rtxt + ' —— 现在可以重启进正式系统看 df /overlay'), 'info');
 							self.renderStatus();
 						} else if (op === 'grow' && d) {
 							self.growDone = true;

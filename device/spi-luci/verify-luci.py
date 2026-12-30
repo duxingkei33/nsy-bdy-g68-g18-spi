@@ -586,6 +586,12 @@ def check_v067(entries):
         ('"last_fs_mb":%s', "space 没报 last_fs_mb（页面判断不了文件系统比分区小）"),
         ('"fs_short":%s', "space 没报 fs_short（页面没法提示 overlay 只有几 MB）"),
         ("ext2|ext3|ext4) ;;", "resizefs 没校验最后分区是不是 ext 文件系统"),
+        # v0.6.15：**扫描每个分区**（以前只看最后分区），resizefs 支持指定分区号
+        ('"fs_short_n":%s', "space 没报 fs_short_n / fs_short_parts（页面发现不了 p1/p2 短）"),
+        ('"fs_short_parts":[%s]', "space 没报 fs_short_parts（哪几个分区短）"),
+        ('fs_mb\\":', "每个分区没带 fs_mb（页面只能标最后分区）"),
+        ("resizefs <盘名> [分区号]", "resizefs 用法没写可选分区号"),
+        ("没有第 $_lnum 个分区", "resizefs 指定不存在的分区号没报错"),
     ):
         if anchor not in sh:
             problems.append(f"g68-install 缺锚点 {anchor!r}：{why}")
@@ -625,6 +631,9 @@ def check_v067(entries):
         ("把 ext4 扩到分区大小", "页面没提示「文件系统只有几 MB 但分区 2 GiB」并可一键扩"),
         ("fs_short", "页面没判断 fs_short（rootfs_data/overlay 只有几 MB）"),
         ("'resizefs'", "页面没调 g68-install resizefs"),
+        # v0.6.15：每个分区都扫，按钮在自己的分区行里
+        ("扩到分区大小（", "分区行里没有「扩到分区大小（X → Y MiB）」按钮（非最后分区扩不了）"),
+        ("非最后分区的按钮在上面的分区列表里", "黄条没说明非最后分区的按钮在分区列表那行"),
     ):
         if anchor not in js:
             problems.append(f"install.js 缺锚点 {anchor!r}：{why}")

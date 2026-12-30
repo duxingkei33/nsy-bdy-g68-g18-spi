@@ -29,6 +29,17 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 | **v0.6.12：新建分区实时心跳 + 默认填最大可建 + `-E lazy_itable_init=1`（大分区格式化不再像死机）** | ✅ 110 项 CLI + 117 项 JS 通过，待真机复测 |
 | **v0.6.13：进度条斜纹动画 + 心跳秒数 + inode 下拉（选到出说明）+ 醒目黄条 + 重启按钮固定页面底部** | ✅ 115 项 CLI + 148 项 JS 通过，待真机复测 |
 | **v0.6.14：分区 2 GiB 但 overlay 只有几 MB → 黄条提示 + 一键 `resizefs`（e2fsck+resize2fs，不动分区表）** | ✅ 128 项 CLI + 157 项 JS 通过，待真机复测 |
+| **v0.6.15：`fs_short` 检测扩到**每个**分区 + `resizefs <盘> [分区号]`（非最后分区也能一键扩）** | ✅ 143 项 CLI + 169 项 JS 通过，待真机复测 |
+
+### 2026-12-30 v0.6.15：`fs_short` 检测从「最后分区」扩到**每个**分区
+
+v0.6.14 的黄条**没有硬编码**设备名/分区号（盘名=页面选的盘、分区号=`sfdisk` 读出来的表、
+fs 大小=ext4 超级块），但只扫**最后分区** → 短的是 `p1`/`p2` 就完全看不到，属于盲区。
+
+- `space` 的 `parts[]` 每项新增 `fs_mb` / `fs_short`；顶层新增 `fs_short_n` / `fs_short_parts`（如 `[2]`）。
+- `resizefs <盘名> [分区号] [--bg]`：不写分区号仍是最后分区（老用法不变）；分区号不存在/非数字都在动盘前拦住。
+- 页面：黄条列出**所有**异常分区；非最后分区的「扩到分区大小（X → Y MiB）」按钮在分区列表**自己那一行**；
+  最后分区仍用原来那个大按钮；调用显式带分区号。
 
 ### 2026-12-30 v0.6.14：分区 2 GiB、进正式系统 overlay 却只有几 MB
 
@@ -62,7 +73,7 @@ mkimage -A arm64 -O linux -T script -C none -n g68rescue -d g68-emergency.cmd bo
 
 ```sh
 usb start
-fatload usb 0:1 0x10000000 SPI-full-luci-v0.6.14-g68-32MiB.img   # 必须是未压缩的 32 MiB img
+fatload usb 0:1 0x10000000 SPI-full-luci-v0.6.15-g68-32MiB.img   # 必须是未压缩的 32 MiB img（汇总包 images/ 里）
 sf probe
 sf update 0x10000000 0x0 0x2000000                              # 擦+写（相同扇区会跳过）
 sf read 0x12000000 0x0 0x2000000

@@ -540,5 +540,53 @@ ck "非 ext（squashfs）→ 退出码 2"  "[ \"\$(tail -1 \"$T/tmp/g68-install.
 ck "日志说明 squashfs 要走新建分区" "grep -q 'squashfs' \"$T/tmp/g68-install.log\""
 unset FAKE_FS
 
+echo "== 24) v0.6.15：**扫描每个分区**（短的是 p2、不是最后分区）→ 照样报 fs_short_n/fs_short_parts；resizefs 可指定分区号"
+#  v0.6.14 只看最后一个分区：如果「文件系统比分区小」的是 p1/p2 就完全看不到。
+#  这里 p2（64 MiB）装 4 MiB 的 ext4，p3（2 GiB）是满的 → 应该报 p2 异常、last 不异常。
+mkdisk nvme0n20 "$TOTAL" "$P3"
+export FAKE_DISK=nvme0n20 FAKE_TABLE=dos
+unset FAKE_DUMP_PARTS
+python3 - "$T/dev/nvme0n20p2" "$T/dev/nvme0n20p3" <<'PYEOS'
+import sys, struct
+def mk(p, mb):
+    with open(p, 'wb') as f:
+        f.write(b'\0' * 2048)
+        f.seek(1028); f.write(struct.pack('<I', mb * 1024 // 4))   # 4 KiB 块
+        f.seek(1048); f.write(struct.pack('<I', 2))
+mk(sys.argv[1], 4)        # p2: 文件系统只有 4 MiB（分区 64 MiB）
+mk(sys.argv[2], 2048)     # p3: 撑满（分区 2048 MiB）
+PYEOS
+sh "$T/g68-install" space nvme0n20 > "$T/out.json" 2>/dev/null
+ck "最后一个分区（p3）不短 → fs_short=false" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"fs_short\"] is False,d'"
+ck "但整体报 fs_short_n=1 / fs_short_parts=[2]" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"fs_short_n\"]==1 and d[\"fs_short_parts\"]==[2],d'"
+ck "parts 里每个分区都带 fs_mb（p2=4, p3=2048）" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));p=d[\"parts\"];assert p[1][\"fs_mb\"]==4 and p[2][\"fs_mb\"]==2048,[x[\"fs_mb\"] for x in p]'"
+ck "parts 的 fs_short 只有 p2 为 true" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));p=d[\"parts\"];assert [x[\"fs_short\"] for x in p]==[False,True,False],[x[\"fs_short\"] for x in p]'"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_FS_GROW=1 sh "$T/g68-install" resizefs nvme0n20 2 >/dev/null 2>&1
+ck "resizefs 带分区号 2 → 退出码 0"   "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 0 ]"
+ck "e2fsck 打在 p2 上（不是 p3）"     "grep -q 'e2fsck -f -p .*nvme0n20p2' \"$SHIMLOG\" && ! grep -q 'nvme0n20p3' \"$SHIMLOG\""
+ck "resize2fs 打在 p2 上"             "grep -q 'resize2fs .*nvme0n20p2' \"$SHIMLOG\""
+ck "日志写「文件系统 4 → 64 MiB」"     "grep -q '文件系统 4 → 64 MiB' \"$T/tmp/g68-install.log\""
+ck "没动分区表（没调 sfdisk）"         "! grep -q sfdisk \"$SHIMLOG\""
+sh "$T/g68-install" space nvme0n20 > "$T/out.json" 2>/dev/null
+ck "扩完 fs_short_n=0 / fs_short_parts=[]" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"fs_short_n\"]==0 and d[\"fs_short_parts\"]==[],d'"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+sh "$T/g68-install" resizefs nvme0n20 9 >/dev/null 2>&1
+ck "分区号不存在（9）→ 退出码 2"      "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+ck "日志说「没有第 9 个分区」"         "grep -q '没有第 9 个分区' \"$T/tmp/g68-install.log\""
+ck "分区号不存在时不跑 e2fsck"         "! grep -q e2fsck \"$SHIMLOG\""
+out=$(sh "$T/g68-install" resizefs nvme0n20 abc 2>/dev/null); rc=$?
+ck "分区号不是数字 → 直接报错 exit 2"  "[ \"$rc\" = 2 ] && echo \"\$out\" | grep -q '分区号必须是数字'"
+# 不写分区号时仍是「最后分区」老行为（p3）
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_FS_GROW=0 sh "$T/g68-install" resizefs nvme0n20 >/dev/null 2>&1
+ck "不写分区号 → 还是扩最后分区 p3（已满→noop）" \
+   "grep -q 'nvme0n20p3' \"$T/tmp/g68-install.log\" && grep -q '无需改动' \"$T/tmp/g68-install.log\""
+
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]

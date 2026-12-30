@@ -1070,8 +1070,8 @@ function flush(n) {
 		const ok = findButton(env.modal.modal.content, '确认扩容文件系统');
 		await ok.attrs.click();
 		await flush(6);
-		ck('确认后发了 `resizefs nvme0n1 --bg`',
-			env.calls.some(function(c) { return /resizefs nvme0n1 --bg$/.test(c); }));
+		ck('确认后发了 `resizefs nvme0n1 3 --bg`（显式带分区号）',
+			env.calls.some(function(c) { return /resizefs nvme0n1 3 --bg$/.test(c); }));
 		ck('排队期间底部重启按钮被禁用（growPending）',
 			env.v.growPending === true && env.v.rebootBtn && env.v.rebootBtn.disabled === true);
 	}
@@ -1096,6 +1096,90 @@ function flush(n) {
 		env.v.renderSpace();
 		ck('fs_short=false → 没有「把 ext4 扩到分区大小」按钮',
 			!findButton(env.v.spaceBox, '把 ext4 扩到分区大小'));
+	}
+
+	console.log('== 37) v0.6.15：扫描**每个**分区 —— 短的是 p1（不是最后分区）也能发现 + 一键扩');
+	{
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const SPACE_P1 = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_fs_mb: 2048, fs_short: false,
+			fs_short_n: 1, fs_short_parts: [ 1 ],
+			last_max_mb: 243110, last_in_use: '', growable: true,
+			parts: [
+				{ num: 1, part: 'nvme0n1p1', start: 2048, size: 204800, size_mb: 100, fs: 'ext4', fs_mb: 8, fs_short: true, in_use: '' },
+				{ num: 2, part: 'nvme0n1p2', start: 206848, size: 204800, size_mb: 100, fs: 'ext4', fs_mb: 100, fs_short: false, in_use: '' },
+				{ num: 3, part: 'nvme0n1p3', start: 411648, size: 4194304, size_mb: 2048, fs: 'ext4', fs_mb: 2048, fs_short: false, in_use: '' }
+			] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE_P1;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const txt = collect(env.v.spaceBox);
+		ck('顶部黄条点到 p1（不是只报最后分区）',
+			txt.indexOf('/dev/nvme0n1p1 的文件系统只有 8 MiB，但分区有 100 MiB') >= 0);
+		ck('黄条写「非最后分区的按钮在上面的分区列表里」',
+			txt.indexOf('非最后分区的按钮在上面的分区列表里') >= 0);
+		ck('最后分区不短 → 没有那个「把 ext4 扩到分区大小（…）」大按钮',
+			!findButton(env.v.spaceBox, '把 ext4 扩到分区大小'));
+		ck('p1 那一行有「扩到分区大小（8 → 100 MiB）」按钮',
+			!!findButton(env.v.spaceBox, '扩到分区大小（8 → 100 MiB）'));
+		ck('p2/p3 那两行没有（文件系统已经撑满）',
+			collect(env.v.spaceBox).split('扩到分区大小（').length - 1 === 1);
+		const btn = findButton(env.v.spaceBox, '扩到分区大小（8 → 100 MiB）');
+		await btn.attrs.click();
+		const modal = collect(env.modal.modal.content);
+		ck('弹窗针对 p1：e2fsck -f -p /dev/nvme0n1p1 → resize2fs /dev/nvme0n1p1',
+			modal.indexOf('e2fsck -f -p /dev/nvme0n1p1') >= 0 && modal.indexOf('resize2fs /dev/nvme0n1p1') >= 0);
+		const ok = findButton(env.modal.modal.content, '确认扩容文件系统');
+		await ok.attrs.click();
+		await flush(6);
+		ck('确认后发了 `resizefs nvme0n1 1 --bg`（扩的是 p1）',
+			env.calls.some(function(c) { return /resizefs nvme0n1 1 --bg$/.test(c); }));
+		ck('lastResizeNum 记成 1（完成后通知按它报）', env.v.lastResizeNum === 1);
+	}
+	{
+		// 两个分区都短（p1 + p3）→ 两条提示 + 大按钮还在；p3 那行不再重复出按钮
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const SPACE_TWO = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_fs_mb: 4, fs_short: true,
+			fs_short_n: 2, fs_short_parts: [ 1, 3 ],
+			last_max_mb: 243110, last_in_use: '', growable: true,
+			parts: [
+				{ num: 1, part: 'nvme0n1p1', start: 2048, size: 204800, size_mb: 100, fs: 'ext4', fs_mb: 8, fs_short: true, in_use: '' },
+				{ num: 3, part: 'nvme0n1p3', start: 411648, size: 4194304, size_mb: 2048, fs: 'ext4', fs_mb: 4, fs_short: true, in_use: '' }
+			] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE_TWO;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const txt = collect(env.v.spaceBox);
+		ck('黄条同时列出 p1 和 p3 两个异常分区',
+			txt.indexOf('/dev/nvme0n1p1 的文件系统只有 8 MiB') >= 0 &&
+			txt.indexOf('/dev/nvme0n1p3 的文件系统只有 4 MiB') >= 0);
+		ck('最后分区短 → 大按钮在', !!findButton(env.v.spaceBox, '把 ext4 扩到分区大小（4 → 2048 MiB）'));
+		ck('p3 那行不重复出小按钮（用大按钮），p1 那行有',
+			!!findButton(env.v.spaceBox, '扩到分区大小（8 → 100 MiB）') &&
+			txt.split('扩到分区大小（').length - 1 === 2);
+		ck('分区行里标出「⚠ 文件系统只有 8 MiB（分区 100 MiB）」',
+			txt.indexOf('⚠ 文件系统只有 8 MiB（分区 100 MiB）') >= 0);
 	}
 
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');

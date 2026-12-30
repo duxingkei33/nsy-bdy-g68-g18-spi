@@ -14,6 +14,7 @@
 > **进应急系统免编译入口**：U 盘根目录放 Release 里的 `boot.scr`（`bootflow` 认它）→ 上电即进 SPI 应急系统；拔盘恢复正常启动。详见 [`device/spi-luci/README.md`](device/spi-luci/README.md)。
 > **U-Boot 里原生刷 SPI（不用 RKDevTool）**：产物里 `sf read/write/erase/update`、`fatload`/`ext4load`、`cmp.b`、`usb start` 都有（`mtd` 命令没有）→ 串口里 `fatload usb 0:1 0x10000000 <32MiB img>` → `sf update 0x10000000 0x0 0x2000000` → `sf read` + `cmp.b` 回读核对 → `reset`。也能只刷 `0x200000` 的 itb；还给了自动版 `g68-flash-spi.scr`（改名 `boot.scr` + U 盘放 `g68-flash-spi.img`，插上上电即刷）。完整命令/风险/回退见 [`docs/UBOOT-FLASH-SPI.md`](docs/UBOOT-FLASH-SPI.md)。
 > 使用说明见 [`device/spi-luci/README.md`](device/spi-luci/README.md#完整使用说明上电--进后台--刷固件)。
+> **下载**：Release 里 `g68-spi-luci-v<版本>-full.zip` 是**汇总包**（`images/` 固件 + `uboot-scripts/` 引导脚本 + `docs/` 全部文档 + `SHA256SUMS.txt` + `00-START-HERE.md`），解压即用；散包只留一个 `SPI-full-luci-…-32MiB.img.gz`（只想拿压缩镜像的人用）。复现汇总包：`scripts/pack-release.sh <版本> <out目录> <输出目录>`。
 > 产物与 sha256 以 Releases 页为准：`spi-luci-v0.6.14`（[releases](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest)）。
 > 旧版 v0.6.7 真机 NVMe 扩容日志见[下方](#nvme-真机刷机--自动扩容日志v067-实测参考)。
 >

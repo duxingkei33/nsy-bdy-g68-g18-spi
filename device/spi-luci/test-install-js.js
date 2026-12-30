@@ -265,7 +265,8 @@ function flush(n) {
 		const t0 = Date.now();
 		const data = await env.v.load();
 		const dt = Date.now() - t0;
-		ck('load() 在 10 秒内 resolve（' + Math.round(dt / 1000) + 's）', dt <= 10000);
+		// v0.6.11：list 超时 8s → 12s（后端 list 现在是只读 + 每盘 sfdisk 有 3 秒超时，仍保证有限时间画出来）
+		ck('load() 在 13 秒内 resolve（' + Math.round(dt / 1000) + 's）', dt <= 13000);
 		ck('降级成空磁盘列表 + 空进度', Array.isArray(data[0]) && data[0].length === 0 &&
 			typeof data[1] === 'object');
 		const node = env.v.render(data);
@@ -734,7 +735,7 @@ function flush(n) {
 	console.log('== 25) v0.6.10：「重新扫描磁盘」= reread all → list（先让内核重读分区表）');
 	{
 		const env = makeEnv(function(cmd, args) {
-			if (args[0] === 'reread') return { status: 'ok', disks: [] };
+			if (args[0] === 'reread') return { status: 'ok', need: 1, reread: 1, stale: 0, disks: [] };
 			if (args[0] === 'list') return DISKS;
 			if (args[0] === 'images') return CACHE_EMPTY;
 			if (args[0] === 'status') return STATUS;
@@ -748,8 +749,52 @@ function flush(n) {
 		const iList = env.calls.findIndex(function(c) { return / list$/.test(c); });
 		ck('调了 reread all', iRe >= 0);
 		ck('reread all 排在 list 前面', iRe >= 0 && iList > iRe);
-		ck('提示里写明「已让内核重读分区表」', env.notes.join('|').indexOf('重读分区表') >= 0);
+		ck('提示里写明「已让内核重读 1 块盘的分区表」',
+			env.notes.join('|').indexOf('已让内核重读 1 块盘的分区表') >= 0);
 	}
+
+	console.log('== 27) v0.6.11：list 读不出来 ≠ 没有盘（不许再说了「0 块磁盘」）');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return 'reject';          // list 超时/报错
+			if (args[0] === 'reread') return { status: 'ok', need: 0, reread: 0, stale: 0, disks: [] };
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'status') return STATUS;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await env.v.handleRefresh();
+		const disksTxt = collect(env.v.diskBox);
+		ck('磁盘区写「读磁盘列表失败」', disksTxt.indexOf('读磁盘列表失败') >= 0);
+		ck('不再写「没扫到磁盘」', disksTxt.indexOf('没扫到磁盘') < 0);
+		ck('提示里写「重新扫描失败」且说明不是没有盘',
+			env.notes.join('|').indexOf('重新扫描失败') >= 0 && env.notes.join('|').indexOf('不是没有盘') >= 0);
+		ck('提示里没有「0 块磁盘」', env.notes.join('|').indexOf('0 块磁盘') < 0);
+		ck('给了下一步：g68-install diag', disksTxt.indexOf('g68-install diag') >= 0);
+	}
+
+	console.log('== 28) v0.6.11：list 返回非 JSON（半截输出/报错文本）也照实报，不装成 0 块盘');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return 'not-json';
+			if (args[0] === 'reread') return { status: 'ok', need: 0, reread: 0, stale: 0, disks: [] };
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'status') return STATUS;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		ck('磁盘区写「读磁盘列表失败」', collect(env.v.diskBox).indexOf('读磁盘列表失败') >= 0);
+		env.calls.length = 0;
+		await env.v.handleRefresh();
+		ck('通知里没有「0 块磁盘」', env.notes.join('|').indexOf('0 块磁盘') < 0);
+	}
+
+	console.log('== 29) v0.6.11：扫描超时放宽（重读 20 秒 / 列表 12 秒）—— 8 秒会误判成「0 块磁盘」');
+	ck("reread all 超时 20000", /execT\(\[ 'reread', 'all' \], 20000\)/.test(src));
+	ck("list 超时 12000", /execT\(\[ 'list' \], 12000\)/.test(src));
+	ck('磁盘卡片上标 stale（内核表还是旧的）', /内核里的分区表还是旧的（上面列的是磁盘上真正的分区）/.test(src));
 
 	console.log('== 26) v0.6.10：status 轮询不再因为写盘时慢一拍而永久挂着报错');
 	ck('status 超时 8 秒 → 15 秒', /execT\(\[ 'status' \], 15000\)/.test(src));

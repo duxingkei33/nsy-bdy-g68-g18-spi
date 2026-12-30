@@ -70,6 +70,9 @@ return view.extend({
 	labelVal: 'g68data',
 	lastRunning: false,
 	lastOp: '',
+	// v0.6.11：list 失败原因 + 上次 reread all 的返回（页面照实报，不再拿「0 块磁盘」糊人）
+	listErr: '',
+	rereadInfo: null,
 	// v0.6.8：写镜像完 → 自动扩容「排队/进行中」标记。为 true 时**绝不**渲染
 	// 「重启进入新系统」按钮（真机反馈：扩容要跑 e2fsck + resize2fs，需要时间，
 	// 用户等不及差点点了重启）。扩容成功后才放行，并把按钮文字改成「扩容已完成」。
@@ -85,11 +88,23 @@ return view.extend({
 	// v0.6.4：再套 8 秒上限 —— 就算板上 rpcd 卡住（比如某个 exec 挂在 D 状态），
 	// 页面也在 8 秒内画出来，不会一直 "Loading view…"。
 	load: function() {
+		var self = this;
+		// v0.6.11：list 失败/超时**不能**当成「0 块磁盘」显示（真机就踩过：后端每块盘都在重读分区表，
+		// 8 秒超时 → catch 成 [] → 页面写「已重新扫描：0 块磁盘」，看着像盘全没了）。
+		// 这里把失败原因记下来，renderDisks/handleRefresh 照实说「列表没读出来」。
+		self.listErr = '';
 		return Promise.all([
-			execT([ 'list' ], 8000)
-				.then(function(r) { return parseJSON(r.stdout, []); })
-				.catch(function() { return []; }),
-			execT([ 'status' ], 8000)
+			execT([ 'list' ], 12000)
+				.then(function(r) {
+					var d = parseJSON(r.stdout, null);
+					if (!Array.isArray(d)) {
+						self.listErr = 'g68-install list 返回的不是合法 JSON';
+						return [];
+					}
+					return d;
+				})
+				.catch(function(e) { self.listErr = errText(e); return []; }),
+			execT([ 'status' ], 12000)
 				.then(function(r) { return parseJSON(r.stdout, {}); })
 				.catch(function() { return {}; })
 		]);
@@ -362,8 +377,19 @@ return view.extend({
 			box.removeChild(box.firstChild);
 
 		if (!this.disks.length) {
-			box.appendChild(E('p', {}, '没扫到磁盘（/sys/block 里没有 sd* / nvme*n* / mmcblk*）。' +
-				'插上 U 盘或确认 NVMe 识别后再点「重新扫描磁盘」。'));
+			if (this.listErr) {
+				// v0.6.11：读磁盘列表失败 ≠ 没有盘。照实说，并给出下一步。
+				box.appendChild(E('p', { 'style': 'background:#fdecea; border:1px solid #f5c2c0; ' +
+					'padding:.5em .7em; border-radius:4px' }, [
+					E('strong', {}, '⚠ 读磁盘列表失败：' + this.listErr),
+					E('br'),
+					'不是没有盘，是「g68-install list」没返回结果。点「重新扫描磁盘」重试；' +
+						'还不行就在「系统 → 命令行」里跑 g68-install diag 看自检输出（会把内核表和磁盘表都打出来）。'
+				]));
+			} else {
+				box.appendChild(E('p', {}, '没扫到磁盘（/sys/block 里没有 sd* / nvme*n* / mmcblk*）。' +
+					'插上 U 盘或确认 NVMe 识别后再点「重新扫描磁盘」。'));
+			}
 			this.renderSpace();
 			return;
 		}
@@ -383,7 +409,11 @@ return view.extend({
 				E('code', { 'style': 'margin-left:.5em' }, '/dev/' + d.dev),
 				E('span', {}, '  ' + d.size_gib + ' GiB · ' + d.model),
 				E('div', { 'style': 'margin-left:1.8em; opacity:.75' },
-					(d.parts && d.parts.length) ? ('分区: ' + plist) : '空盘/无分区表')
+					(d.parts && d.parts.length) ? ('分区: ' + plist) : '空盘/无分区表'),
+				// v0.6.11：内核里的分区表还是旧的（dd 完整盘镜像后常见）→ 直接在卡片上点出来
+				d.stale ? E('div', { 'style': 'margin-left:1.8em; color:#a15c00' },
+					'⚠ 内核里的分区表还是旧的（上面列的是磁盘上真正的分区）—— 点「重新扫描磁盘」让内核重读')
+					: null
 			]));
 		});
 		this.renderSpace();
@@ -831,20 +861,39 @@ return view.extend({
 		var self = this;
 		// v0.6.10：先让内核重读分区表（dd 完整盘镜像后 sysfs 还是旧表，不重读就永远看到旧分区），
 		// 再去拿磁盘列表 / 空间。重读失败（盘上还有挂载）也不拦着，下面 space 会标 stale 提示。
-		return execT([ 'reread', 'all' ], 8000).catch(function() { return null; }).then(function() {
-			return self.load();
-		}).then(function(data) {
-			self.disks = (data && data[0]) || [];
-			self.status = (data && data[1]) || {};
-			self.sel = null;
-			self.spaceMap = {};
-			self.renderDisks();
-			self.renderStatus();
-			ui.addNotification(null, E('p', {}, '已重新扫描：' + self.disks.length +
-				' 块磁盘（已让内核重读分区表；U 盘镜像在后台再扫一遍，扫完自动列出来）'), 'info');
-			// 镜像扫描不 await：先让磁盘列表出来，扫盘在后台做
-			self.scanImages(false);
-		});
+		// v0.6.11：后端现在只重读「内核表和磁盘表确实不一样」的盘、每块盘 5 秒超时，所以这里给
+		// 重读 20 秒 / 列表 12 秒（以前都是 8 秒 —— 一慢就 catch 成「0 块磁盘」，把人吓一跳）；
+		// 而且**照实报**：重读了哪几块、几块还是旧表、列表到底有没有读出来。
+		self.rereadInfo = null;
+		return execT([ 'reread', 'all' ], 20000)
+			.then(function(r) { self.rereadInfo = parseJSON(r.stdout, null); })
+			.catch(function() { self.rereadInfo = null; })
+			.then(function() { return self.load(); })
+			.then(function(data) {
+				self.disks = (data && data[0]) || [];
+				self.status = (data && data[1]) || {};
+				self.sel = null;
+				self.spaceMap = {};
+				self.renderDisks();
+				self.renderStatus();
+				if (self.listErr) {
+					ui.addNotification(null, E('p', {}, '重新扫描失败：' + self.listErr +
+						'（不是没有盘，是列表没读出来）—— 点「重新扫描磁盘」重试，或在命令行跑 g68-install diag'), 'error');
+				} else {
+					var ri = self.rereadInfo || {};
+					var msg = '已重新扫描：' + self.disks.length + ' 块磁盘';
+					if (ri && ri.reread > 0)
+						msg += '（已让内核重读 ' + ri.reread + ' 块盘的分区表）';
+					else if (ri && ri.need === 0)
+						msg += '（分区表本来就一致，没动内核）';
+					if (ri && ri.stale > 0)
+						msg += '；还有 ' + ri.stale + ' 块盘内核表没能重读（盘上还有挂载/占用？重启一次最稳）';
+					msg += '；U 盘镜像在后台再扫一遍，扫完自动列出来';
+					ui.addNotification(null, E('p', {}, msg), ri && ri.stale > 0 ? 'warning' : 'info');
+				}
+				// 镜像扫描不 await：先让磁盘列表出来，扫盘在后台做
+				self.scanImages(false);
+			});
 	},
 
 	handleInstall: function() {

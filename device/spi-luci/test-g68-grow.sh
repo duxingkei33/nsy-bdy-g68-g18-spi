@@ -45,6 +45,9 @@ cat > "$T/bin/sfdisk" <<'EOS'
 #!/bin/sh
 echo "sfdisk $*" >> "$SHIMLOG"
 case "$*" in
+  *--reapply*)
+      exit ${FAKE_REAPPLY_RC:-0}
+      ;;
   *--dump*)
       printf 'label: %s\n' "${FAKE_TABLE:-dos}"
       [ -n "${FAKE_DUMP_PARTS:-}" ] && printf '%s\n' "$FAKE_DUMP_PARTS"
@@ -358,6 +361,72 @@ ck "disk=nvme0n1 / reread=true"     "[ \"\$(jget 'd[\"disk\"]')\" = nvme0n1 ] &&
 : > "$SHIMLOG"
 sh "$T/g68-install" reread all > "$T/out.json" 2>/dev/null
 ck "reread all 也是合法 JSON（带 disks 数组）" "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"status\"]==\"ok\"'"
+
+echo "== 16) v0.6.11：sfdisk 2.40 的 dump 是**右对齐带空格**的 → 必须解析出真数字（以前全 0）"
+#  真机 sfdisk 2.40：`/dev/nvme0n1p1 : start=        65536, size=       32768, type=...`
+#  老解析 sub(/.*start=/,"") 之后先撞到等号后的空格，sub(/[^0-9].*/,"") 把整行吃空 → a=0/b=0。
+#  真机后果：① pt_sync 永远「内核表 ≠ 磁盘表」→ 每次 list/reread 每块盘都重读（+可能写盘）
+#            ② space 按磁盘表列分区 → 页面「所有分区 0 MiB」+ stale 黄条 + 不给扩容/新建分区。
+mkdisk nvme0n14 "$TOTAL" "$P3"
+export FAKE_DISK=nvme0n14 FAKE_TABLE=gpt
+export FAKE_DUMP_PARTS="/dev/nvme0n14p1 : start=        2048, size=       32768, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4
+/dev/nvme0n14p2 : start=       65536, size=      131072, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4
+/dev/nvme0n14p3 : start=      204800, size=     4194304, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+: > "$SHIMLOG"
+sh "$T/g68-install" space nvme0n14 > "$T/out.json" 2>/dev/null
+ck "带空格也解析对 → stale=false（不再永远 stale）" "[ \"\$(jget 'd[\"stale\"]')\" = False ]"
+ck "p1 16M / p2 64M / p3 2048M（不是 0 MiB）" \
+   "[ \"\$(jget 'd[\"parts\"][0][\"size_mb\"]')\" = 16 ] && [ \"\$(jget 'd[\"parts\"][1][\"size_mb\"]')\" = 64 ] && [ \"\$(jget 'd[\"parts\"][2][\"size_mb\"]')\" = 2048 ]"
+ck "last_size_mb=2048 / growable=true" \
+   "[ \"\$(jget 'd[\"last_size_mb\"]')\" = 2048 ] && [ \"\$(jget 'd[\"growable\"]')\" = True ]"
+ck "free_sectors=$(( TOTAL - 204800 - P3 - 33 ))（GPT 512B 保留 33）" \
+   "[ \"\$(jget 'd[\"free_sectors\"]')\" = $(( TOTAL - 204800 - P3 - 33 )) ]"
+ck "表一致 → 一次重读都没做（没 --reapply）" "! grep -q -- '--reapply' \"\$SHIMLOG\""
+
+echo "== 17) v0.6.11：list 只读（不再顺带重读分区表），并把 stale 标出来"
+#  以前 list 里直接 pt_sync：每块盘（连 U 盘）都会被重读，慢到打爆前端 8 秒超时 → 页面「0 块磁盘」。
+mkdisk nvme0n15 "$TOTAL" "$P3"
+rm -rf "$T/sys/block/nvme0n15/nvme0n15p3"; rm -f "$T/dev/nvme0n15p3"   # 内核里只有 p1/p2（旧表）
+export FAKE_DISK=nvme0n15
+export FAKE_DUMP_PARTS="/dev/nvme0n15p1 : start=        2048, size=       32768, type=83
+/dev/nvme0n15p2 : start=       65536, size=      131072, type=83
+/dev/nvme0n15p3 : start=      204800, size=     4194304, type=83"
+: > "$SHIMLOG"
+sh "$T/g68-install" list > "$T/out.json" 2>/dev/null
+ck "list 是合法 JSON"                       "python3 -c 'import json;json.load(open(\"$T/out.json\"))'"
+ck "nvme0n15 标 stale=true"                 "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));x=[e for e in d if e[\"dev\"]==\"nvme0n15\"][0];assert x[\"stale\"] is True,x'"
+ck "list 里按磁盘表列 3 个分区、p3=2G"        "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));x=[e for e in d if e[\"dev\"]==\"nvme0n15\"][0];assert len(x[\"parts\"])==3 and x[\"parts\"][2][\"size\"]==\"2G\",x'"
+ck "list 没调 --reapply（只读，不重读）"      "! grep -q -- '--reapply' \"\$SHIMLOG\""
+ck "list 没调 sfdisk --force（绝不写盘）"     "! grep -q -- '--force' \"\$SHIMLOG\""
+ck "分区节点还没进内核 → node=false"          "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));x=[e for e in d if e[\"dev\"]==\"nvme0n15\"][0];assert x[\"parts\"][2][\"node\"] is False,x'"
+
+echo "== 18) v0.6.11：reread all 只重读不一致的盘（一致的盘碰都不碰）"
+: > "$SHIMLOG"
+sh "$T/g68-install" reread all > "$T/out.json" 2>/dev/null
+ck "JSON 合法 + 带 need/reread/stale 计数" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert all(k in d for k in (\"need\",\"reread\",\"stale\")),d'"
+ck "有盘不一致 → need>=1"                   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"need\"]>=1,d'"
+ck "不一致的盘试了重读（--reapply 被调）"     "grep -q -- '--reapply' \"\$SHIMLOG\""
+ck "一致的盘 reread=false（nvme0n1 没被碰）" "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));x=[e for e in d[\"disks\"] if e[\"disk\"]==\"nvme0n1\"][0];assert x[\"reread\"] is False,x'"
+ck "raapply 成功但 sysfs 没变 → 如实报 stale" "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"stale\"]>=1,d'"
+
+echo "== 19) v0.6.11：reread 默认绝不写盘（--reapply 失败也不许走到 sfdisk --force）"
+: > "$SHIMLOG"
+FAKE_REAPPLY_RC=1 FAKE_DISK=nvme0n15 sh "$T/g68-install" reread nvme0n15 > "$T/out.json" 2>/dev/null
+ck "重读失败 → reread=false（不谎报成功）"   "[ \"\$(jget 'd[\"reread\"]')\" = False ]"
+ck "没有走写盘兜底（没 sfdisk --force）"      "! grep -q -- '--force' \"\$SHIMLOG\""
+ck "stale=true（如实说内核表还是旧的）"       "[ \"\$(jget 'd[\"stale\"]')\" = True ]"
+
+echo "== 20) v0.6.11：磁盘表里出现 0 尺寸分区 → 认为不可用，退回 sysfs（绝不显示 0 MiB）"
+mkdisk nvme0n16 "$TOTAL" "$P3"
+export FAKE_DISK=nvme0n16
+export FAKE_DUMP_PARTS="/dev/nvme0n16p1 : start=        2048, size=           0, type=83"
+sh "$T/g68-install" list > "$T/out.json" 2>/dev/null
+ck "退回 sysfs：仍是 3 个分区、尺寸正常" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));x=[e for e in d if e[\"dev\"]==\"nvme0n16\"][0];assert len(x[\"parts\"])==3 and x[\"parts\"][0][\"size\"]==\"16M\",x'"
+ck "0 尺寸表被判不可用 → 不标 stale"          "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));x=[e for e in d if e[\"dev\"]==\"nvme0n16\"][0];assert x[\"stale\"] is False,x'"
+unset FAKE_DUMP_PARTS
+export FAKE_DISK=nvme0n1 FAKE_TABLE=dos
 
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]

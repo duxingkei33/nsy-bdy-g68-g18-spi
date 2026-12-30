@@ -541,6 +541,9 @@ def check_v067(entries):
 
     if "usr/sbin/resize2fs" not in entries:
         problems.append("rootfs 里没有 /usr/sbin/resize2fs —— luci-rootfs.py 的 SEEDS 要加 \"resize2fs\"")
+    # v0.6.11：blockdev --rereadpt 是"只读重读分区表"的首选手段（不写盘）
+    if "usr/sbin/blockdev" not in entries:
+        problems.append("rootfs 里没有 /usr/sbin/blockdev —— luci-rootfs.py 的 SEEDS 要加 \"blockdev\"（只读重读分区表）")
     if "usr/sbin/mke2fs" not in entries:
         problems.append("rootfs 里没有 /usr/sbin/mke2fs —— 新建分区默认格式化 ext4 要用它（e2fsprogs 包）")
     for anchor, why in (
@@ -565,6 +568,11 @@ def check_v067(entries):
         ("parts_lines_disk", "g68-install 没读磁盘上的分区表（sfdisk --dump）→ 内核表旧的时候没法纠偏"),
         ("pt_sync", "g68-install 没有「内核表 vs 磁盘表」校验（旧表上动分区会改错）"),
         ('"stale":%s', "space 没有输出 stale 字段（页面没法提示内核表还是旧的）"),
+        # v0.6.11：sfdisk --dump 右对齐带空格 → 解析错就全成 0（真机「所有分区 0 MiB」）
+        ('sub(/^ +/, "", a)', "parts_lines_disk 没吃掉 start= 后面的空格（sfdisk 2.40 是右对齐的 → 全解析成 0）"),
+        ("pl_sane", "没有「0 尺寸分区表」闸门（解析出错会退化成所有分区 0 MiB）"),
+        ("--write", "reread 没把「写盘兜底」收进 --write（以前 list/reread all 会给 U 盘也重写分区表）"),
+        ('"need":%s', "reread all 没报 need/reread/stale 计数（页面没法照实说重读了几块）"),
     ):
         if anchor not in sh:
             problems.append(f"g68-install 缺锚点 {anchor!r}：{why}")
@@ -583,6 +591,9 @@ def check_v067(entries):
         ("partdel", "页面没有调用 g68-install partdel"),
         ("内核里的分区表还是旧的", "页面内核表 stale 时没有提示条（真机 0.6.9：p3 直接看不见）"),
         ("'reread'", "页面「重新扫描磁盘」没调 g68-install reread（重读分区表）"),
+        # v0.6.11：list 失败不能再说「0 块磁盘」
+        ("读磁盘列表失败", "页面把 list 失败当成「0 块磁盘」显示了（真机踩过）"),
+        ("重新扫描失败", "重新扫描失败时没有照实报错"),
     ):
         if anchor not in js:
             problems.append(f"install.js 缺锚点 {anchor!r}：{why}")

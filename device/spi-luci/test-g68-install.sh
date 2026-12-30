@@ -43,6 +43,9 @@ sed -e 's#\[ -b "/dev/#[ -e "/dev/#g' \
     "$T/g68-install.src" > "$T/g68-install"
 chmod +x "$T/g68-install"
 
+# v0.6.11：list 里的分区也要走 sysfs 抽象（parts_lines 用 $G68_SYSFS）→ 得告诉脚本假 sysfs 在哪
+export G68_SYSFS="$T/sys"
+
 # blkid 打桩：给分区返回 fstype
 cat > "$T/blkid" <<'EOS'
 #!/bin/bash

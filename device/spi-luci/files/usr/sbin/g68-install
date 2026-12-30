@@ -15,7 +15,11 @@
 #    g68-install grow <盘名> <新大小MiB> [--bg]  把最后一个分区扩到**指定大小**（不再默认扩到最大；只能扩不能缩）
 #    g68-install partadd <盘名> <大小MiB> [--inode N] [--label NAME] [--bg]  新建分区并默认格式化 ext4（-I 推荐 4096）
 #    g68-install partdel <盘名> <分区号> [--bg]  删除一个未挂载分区（空间回收为未分配）
-#    g68-install reread <盘名|all>        让内核重读分区表（dd 完整盘镜像后必做；「重新扫描磁盘」也调它）
+#    g68-install reread <盘名|all> [--write]  让内核重读分区表（dd 完整盘镜像后必做；「重新扫描磁盘」也调它）
+#                                        默认只读（blockdev --rereadpt / sfdisk --reapply）；
+#                                        --write 才允许「把盘上自己的表写回」的兜底
+#                                        与 v0.6.10 的区别：只重读内核表和磁盘表确实不同的盘，
+#                                        每块盘 5 秒超时；list 只读（不再顺带重读）
 #    g68-install diag                     一键自检（纯文本；"页面转圈/扫不到镜像"先跑它）
 #    g68-install log [行数]               日志尾部
 #
@@ -52,33 +56,46 @@ disk_of() {
 json_disks() {
 	sep=''
 	printf '['
-	for d in /sys/block/*; do
+	for d in "$SYS"/block/*; do
 		n=${d##*/}
 		case "$n" in
-			sd*|nvme[0-9]n[0-9]|mmcblk[0-9]) ;;
+			sd*|nvme[0-9]n[0-9]*|mmcblk[0-9]*) ;;
 			*) continue ;;
 		esac
 		[ -b "/dev/$n" ] || continue
-		# v0.6.10：先确认内核表是不是磁盘上的那张（dd 完镜像后内核里还是旧表 →
-		# 列表里显示的也是旧分区；这里顺手重读一次）
-		pt_sync "$n" >/dev/null 2>&1
-		sz=$(cat "/sys/block/$n/size" 2>/dev/null || echo 0)
+		# v0.6.11：分区列表以**磁盘上的分区表**为准（sfdisk --dump，带 3 秒超时）。
+		#   以前 list 里直接 pt_sync（会读 + 重读分区表）、尺寸又只取 sysfs：
+		#     ① 每次 list 都可能触发重读 → 慢到打爆前端 8 秒超时 → 页面「0 块磁盘」；
+		#     ② sysfs 还是旧表时，列表里列的分区/尺寸也是旧的那一套。
+		#   list 现在**只读**：不重读、不写盘；内核表 != 磁盘表就标 stale=true，
+		#   交给页面提示「点重新扫描磁盘」，真正重读只由 reread 做。
+		_kp=$(parts_lines "$n")
+		_dp=$(parts_lines_disk "$n")
+		pl_sane "$_dp" || _dp=""
+		stale=false
+		[ -n "$_dp" ] && [ "$_kp" != "$_dp" ] && stale=true
+		_pl="$_dp"; [ -n "$_pl" ] || _pl="$_kp"
+		sz=$(cat "$SYS/block/$n/size" 2>/dev/null || echo 0)
 		gib=$(awk -v s="$sz" 'BEGIN { printf "%.1f", s / 2097152 }')
-		model=$(tr -s ' \n' '  ' < "/sys/block/$n/device/model" 2>/dev/null | sed 's/^ *//; s/ *$//')
+		model=$(tr -s ' \n' '  ' < "$SYS/block/$n/device/model" 2>/dev/null | sed 's/^ *//; s/ *$//')
 		[ -n "$model" ] || model="未知型号"
-		parts=''; psep=''
-		for p in "/sys/block/$n/${n}p"* "/sys/block/$n/${n}"'[0-9]*'; do
-			[ -d "$p" ] || continue
-			pn=${p##*/}
-			psz=$(cat "$p/size" 2>/dev/null || echo 0)
-			pgb=$(awk -v s="$psz" 'BEGIN { if (s/2048 >= 1024) printf "%.0fG", s/2097152; else printf "%.0fM", s/2048 }')
+		parts=''; psep=''; dparts=''; np=0
+		for _l in $_pl; do
+			_pnum=${_l%%:*}
+			_psz=${_l##*:}
+			pn=$(part_bn "$n" "$_pnum")
+			pgb=$(awk -v s="$_psz" 'BEGIN { if (s/2048 >= 1024) printf "%.0fG", s/2097152; else printf "%.0fM", s/2048 }')
 			pfst=$(blkid_type "/dev/$pn")
-			parts="${parts}${psep}{\"name\":\"${pn}\",\"size\":\"${pgb}\",\"fstype\":\"${pfst}\"}"
+			_pnode=true; [ -b "/dev/$pn" ] || _pnode=false
+			parts="${parts}${psep}{\"name\":\"${pn}\",\"size\":\"${pgb}\",\"fstype\":\"${pfst}\",\"node\":${_pnode}}"
 			psep=','
+			dparts="${dparts} ${pn}(${pgb},${pfst:-未知})"
+			np=$((np + 1))
 		done
-		printf '%s{"dev":"%s","model":"%s","size_gib":%s,"desc":"%s","parts":[%s]}' \
-			"$sep" "$n" "$(printf '%s' "$model" | jsq)" "$gib" \
-			"$(disk_desc "$n" | jsq)" "$parts"
+		if [ "$np" = 0 ]; then _tbl="空盘/无分区表"; else _tbl="${np} 个分区:${dparts}"; fi
+		printf '%s{"dev":"%s","model":"%s","size_gib":%s,"stale":%s,"desc":"%s","parts":[%s]}' \
+			"$sep" "$n" "$(printf '%s' "$model" | jsq)" "$gib" "$stale" \
+			"$(printf '%s GiB · %s · %s' "$gib" "$model" "$_tbl" | jsq)" "$parts"
 		sep=','
 	done
 	printf ']\n'
@@ -384,7 +401,7 @@ run_image() {
 	# v0.6.10：dd 只改磁盘，内核里的分区表还是写盘前那一套（页面显示 p1 511M/p2 2999M、
 	# p3 消失就是它）→ 写完必须让内核重读，否则扩容/新建/删除分区全都没法做。
 	if [ "$rc" = 0 ]; then
-		if reread_pt "$pick" && pt_sync "$pick"; then
+		if reread_pt "$pick" --write && pt_sync "$pick"; then
 			sleep 0.2
 			log "已让内核重读分区表：$(parts_lines "$pick" 2>/dev/null | tr '\n' ' ')"
 		else
@@ -514,15 +531,25 @@ table_of() {   # 分区表类型：dos / gpt（sfdisk --dump 第一行 label:）
 #   但页面显示 p1 511M / p2 2999M、**p3 根本没有** —— 因为内核里的分区表还是**写盘之前**
 #   那一套。dd 只改盘上的字节，`/sys/block/<盘>/*pN` 不会自己变，devtmpfs 也就不会建
 #   /dev/nvme0n1p3。于是 space 拿到旧表 → 扩容/新建/删除分区全都没法做（"没法烧"）。
-# rootfs 里既没有 blockdev 也没有 partx，所以按可用性依次试：
-#   blockdev --rereadpt → sfdisk --reapply（util-linux ≥2.38）→ dump 原样写回（sfdisk 写表会 BLKRRPART）
-reread_pt() {   # reread_pt <盘名>；0 = 已让内核重读，1 = 没成功（盘上还有挂载/占用时会失败）
+# v0.6.11：rootfs 里加装了 blockdev 包，所以首选 blockdev --rereadpt；
+# 没有它时按可用性依次试：sfdisk --reapply（util-linux ≥2.38）→ dump 原样写回（需 --write 明确授权）。
+reread_pt() {   # reread_pt <盘名> [--write]；0 = 已让内核重读，1 = 没成功（盘上还有挂载/占用时会失败）
 	_rp="${1:-}"
 	[ -n "$_rp" ] || return 1
+	[ -b "/dev/$_rp" ] || return 1
+	_rw=0; [ "${2:-}" = "--write" ] && _rw=1
+	# ① blockdev --rereadpt：**只读**（BLKRRPART），不写盘、不动一个字节 —— v0.6.11 起
+	#    rootfs 里装了 blockdev 包，这是首选。
 	if command -v blockdev >/dev/null 2>&1; then
 		blockdev --rereadpt "/dev/$_rp" >/dev/null 2>&1 && return 0
 	fi
+	# ② sfdisk --reapply（util-linux ≥ 2.38）：同样只把盘上的表 apply 给内核，不写盘。
 	sfdisk --reapply "/dev/$_rp" >/dev/null 2>&1 && return 0
+	# ③ 兜底是**写盘**（把盘上自己的表原样写回，sfdisk 写表会带一次 BLKRRPART）。
+	#    v0.6.11 起默认**不做**：以前 list/reread all 里每块盘都会走到这里 ——
+	#    那等于给 U 盘也重写一遍分区表（还是名不副实的"重读"）。
+	#    只有明确 --write（刚 dd 完的目标盘 / 用户手动点重读这块盘）才动盘。
+	[ "$_rw" = 1 ] || return 1
 	_rpt=/tmp/g68-pt.$$
 	if sfdisk --dump "/dev/$_rp" > "$_rpt" 2>/dev/null && [ -s "$_rpt" ] &&
 	   sfdisk --force "/dev/$_rp" < "$_rpt" >/dev/null 2>&1; then
@@ -534,24 +561,45 @@ reread_pt() {   # reread_pt <盘名>；0 = 已让内核重读，1 = 没成功（
 
 # 磁盘上真正的分区表（sfdisk --dump 读的是磁盘）→ "num:start:size"，换算成 512B 扇区。
 # 解析不出来（空盘 / 老 sfdisk / 测试桩）→ 输出空 → 上层不做「新旧表」判定。
+#
+# v0.6.11：sfdisk 2.40 的 dump 是**右对齐带空格**的：
+#   /dev/nvme0n1p1 : start=        65536, size=       32768, type=...
+# 老的解析先 sub(/.*start=/,"") 再 sub(/[^0-9].*/,"") —— 剩下的是 "        65536,…"，
+# 第一个字符就是空格 → 整行被吃成空串 → a=0、b=0。**真机上所有分区都是 0**：
+#   · pt_sync 永远「不一致」→ 每块盘（连 U 盘）每次 list/reread 都被重读一遍；
+#   · space 按磁盘表列分区 → 页面显示「0 MiB」，还挂着 stale 黄条、不给扩容/新建分区。
+# 现在先把等号后的空格吃掉再取数字（sfdisk 只补空格，所以用 sub(/^ +/,"") 就够，别写 \t 省得转义），并且整条 sfdisk 套 3 秒超时（坏盘不能拖死 list）。
 parts_lines_disk() {
-	sfdisk --dump "/dev/${1:-}" 2>/dev/null | awk '
+	_f=/tmp/g68-ptdisk.$$
+	tmo_run "${G68_SFDISK_TIMEOUT:-3}" "$_f" sfdisk --dump "/dev/${1:-}" || true
+	[ -s "$_f" ] || { rm -f "$_f"; return 0; }
+	awk '
 		/^sector-size:/ { ss = $2 + 0; next }
 		/start=/ {
 			n = $1; sub(/:.*/, "", n); sub(/^.*[^0-9]/, "", n)
-			a = $0; sub(/.*start=/, "", a); sub(/[^0-9].*/, "", a); a += 0
-			b = $0; sub(/.*size=/,  "", b); sub(/[^0-9].*/, "", b); b += 0
+			a = $0; sub(/^.*start=/, "", a); sub(/^ +/, "", a); sub(/[^0-9].*/, "", a); a += 0
+			b = $0; sub(/^.*size=/,  "", b); sub(/^ +/, "", b); sub(/[^0-9].*/, "", b); b += 0
 			if (ss > 0 && ss != 512) { a = a * ss / 512; b = b * ss / 512 }
 			if (n != "") printf "%s:%d:%d\n", n, a, b
-		}' | sort -t: -k1,1n
+		}' "$_f" | sort -t: -k1,1n
+	rm -f "$_f"
 }
 
-pt_sync() {   # pt_sync <盘名>；0 = 内核表 == 磁盘表（或没法判定），1 = 内核里还是旧表
+# 分区表行文本可用吗？空 / 有 0 尺寸的分区 → 不可用（解析出错或坏盘），上层退回 sysfs。
+# v0.6.11：加这道闸是因为「解析出错 → 所有分区 0 MiB」在真机上真的发生过：
+# 宁可退回 sysfs 显示旧表（至少数字是对的），也不能把 0 MiB 当真显示给用户。
+pl_sane() {
+	[ -n "${1:-}" ] || return 1
+	printf '%s\n' "$1" | grep -q ':0$' && return 1
+	return 0
+}
+
+pt_sync() {   # pt_sync <盘名> [--write]；0 = 内核表 == 磁盘表（或没法判定），1 = 内核里还是旧表
 	_pd1=$(parts_lines "$1")
 	_pd2=$(parts_lines_disk "$1")
-	[ -n "$_pd2" ] || return 0
+	pl_sane "$_pd2" || return 0
 	[ "$_pd1" = "$_pd2" ] && return 0
-	reread_pt "$1"
+	reread_pt "$1" "${2:-}"
 	sleep 0.3
 	_pd1=$(parts_lines "$1")
 	[ "$_pd1" = "$_pd2" ]
@@ -564,12 +612,15 @@ dev_in_use() {   # dev_in_use <设备全路径> → 有挂载/swap 就打印原�
 	return 0
 }
 
-free_sectors() {   # free_sectors <盘名> <表类型> → 盘尾未分配扇区数（已扣 GPT 保留）
+free_sectors() {   # free_sectors <盘名> <表类型> [分区表行文本] → 盘尾未分配扇区数（已扣 GPT 保留）
 	_ft=$(disk_sectors "$1")
+	_pl=${3:-$(parts_lines "$1")}
 	_fe=0
-	for _l in $(parts_lines "$1"); do
+	for _l in $_pl; do
 		_p1=${_l%%:*}; _p2=${_l#*:}
 		_pst=${_p2%%:*}; _psz=${_p2#*:}
+		case "$_pst" in ''|*[!0-9]*) _pst=0 ;; esac
+		case "$_psz" in ''|*[!0-9]*) _psz=0 ;; esac
 		_pe=$(( _pst + _psz ))
 		[ "$_pe" -gt "$_fe" ] && _fe=$_pe
 	done
@@ -594,7 +645,7 @@ space_json() {   # space_json <盘名>
 	if ! pt_sync "$_sd"; then
 		_stale=true
 		_pld=$(parts_lines_disk "$_sd")
-		[ -n "$_pld" ] && _pl="$_pld"
+		pl_sane "$_pld" && _pl="$_pld"
 	fi
 	_last=$(printf '%s\n' "$_pl" | tail -1)
 	_lnum=$(printf '%s' "$_last" | cut -d: -f1)
@@ -603,7 +654,7 @@ space_json() {   # space_json <盘名>
 	case "$_lnum" in ''|*[!0-9]*) _lnum=0 ;; esac
 	case "$_lst" in ''|*[!0-9]*) _lst=0 ;; esac
 	case "$_lsz" in ''|*[!0-9]*) _lsz=0 ;; esac
-	_free=$(free_sectors "$_sd" "$_tbl")
+	_free=$(free_sectors "$_sd" "$_tbl" "$_pl")
 	_lfs=""; _lpart=""; _luse=""
 	if [ "$_lnum" -gt 0 ]; then
 		_lpart=$(part_bn "$_sd" "$_lnum")
@@ -884,14 +935,40 @@ diag_text() {
 		echo "timeout 命令: 没有 → mount/blkid/find 都用脚本自带的 tmo_run 超时"
 	fi
 	echo "-- 块设备（/sys/block）--"
+	echo "sfdisk: $(sfdisk --version 2>/dev/null | head -1)   blockdev: $(command -v blockdev 2>/dev/null || echo 没有)"
 	for d in /sys/block/*; do
 		n=${d##*/}
-		case "$n" in sd*|nvme[0-9]n[0-9]|mmcblk[0-9]|loop*) ;; *) continue ;; esac
+		case "$n" in sd*|nvme[0-9]n[0-9]*|mmcblk[0-9]*|loop*) ;; *) continue ;; esac
 		echo "  $n: $(cat "$d/size" 2>/dev/null) 扇区  可移动=$(cat "$d/removable" 2>/dev/null)  模型=$(cat "$d/device/model" 2>/dev/null)"
 		for p in /sys/block/"$n"/"$n"p* /sys/block/"$n"/"$n"[0-9]*; do
 			[ -d "$p" ] || continue
 			echo "    ${p##*/}: $(cat "$p/size" 2>/dev/null) 扇区  fstype=$(blkid_type "/dev/${p##*/}")"
 		done
+	done
+	# v0.6.11：把「内核表 vs 磁盘表」原样打出来 —— 页面分区显示不对时，一眼看出是内核没重读
+	# 还是解析/工具的问题（上次「所有分区 0 MiB」就是 sfdisk --dump 的等号后空格解析错）。
+	echo "-- 分区表：内核(sysfs) vs 磁盘(sfdisk --dump) --"
+	for d in /sys/block/*; do
+		n=${d##*/}
+		case "$n" in sd*|nvme[0-9]n[0-9]*|mmcblk[0-9]*) ;; *) continue ;; esac
+		[ -b "/dev/$n" ] || continue
+		_k=$(parts_lines "$n" 2>/dev/null | tr '\n' ' ')
+		_s=$(parts_lines_disk "$n" 2>/dev/null | tr '\n' ' ')
+		_sane=false; pl_sane "$_s" && _sane=true
+		echo "  $n 内核: ${_k:-（空）}"
+		echo "  $n 磁盘: ${_s:-（空）}  可用=$_sane"
+		[ "$(printf '%s' "$_k" | tr -d ' ')" = "$(printf '%s' "$_s" | tr -d ' ')" ] && echo "  $n 一致" || echo "  $n 不一致（内核需要重读分区表：g68-install reread $n）"
+	done
+	echo "-- sfdisk --dump 原样（各盘前 12 行）--"
+	for d in /sys/block/*; do
+		n=${d##*/}
+		case "$n" in sd*|nvme[0-9]n[0-9]*|mmcblk[0-9]*) ;; *) continue ;; esac
+		[ -b "/dev/$n" ] || continue
+		echo "  # /dev/$n"
+		_o=/tmp/g68-diag-pt.$$
+		tmo_run 3 "$_o" sfdisk --dump "/dev/$n"
+		sed -n '1,12p' "$_o" 2>/dev/null | sed 's/^/    /'
+		rm -f "$_o"
 	done
 	echo "-- 已挂载的外接设备（/proc/mounts）--"
 	_r=$(mounted_roots)
@@ -962,23 +1039,41 @@ case "$cmd" in
 		;;
 	reread)
 		# v0.6.10：让内核重读分区表（「重新扫描磁盘」按钮 / dd 完镜像后都跑这个）
-		rd="${1:-all}"
+		# v0.6.11：
+		#   · 只给**内核表和磁盘表确实不一样**的盘做重读（表一样的盘碰都不碰，U 盘不再被重写分区表）；
+		#   · 每块盘套 tmo_run 5 秒 —— 卡住的盘不能拖死整次「重新扫描」（前端也就能如实报结果）；
+		#   · 默认只读（blockdev --rereadpt / sfdisk --reapply）；写盘兜底要显式 --write。
+		rd="${1:-all}"; rw=""
+		[ "${2:-}" = "--write" ] && rw="--write"
+		_ptstate() {   # _ptstate <盘> → 0 = 内核表 == 磁盘表（或没法判定），1 = 内核里还是旧表
+			_ks=$(parts_lines "$1"); _ds=$(parts_lines_disk "$1")
+			pl_sane "$_ds" || return 0
+			[ "$_ks" = "$_ds" ]
+		}
 		if [ "$rd" = all ]; then
-			rj=''; rsep=''
+			rj=''; rsep=''; rn=0; rc_=0; rok=0
 			for rd in $SYS/block/*; do
 				rd=${rd##*/}
-				case "$rd" in sd*|nvme[0-9]n[0-9]|mmcblk[0-9]) ;; *) continue ;; esac
+				case "$rd" in sd*|nvme[0-9]n[0-9]*|mmcblk[0-9]*) ;; *) continue ;; esac
 				[ -b "/dev/$rd" ] || continue
-				ri=false; reread_pt "$rd" && ri=true
-				rs=false; pt_sync "$rd" || rs=true
+				ri=false; rs=false
+				if _ptstate "$rd"; then
+					:   # 内核表已经是磁盘上那张 → 不动它
+				else
+					rn=$((rn + 1))
+					tmo_run 5 /dev/null reread_pt "$rd" $rw && { ri=true; rok=$((rok + 1)); }
+					sleep 0.2
+					_ptstate "$rd" || { rs=true; rc_=$((rc_ + 1)); }
+				fi
 				rj="${rj}${rsep}{\"disk\":\"$rd\",\"reread\":$ri,\"stale\":$rs}"
 				rsep=','
 			done
-			printf '{"status":"ok","disks":[%s]}\n' "$rj"
+			printf '{"status":"ok","need":%s,"reread":%s,"stale":%s,"disks":[%s]}\n' "$rn" "$rok" "$rc_" "$rj"
 		else
-			ri=false; reread_pt "$rd" && ri=true
+			# 单盘显式调用：不管表一不一致都重读一次（幂等、很便宜；用户就是在要求重读）
+			ri=false; tmo_run 5 /dev/null reread_pt "$rd" $rw && ri=true
 			sleep 0.2
-			rs=false; pt_sync "$rd" || rs=true
+			rs=false; _ptstate "$rd" || rs=true
 			printf '{"status":"ok","disk":"%s","reread":%s,"stale":%s,"parts":"%s"}\n' \
 				"$(printf '%s' "$rd" | jsq)" "$ri" "$rs" \
 				"$(parts_lines "$rd" 2>/dev/null | tr '\n' ' ' | jsq)"

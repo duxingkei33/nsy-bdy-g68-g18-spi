@@ -1,5 +1,53 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-30 · v0.6.11：修 v0.6.10 的两个真机 bug ——「所有分区 0 MiB」+「重新扫描 → 0 块磁盘」
+
+真机反馈（v0.6.10）：
+1. 首次进「系统安装」页，NVMe 的分区**全显示 0 MiB**（还挂着 stale 黄条、不给扩容/新建分区）；
+2. 烧完镜像点「重新扫描磁盘」→ **「已重新扫描：0 块磁盘」**。
+
+**根因（同一个）**：`parts_lines_disk` 解析 `sfdisk --dump` 的写法在 **sfdisk 2.40** 上必然失败。
+真机 dump 是**右对齐带空格**的：
+
+```
+/dev/nvme0n1p1 : start=        65536, size=       32768, type=...
+```
+
+老代码 `sub(/.*start=/,"")` 之后第一个字符就是空格，紧接着 `sub(/[^0-9].*/,"")` 把整行吃成空串
+→ `start=0 size=0`。用 awk 直接复现：`1:0:0 2:0:0 3:0:0`。后果连锁：
+
+- `pt_sync` 永远判「内核表 ≠ 磁盘表」→ `space` 按磁盘表列分区 → **所有分区 0 MiB** + `stale=true` + `growable=false`；
+- `list` 里每块盘都调 `pt_sync`（会重读分区表，且全程没有超时）→ 连 U 盘都走到「把表写回去」的兜底
+  → 慢到打爆前端 8 秒超时 → 前端 `catch` 成 `[]` → **「0 块磁盘」**。
+
+**修法（后端 `g68-install`）**
+1. 解析：先吃掉 `start=`/`size=` 后的空格再取数字；整条 `sfdisk --dump` 套 3 秒超时（`tmo_run`）。
+2. 新增 `pl_sane`：分区表行空 / 出现 0 尺寸 → 判不可用、退回 `sysfs`（宁可显旧表，绝不显 0 MiB）。
+3. `list` 改**纯只读**：不重读分区表、不写盘；分区一律按**磁盘表**（sfdisk）列，附 `stale`（内核表落后）
+   与 `node`（/dev 节点在不在）；`blkid` 每分区只调一次（以前调两次）。
+4. `reread_pt <盘> [--write]`：默认只读（`blockdev --rereadpt` → `sfdisk --reapply`）；
+   **「把盘上自己的表写回」的兜底必须显式 `--write`**（只有 dd 完的目标盘传）。
+   以前 `list`/`reread all` 会给任意磁盘（含 U 盘）重写分区表 —— 名不副实的「重读」。
+5. `reread all`：只给「内核表确实 ≠ 磁盘表」的盘做重读，每盘 5 秒超时；输出 `need/reread/stale` 计数。
+6. `space`：`free_sectors` 与分区列表用**同一份**表算；`list/space` 的 `/sys/block` 改成 `$SYS/block`
+   （`G68_SYSFS` 可注入）；盘名匹配放宽到 `nvme[0-9]n[0-9]*`（`nvme0n10` 这类两位命名空间以前会漏）。
+7. `diag`：加「内核表 vs 磁盘表」对照 + `sfdisk --dump` 原样（各盘前 12 行）+ sfdisk/blockdev 版本。
+8. rootfs 加装 **`blockdev`** 包（131 KiB，只依赖 libc/librt）→ 非破坏的首选重读手段。
+
+**修法（前端 `install.js`）**
+1. `list` 失败/超时/返回非 JSON **不再当成「0 块磁盘」**：磁盘区红框「读磁盘列表失败：<原因>」+ 指路
+   `g68-install diag`；通知写「重新扫描失败…（不是没有盘，是列表没读出来）」。
+2. 超时放宽：`reread all` 8s → **20s**、`list` 8s → **12s**。
+3. 「重新扫描」通知照实说：重读了几块盘 / 一块都不用重读 / 还有几块没重读成功（`warning`）。
+4. 磁盘卡片上直接标「⚠ 内核里的分区表还是旧的（上面列的是磁盘上真正的分区）」。
+
+**测试**
+- `test-g68-grow.sh` 83 → **104** 项：带空格 dump 解析、list 只读 + `stale` + `node`、
+  `reread all` 只碰不一致的盘、reread 默认不写盘（`--reapply` 失败也不许 `--force`）、0 尺寸表退回 sysfs。
+- `test-install-js.js` 96 → **106** 项：list 超时 / 非 JSON 两种失败都不显示「0 块磁盘」、超时数值、卡片 stale 文案。
+- `verify-luci.py`：+`blockdev` 存在性、+4 个 g68-install 锚点、+2 个 install.js 锚点。
+- `test-g68-install.sh`：假 sysfs 现在要 `G68_SYSFS`（`list` 也走 `$SYS` 了）。
+
 ## 2026-12-29 · v0.6.10：dd 完整盘镜像后让内核重读分区表（页面只看得到旧分区 → 没法扩容/新建分区）
 
 真机反馈（v0.6.9，刷完 immortalwrt squashfs 整盘镜像之后）：

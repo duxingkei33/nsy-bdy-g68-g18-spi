@@ -259,7 +259,7 @@ fit_kernel_pos=$KP
 fit_kernel_size=$KS
 fit_dtb_pos=$DP
 fit_dtb_size=$DS
-installed_tools=ttyd uhttpd luci procd sfdisk e2fsprogs dnsmasq
+installed_tools=ttyd uhttpd luci procd sfdisk e2fsprogs dnsmasq blockdev resize2fs
 spi_offset=0x200000
 boot_read_len=0x1000000
 META

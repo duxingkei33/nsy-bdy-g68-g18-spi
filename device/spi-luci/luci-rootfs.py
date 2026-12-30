@@ -33,6 +33,9 @@ SEEDS = [
     # resize2fs 单独一个包（v0.6.7）：真机上 e2fsprogs 里**没有** resize2fs，
     # 用户烧完镜像只能自己 e2fsck/mkfs 折腾 —— 「把分区扩到最大」这个功能靠它。
     "e2fsprogs", "resize2fs", "sfdisk", "blkid", "lsblk", "fdisk",
+    # blockdev（v0.6.11）：dd 完整盘镜像后让内核**只读**重读分区表（blockdev --rereadpt = BLKRRPART），
+    # 不写盘、不动一个字节。以前没有它，只能靠 sfdisk --reapply，再不行就要把分区表写回去（危险）。
+    "blockdev",
     # 网线直连笔记本时自己当 DHCP 服务器（g68-fallback 起它）
     "dnsmasq",
     # wget：给 g68-install image <url> 下载镜像用（OpenWrt 的 busybox 没编 wget）

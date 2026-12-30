@@ -580,6 +580,12 @@ def check_v067(entries):
         ("tail_log 40", "status 的 log_tail 还是 25 行（心跳 + mke2fs 输出容易把关键行挤出窗口）"),
         # v0.6.13：-I 只能是 2 的幂，非法值必须在动盘之前就拒绝
         ("只接受 128/256/512/1024/2048/4096", "partadd 没校验 --inode 是否 2 的幂（非法值会先建好分区再格式化失败，留下裸分区）"),
+        # v0.6.14：读 ext4 超级块算文件系统大小 + 一键 resizefs（修「分区 2G 但 overlay 只有几 MB」）
+        ("ext4_fs_mb", "没有读 ext4 超级块算「文件系统实际多大」（判断 rootfs_data/overlay 是不是只有几 MB）"),
+        ("run_resizefs", "没有 resizefs 命令（只扩文件系统 e2fsck+resize2fs，不动分区表）"),
+        ('"last_fs_mb":%s', "space 没报 last_fs_mb（页面判断不了文件系统比分区小）"),
+        ('"fs_short":%s', "space 没报 fs_short（页面没法提示 overlay 只有几 MB）"),
+        ("ext2|ext3|ext4) ;;", "resizefs 没校验最后分区是不是 ext 文件系统"),
     ):
         if anchor not in sh:
             problems.append(f"g68-install 缺锚点 {anchor!r}：{why}")
@@ -614,6 +620,11 @@ def check_v067(entries):
         ("beatInfo", "页面没把心跳行解析成「已跑 N 秒」（日志里写了却看不懂）"),
         ("syncRebootUi", "重启按钮没有统一的「忙→灰掉」同步逻辑"),
         ("第 3 步 · 收尾", "重启按钮没挪到页面底部（真机：按钮没了找不到）"),
+        # v0.6.14：最后分区 ext4 比分区小 → 黄条 + 一键扩文件系统
+        ("handleResizeFs", "页面没有「把 ext4 扩到分区大小」的入口"),
+        ("把 ext4 扩到分区大小", "页面没提示「文件系统只有几 MB 但分区 2 GiB」并可一键扩"),
+        ("fs_short", "页面没判断 fs_short（rootfs_data/overlay 只有几 MB）"),
+        ("'resizefs'", "页面没调 g68-install resizefs"),
     ):
         if anchor not in js:
             problems.append(f"install.js 缺锚点 {anchor!r}：{why}")

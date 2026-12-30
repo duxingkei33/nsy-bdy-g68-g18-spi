@@ -1,5 +1,47 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-30 · v0.6.14：分区 2 GiB 但 overlay 只有几 MB → 检测出来 + 一键扩文件系统（resizefs）
+
+真机反馈：用应急系统装完系统（immortalwrt 整盘镜像），最后分区在应急系统里是 **2 GiB**，
+但**重启进正式系统后 `df /overlay` 只有几 MB**；再回应急系统手动重新格式化（mkfs.ext4）一次、重启才正常。
+
+**根因**：镜像里那个 `rootfs_data` 分区的**文件系统本身**就是按几 MB 建的（分区大小 ≠ 文件系统大小）。
+OpenWrt 首启只在「没有 / 不认识的 rootfs_data」时才自己格式化；遇到一个「合法但很小」的 ext4 就直接挂上去当
+overlay → `df /overlay` 只有几 MB。所以手动重新格式化一次就好了 —— 但更好的做法是 **resize2fs**
+（数据保留，比重新格式化安全）。
+
+**修法（后端 `g68-install`）**
+1. 新增 `ext4_fs_mb <设备>`：直接读 ext4 超级块算文件系统大小
+   （`s_blocks_count_lo` 偏移 1028、`s_log_block_size` 偏移 1048，用 busybox `hexdump -s -n -e`）。
+   为什么不用 `dumpe2fs/tune2fs`：这个 rootfs 里**没有**（e2fsprogs 只装 e2fsck + mke2fs，resize2fs 是单独的包）。
+2. `space` 新增两个字段：`last_fs_mb`（文件系统实际 MiB）和 `fs_short`（文件系统比分区小 8 MiB 以上 → true）。
+3. 新命令 **`g68-install resizefs <盘名> [--bg]`**：把最后分区的 ext4 扩到整个分区 ——
+   只跑 `e2fsck -f -p` + `resize2fs`（**不动分区表**），带心跳日志；分区在用就拒；已经是分区大小 → noop；
+   不是 ext2/3/4（例如 squashfs）→ 明确 FAIL 并说明该走「新建分区」；扩完再读一次超级块核对大小。
+
+**修法（前端 `install.js`）**
+- `space` 报 `fs_short` 时，在分区管理区顶部弹**黄条**：
+  「⚠ /dev/xxxp3 的文件系统只有 4 MiB，但分区有 2048 MiB … 进正式系统后 df /overlay 就只会有几 MB」+
+  按钮 **「把 ext4 扩到分区大小（4 → 2048 MiB）」** → 确认弹窗（写明 e2fsck → resize2fs、
+  不动分区表、数据保留）→ `resizefs <盘> --bg`；期间复用扩容的「进行中」横幅 + 禁用重启按钮。
+
+**另外：怎么进应急系统（零编译）**
+- 新增 `device/spi-luci/boot-usb/g68-emergency.cmd` + 打好的 **`boot.scr`**（放 U 盘根目录即可）：
+  U-Boot 的 bootcmd 第一步就是 `bootflow scan -lbG usb`，而 `CONFIG_BOOTMETH_SCRIPT=y` →
+  bootflow 会在 U 盘根目录找 `boot.scr` / `boot.scr.uimg` 并 `source` 它；脚本里
+  `sf probe; sf read 0x10000000 0x200000 0x1000000; bootm` 直接进 SPI 应急系统。
+  失败会照常返回继续扫 eMMC/NVMe —— 不影响正常启动。**不用改 bootcmd、不用重编 U-Boot**。
+  重新打包：`mkimage -A arm64 -O linux -T script -C none -n g68rescue -d g68-emergency.cmd boot.scr`。
+
+**测试**
+- `test-g68-grow.sh` 115 → **128** 项：假 ext4 超级块（4 MiB / 4 KiB 块）→ `space` 报
+  `last_fs_mb=4` + `fs_short=true`；`resizefs` 调 e2fsck+resize2fs 且**没调 sfdisk**；
+  日志写「文件系统 4 → 2048 MiB」；扩完 `fs_short=false`；已满 → noop 不跑 e2fsck；
+  squashfs → 退出码 2。
+- `test-install-js.js` 148 → **157** 项：黄条文案、按钮、确认弹窗、`resizefs nvme0n1 --bg`、
+  排队期间重启按钮被禁用；`fs_short=false` 时没有这个按钮。
+- `verify-luci.py`：+5 个 g68-install 锚点、+4 个 install.js 锚点。
+
 ## 2026-12-30 · v0.6.13：进度条会动 + inode 下拉（选到就出说明）+ 醒目黄条 + 重启按钮固定在最下面
 
 真机反馈（v0.6.12，50000 MiB / 卷标 docker / `-I 4096`）：

@@ -617,6 +617,27 @@ return view.extend({
 				'sfdisk -N → e2fsck -f -p → resize2fs，数据保留，别断电；扩容期间不要重启。'));
 		}
 
+		// ---- v0.6.14：最后分区的文件系统比分区小（OpenWrt 的 rootfs_data / overlay 只有几 MB）----
+		//   真机：写完 immortalwrt 镜像，分区 2 GiB，但里面那个 ext4 只有几 MB
+		//   → 进正式系统后 df /overlay 只有几 MB，得自己格式化一次才好。
+		//   这里检测到就黄条提示 + 一键 e2fsck + resize2fs（只动文件系统，数据保留）。
+		if (d.fs_short) {
+			box.appendChild(E('div', { 'class': 'alert-message warning', 'style': 'font-size:.93em; margin:.5em 0' }, [
+				E('strong', {}, '⚠ /dev/' + d.last_part + ' 的文件系统只有 ' + d.last_fs_mb +
+					' MiB，但分区有 ' + d.last_size_mb + ' MiB。'),
+				E('br'), '如果这是 OpenWrt / immortalwrt 的 rootfs_data（overlay），进正式系统后 ' +
+					'df /overlay 就只会有几 MB —— 镜像里那个 ext4 本来就是按几 MB 建的。',
+				E('br'), '点下面的按钮把文件系统扩到整个分区（e2fsck -f -p → resize2fs，**不动分区表、数据保留**，几秒就到），' +
+					'然后重启进正式系统即可。'
+			]));
+			box.appendChild(E('p', {}, [
+				E('button', {
+					'class': 'cbi-button cbi-button-action important',
+					'click': ui.createHandlerFn(this, function() { return self.handleResizeFs(); })
+				}, '把 ext4 扩到分区大小（' + d.last_fs_mb + ' → ' + d.last_size_mb + ' MiB）')
+			]));
+		}
+
 		// ---- 在剩余空间新建分区 + 默认格式化 ext4（-I inode_size，Docker 推荐 4096） ----
 		box.appendChild(E('div', { 'style': 'margin-top:.8em; padding-top:.4em; border-top:1px solid #ddd' }, [
 			E('p', { 'style': 'margin:.2em 0' }, [
@@ -701,6 +722,46 @@ return view.extend({
 		} else {
 			box.appendChild(E('p', { 'style': 'opacity:.85' }, '没有足够的未分配空间（< 8 MiB），无法新建分区。'));
 		}
+	},
+
+	// v0.6.14：把最后分区的 ext4 文件系统扩到整个分区（e2fsck + resize2fs，不动分区表）
+	handleResizeFs: function() {
+		var self = this, dev = this.sel;
+		if (!dev) return Promise.resolve();
+		var d = this.spaceMap[dev] || {};
+		if (!d.last_part) return Promise.resolve();
+		return ui.showModal('把 /dev/' + d.last_part + ' 的 ext4 扩到分区大小', [
+			E('p', {}, '/dev/' + d.last_part + '：文件系统现在 ' + (d.last_fs_mb || '?') +
+				' MiB，分区 ' + d.last_size_mb + ' MiB。'),
+			E('ul', {}, [
+				E('li', {}, 'e2fsck -f -p /dev/' + d.last_part + ' → resize2fs /dev/' + d.last_part),
+				E('li', {}, ['只动文件系统，', E('strong', {}, '不动分区表'), '；数据保留（这不是重新格式化）']),
+				E('li', {}, '分区正在挂载/使用时会被拒绝（脚本不会去卸载别人的分区）')
+			]),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, '返回（不做任何改动）'),
+				' ',
+				E('button', { 'class': 'btn cbi-button-negative', 'click': ui.createHandlerFn(self, function() {
+					ui.hideModal();
+					return self.startResizeFs(dev);
+				}) }, '确认扩容文件系统')
+			])
+		]);
+	},
+
+	startResizeFs: function(dev) {
+		var self = this;
+		this.lastOp = 'resizefs';
+		this.growPending = true;      // 复用扩容的「进行中」横幅 + 禁止重启
+		ui.addNotification(null, E('p', {},
+			'已开始把 /dev/' + dev + ' 最后分区的 ext4 扩到分区大小（e2fsck + resize2fs）—— 请勿重启、不要断电'), 'info');
+		this.renderStatus();
+		return execT([ 'resizefs', dev, '--bg' ], 15000).then(function() {
+			return self.pollStatus();
+		}).catch(function(e) {
+			ui.addNotification(null, E('p', {}, '启动扩容文件系统失败: ' + errText(e)), 'error');
+			self.setDiag('启动扩容文件系统失败：' + errText(e));
+		});
 	},
 
 	handleGrow: function() {
@@ -849,7 +910,8 @@ return view.extend({
 		// 正在扩容（自动扩容刚排上队也算）：st.op 由后端写（/tmp/g68-install.op），
 		// 页面刷新后不知道 lastOp 也能认出来。
 		var op = st.op || this.lastOp || '';
-		var growBusy = this.growPending || (st.running && op === 'grow');
+		// v0.6.14：resizefs（只扩文件系统）也走同一套「扩容进行中」横幅/禁止重启
+		var growBusy = this.growPending || (st.running && (op === 'grow' || op === 'resizefs'));
 		// v0.6.12：新建/删除分区（mke2fs 格式化大分区要几十秒~几分钟）同样要挂「进行中，请勿断电」的横幅
 		var partBusy = this.partPending || (st.running && (op === 'partadd' || op === 'partdel'));
 		var pct = Math.max(0, Math.min(100, parseInt(st.percent || '0', 10) || 0));
@@ -885,8 +947,9 @@ return view.extend({
 				(beat ? '进度条斜纹在动 = 后台还活着；' : '') +
 				'心跳行每 2 秒写一条到下面日志，页面每 3 秒取一次：' +
 				(op === 'partadd' ? ' 1/3 sfdisk 建分区 → 2/3 mke2fs 格式化 → 3/3 收尾'
+					: (op === 'resizefs' ? ' 1/2 e2fsck 检查文件系统 → 2/2 resize2fs 扩到整个分区'
 					: (op === 'grow' ? ' 1/3 sfdisk 改表 → 2/3 e2fsck 检查 → 3/3 resize2fs 扩容'
-						: (op === 'partdel' ? ' 1/2 sfdisk 删分区 → 2/2 收尾' : ' 写入 → 校验 → 收尾')))));
+						: (op === 'partdel' ? ' 1/2 sfdisk 删分区 → 2/2 收尾' : ' 写入 → 校验 → 收尾'))))));
 		}
 
 		// v0.6.8：扩容进行中的大号提示（别再让人以为卡住去点重启）
@@ -985,6 +1048,12 @@ return view.extend({
 								'镜像写完：/dev/' + self.sel + ' 还剩 ' + (d.free_mb / 1024).toFixed(1) +
 								' GiB 未分配 —— 可在下面指定 OVN 分区大小，或在剩余空间新建/删除分区' +
 								'（新建默认格式化 ext4，Docker 推荐 -I 4096）；系统不会自动扩容/重启。'), 'info');
+						} else if (op === 'resizefs' && d) {
+							self.growDone = false;
+							ui.addNotification(null, E('p', {},
+								'文件系统扩容完成：/dev/' + d.last_part + ' 现在 ' + (d.last_fs_mb || '?') +
+								' MiB（分区 ' + d.last_size_mb + ' MiB）—— 现在可以重启进正式系统看 df /overlay'), 'info');
+							self.renderStatus();
 						} else if (op === 'grow' && d) {
 							self.growDone = true;
 							ui.addNotification(null, E('p', {},

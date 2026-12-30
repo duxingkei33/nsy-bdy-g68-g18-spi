@@ -133,6 +133,45 @@ echo "mke2fs $*" >> "$SHIMLOG"
 sleep ${FAKE_MKE2FS_SLEEP:-0}     # v0.6.12：>2 秒就够触发一次心跳（测 beat_run）
 exit ${FAKE_MKE2FS_RC:-0}
 EOS
+# v0.6.14：hexdump 桩 —— 板子上是 busybox hexdump（支持 -s/-n/-e），这里用 py 模拟
+#   `-s N -n 4 -e '1/4 "%u"'`（ext4 超级块读块数/块大小就靠它）
+cat > "$T/bin/hexdump" <<'EOS'
+#!/usr/bin/env python3
+import sys, struct
+a = sys.argv[1:]; skip = 0; n = 4; path = None; i = 0
+while i < len(a):
+    if a[i] == '-s': skip = int(a[i+1]); i += 2; continue
+    if a[i] == '-n': n = int(a[i+1]); i += 2; continue
+    if a[i] == '-e': i += 2; continue
+    if a[i] == '-v': i += 1; continue
+    path = a[i]; i += 1
+try:
+    with open(path, 'rb') as f:
+        f.seek(skip); b = f.read(n)
+except OSError:
+    sys.exit(1)
+if len(b) < 4: sys.exit(1)
+sys.stdout.write('%u\n' % struct.unpack('<I', b[:4])[0])
+EOS
+# resize2fs 桩：FAKE_FS_GROW=1 时把假超级块改成「文件系统 = 整个分区大小」（测扩完的校验）
+cat > "$T/bin/resize2fs" <<'EOS'
+#!/bin/sh
+echo "resize2fs $*" >> "$SHIMLOG"
+if [ "${FAKE_FS_GROW:-0}" = 1 ] && [ -f "$1" ]; then
+python3 - "$1" "$G68_SYSFS" <<'PYEOS'
+import sys, struct, os
+dev, sysfs = sys.argv[1], sys.argv[2]
+base = os.path.basename(dev); disk = base
+while disk and disk[-1].isdigit(): disk = disk[:-1]
+if disk.endswith('p'): disk = disk[:-1]
+try: sec = int(open(os.path.join(sysfs, 'block', disk, base, 'size')).read().strip())
+except OSError: sec = 0
+with open(dev, 'r+b') as f:
+    f.seek(1028); f.write(struct.pack('<I', sec * 512 // 4096))
+PYEOS
+fi
+exit ${FAKE_FSRC:-0}
+EOS
 chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH"
 
@@ -462,6 +501,44 @@ ck "日志给了可选值 128/256/512/1024/2048/4096" \
    "grep -q '128/256/512/1024/2048/4096' \"$T/tmp/g68-install.log\""
 ck "拒绝时没调 sfdisk --append"     "! grep -q -- '--append' \"$SHIMLOG\""
 ck "也没调 mke2fs"                  "! grep -q 'mke2fs' \"$SHIMLOG\""
+
+
+echo "== 23) v0.6.14：最后分区 ext4 只有 4 MiB（分区 2048 MiB）→ space 报 fs_short；resizefs 一键扩到分区大小"
+#  真机：写完 immortalwrt 镜像，分区 2 GiB，但里面那个 ext4 只有几 MB → 进正式系统 df /overlay 只有几 MB，
+#  手动格式化一次才好。这里读出超级块（ext4_fs_mb），报 fs_short，并给 resizefs 一键 e2fsck+resize2fs。
+mkdisk nvme0n19 "$TOTAL" "$P3"
+export FAKE_DISK=nvme0n19 FAKE_TABLE=dos
+unset FAKE_DUMP_PARTS
+python3 - "$T/dev/nvme0n19p3" <<'PYEOS'
+import sys, struct
+# 假 ext4 超级块：4 MiB / 4 KiB 块 → s_blocks_count_lo=1024，s_log_block_size=2
+with open(sys.argv[1], 'wb') as f:
+    f.write(b'\0' * 2048)
+    f.seek(1028); f.write(struct.pack('<I', 1024))
+    f.seek(1048); f.write(struct.pack('<I', 2))
+PYEOS
+sh "$T/g68-install" space nvme0n19 > "$T/out.json" 2>/dev/null
+ck "space 报 last_fs_mb=4"        "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"last_fs_mb\"]==4,d[\"last_fs_mb\"]'"
+ck "space 报 fs_short=true"       "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"fs_short\"] is True,d'"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_FS_GROW=1 sh "$T/g68-install" resizefs nvme0n19 >/dev/null 2>&1
+ck "resizefs 退出码 0"            "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 0 ]"
+ck "调了 e2fsck -f -p p3"         "grep -q 'e2fsck -f -p .*nvme0n19p3' \"$SHIMLOG\""
+ck "调了 resize2fs p3"            "grep -q 'resize2fs .*nvme0n19p3' \"$SHIMLOG\""
+ck "没动分区表（没调 sfdisk）"     "! grep -q sfdisk \"$SHIMLOG\""
+ck "日志写「文件系统 4 → 2048 MiB」" "grep -q '文件系统 4 → 2048 MiB' \"$T/tmp/g68-install.log\""
+ck "日志写 OK + 重启看 df /overlay" "grep -q 'df /overlay' \"$T/tmp/g68-install.log\""
+sh "$T/g68-install" space nvme0n19 > "$T/out.json" 2>/dev/null
+ck "扩完 space 报 fs_short=false"  "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"fs_short\"] is False and d[\"last_fs_mb\"]==2048,d'"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_FS_GROW=0 sh "$T/g68-install" resizefs nvme0n19 >/dev/null 2>&1
+ck "已经是分区大小 → 退出码 0 且不跑 e2fsck" "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 0 ] && ! grep -q e2fsck \"$SHIMLOG\""
+ck "日志写「无需改动」"            "grep -q '无需改动' \"$T/tmp/g68-install.log\""
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_FS=squashfs sh "$T/g68-install" resizefs nvme0n19 >/dev/null 2>&1
+ck "非 ext（squashfs）→ 退出码 2"  "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+ck "日志说明 squashfs 要走新建分区" "grep -q 'squashfs' \"$T/tmp/g68-install.log\""
+unset FAKE_FS
 
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]

@@ -61,6 +61,16 @@ Hit any key to stop autoboot:  2
 
 ### 更省事的替代（不想抢那 2 秒）
 
+0. **U 盘根目录放一个 `boot.scr`（v0.6.14 起，零编译、不改 U-Boot）** —— 最省事：
+   ```sh
+   printf 'if sf probe; then if sf read 0x10000000 0x200000 0x1000000; then bootm 0x10000000; fi; fi\n' > g68-emergency.cmd
+   mkimage -A arm64 -O linux -T script -C none -n g68rescue -d g68-emergency.cmd boot.scr
+   ```
+   把 `boot.scr` 丢到 **U 盘根目录**（U 盘要有分区表 + FAT/ext4），**插着上电**就会进 SPI 应急系统；
+   拔掉照常启动。原理：bootcmd 第一步就是 `bootflow scan -lbG usb`，而 `CONFIG_BOOTMETH_SCRIPT=y`，
+   bootflow 会在 U 盘根目录找 `boot.scr` / `boot.scr.uimg` 并 `source` 它（**不认任意文件名的空 txt** ——
+   要认那个必须改 bootcmd → 重编 U-Boot）。脚本失败会照常返回，继续扫 eMMC/NVMe。
+   仓库里已放好现成的：`device/spi-luci/boot-usb/boot.scr`（Release 资产里也有）。
 1. **拔盘**：bootcmd 是 `while true` 轮询 `usb → mmc0 → nvme → dhcp`（×3 轮）→ 飞牛 NVMe 兜底 → SPI 应急系统，
    把不想要的引导盘拔掉/清掉，它自动落到下一个 —— 不用打断（最省事）。
 2. **把窗口改长**：`CONFIG_BOOTDELAY=5` 重编（代价：每次冷启多等 3 秒）。已列入 v0.6.7 待办（可选，默认不改）。

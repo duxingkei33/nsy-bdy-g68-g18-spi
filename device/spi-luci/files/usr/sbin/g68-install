@@ -14,6 +14,8 @@
 #    g68-install space <盘名>             盘尾还有多少未分配空间（JSON，只读；页面自动检测用）
 #    g68-install grow <盘名> <新大小MiB> [--bg]  把最后一个分区扩到**指定大小**（不再默认扩到最大；只能扩不能缩）
 #    g68-install partadd <盘名> <大小MiB> [--inode N] [--label NAME] [--bg]  新建分区并默认格式化 ext4（-I 推荐 4096）
+#    g68-install resizefs <盘名> [--bg]   把最后一个分区的 ext4 **文件系统**扩到整个分区（不动分区表；
+#                                        e2fsck -f -p + resize2fs，数据保留）—— 修「分区 2 GiB 但 overlay 只有几 MB」
 #    g68-install partdel <盘名> <分区号> [--bg]  删除一个未挂载分区（空间回收为未分配）
 #    g68-install reread <盘名|all> [--write]  让内核重读分区表（dd 完整盘镜像后必做；「重新扫描磁盘」也调它）
 #                                        默认只读（blockdev --rereadpt / sfdisk --reapply）；
@@ -605,6 +607,28 @@ pt_sync() {   # pt_sync <盘名> [--write]；0 = 内核表 == 磁盘表（或没
 	[ "$_pd1" = "$_pd2" ]
 }
 
+# v0.6.14：读 ext4 超级块算**文件系统**有多大（MiB）—— 判断 OpenWrt 的 rootfs_data/overlay
+#   是不是「分区 2 GiB、文件系统只有几 MB」（真机：正式系统里 df /overlay 只有几 MB，
+#   手动 mkfs.ext4 一次才好）。
+#   为什么不用 dumpe2fs/tune2fs：这个 rootfs 里根本没有（e2fsprogs 包只装 e2fsck + mke2fs，
+#   resize2fs 是单独的包），只有 hexdump 在（busybox）。超级块在偏移 1024：
+#     s_blocks_count_lo  = 1024 + 0x04  (LE uint32)
+#     s_log_block_size   = 1024 + 0x18  (LE uint32) → block = 1024 << n
+#   读不到/不是 ext 就返回非 0（调用方当成「不知道」，不影响其它信息）。
+ext4_fs_mb() {
+	_ed="$1"
+	command -v hexdump >/dev/null 2>&1 || return 94
+	[ -r "$_ed" ] || return 93
+	_bc=$(hexdump -s 1028 -n 4 -e '1/4 "%u"' "$_ed" 2>/dev/null | tr -dc '0-9')
+	_lg=$(hexdump -s 1048 -n 4 -e '1/4 "%u"' "$_ed" 2>/dev/null | tr -dc '0-9')
+	[ -n "$_bc" ] && [ -n "$_lg" ] || return 95
+	case "$_bc" in ''|*[!0-9]*|0) return 96 ;; esac
+	case "$_lg" in ''|*[!0-9]*) return 97 ;; esac
+	[ "$_lg" -le 6 ] || return 98
+	_bs=$(( 1024 << _lg ))
+	echo $(( _bc * _bs / 1048576 ))
+}
+
 dev_in_use() {   # dev_in_use <设备全路径> → 有挂载/swap 就打印原因（空 = 没在用）
 	_dv=$1
 	awk -v d="$_dv" '$1==d{print "挂载在 "$2}' "$PROCMOUNTS" 2>/dev/null
@@ -661,6 +685,19 @@ space_json() {   # space_json <盘名>
 		_lfs=$(blkid_type "$(part_dev "$_sd" "$_lnum")")
 		_luse=$(dev_in_use "$(part_dev "$_sd" "$_lnum")")
 	fi
+	# v0.6.14：最后分区的 ext4 **文件系统**实际有多大（分区大小 ≠ 文件系统大小）。
+	#   OpenWrt/immortalwrt 的 rootfs_data（overlay）就是典型坑：分区 2 GiB，里面的 ext4 只有几 MB
+	#   → 进正式系统后 df /overlay 只有几 MB（真机碰到，得手动 mkfs.ext4 一次才好）。
+	_lfsmb=0; _fsshort=false
+	case "$_lfs" in
+		ext2|ext3|ext4)
+			_lfsmb=$(ext4_fs_mb "/dev/$_lpart" 2>/dev/null || echo 0)
+			case "$_lfsmb" in ''|*[!0-9]*) _lfsmb=0 ;; esac
+			if [ "$_lfsmb" -gt 0 ] && [ "$_lfsmb" -lt $(( _lsz / 2048 - 8 )) ]; then
+				_fsshort=true
+			fi
+			;;
+	esac
 	# 能不能扩：盘尾有空余（≥ 2 MiB）+ 最后分区 ext2/3/4 + 没被挂载/占用
 	_grow=false
 	case "$_lfs" in
@@ -683,9 +720,9 @@ space_json() {   # space_json <盘名>
 	_maxmb=0
 	[ "${_lnum:-0}" -ge 1 ] && _maxmb=$(( (_tot - _rsv - _lst) / 2048 ))
 
-	printf '{"status":"ok","disk":"%s","table":"%s","total_mb":%s,"free_mb":%s,"free_sectors":%s,"last_num":%s,"last_part":"%s","last_fs":"%s","last_size_mb":%s,"last_max_mb":%s,"last_in_use":"%s","growable":%s,"stale":%s,"parts":[%s]}\n' \
+	printf '{"status":"ok","disk":"%s","table":"%s","total_mb":%s,"free_mb":%s,"free_sectors":%s,"last_num":%s,"last_part":"%s","last_fs":"%s","last_size_mb":%s,"last_fs_mb":%s,"fs_short":%s,"last_max_mb":%s,"last_in_use":"%s","growable":%s,"stale":%s,"parts":[%s]}\n' \
 		"$(printf '%s' "$_sd" | jsq)" "$_tbl" "$(( _tot / 2048 ))" "$(( _free / 2048 ))" "$_free" \
-		"$_lnum" "$_lpart" "$_lfs" "$(( _lsz / 2048 ))" "$_maxmb" "$(printf '%s' "$_luse" | jsq)" "$_grow" "$_stale" "$_pj"
+		"$_lnum" "$_lpart" "$_lfs" "$(( _lsz / 2048 ))" "$_lfsmb" "$_fsshort" "$_maxmb" "$(printf '%s' "$_luse" | jsq)" "$_grow" "$_stale" "$_pj"
 }
 
 run_grow() {   # run_grow <盘名> <新大小MiB> —— 扩到指定大小（必须显式；只能扩不能缩；在用就拒）
@@ -799,6 +836,66 @@ run_grow() {   # run_grow <盘名> <新大小MiB> —— 扩到指定大小（�
 	sync
 	progress "3/3 done"
 	log "OK: /dev/$_gd 已扩到 ${_newmb} MiB（$(part_bn "$_gd" "$_lnum") ${_curmb} → ${_newmb} MiB）——扩容完成，现在可以安全重启"
+	echo 0 > "$STAT"
+	return 0
+}
+
+# v0.6.14：把最后分区的 ext4 **文件系统**扩到整个分区（**不动分区表**）
+#   resizefs <盘名>
+#   修的真机问题：写 immortalwrt 镜像后分区 2 GiB，但里面那个 ext4 只有几 MB（镜像里
+#   rootfs_data 是小 fs）→ 进正式系统 df /overlay 只有几 MB；手动 mkfs.ext4 一次才好。
+#   这里只跑 e2fsck -f -p + resize2fs（数据保留，比 mkfs 安全）；已经是分区大小就 noop。
+run_resizefs() {
+	_gd="${1:-}"
+	: > "$LOG"
+	[ -n "$_gd" ] || { echo "用法: resizefs <盘名>" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
+	[ -b "/dev/$_gd" ] || { echo "没有 /dev/$_gd" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
+	_pl=$(parts_lines "$_gd")
+	_last=$(printf '%s\n' "$_pl" | tail -1)
+	_lnum=$(printf '%s' "$_last" | cut -d: -f1)
+	_lsz=$(printf '%s' "$_last" | cut -d: -f3)
+	case "$_lnum" in ''|*[!0-9]*) _lnum=0 ;; esac
+	case "$_lsz" in ''|*[!0-9]*) _lsz=0 ;; esac
+	if [ "$_lnum" -lt 1 ]; then
+		log "FAIL: $_gd 上没有任何分区（先写镜像 / 新建分区）"; echo 2 > "$STAT"; exit 2
+	fi
+	_pdev=$(part_dev "$_gd" "$_lnum")
+	_pbn=$(part_bn "$_gd" "$_lnum")
+	_partmb=$(( _lsz / 2048 ))
+	_fs=$(blkid_type "$_pdev")
+	case "$_fs" in
+		ext2|ext3|ext4) ;;
+		*) log "FAIL: $_pbn 不是 ext2/3/4（现在是：${_fs:-空}）—— 这条只扩已有 ext 文件系统；OpenWrt 的 squashfs 镜像要的是在剩余空间新建 rootfs_data 分区（用「新建分区并格式化 ext4」）"
+		   echo 2 > "$STAT"; exit 2 ;;
+	esac
+	_use=$(dev_in_use "$_pdev")
+	if [ -n "$_use" ]; then
+		log "FAIL: $_pbn 正在使用（$_use）—— 页面的分区不会被脚本卸载，先确认没挂载再扩"
+		echo 2 > "$STAT"; exit 2
+	fi
+	_cur=$(ext4_fs_mb "$_pdev" 2>/dev/null || echo 0)
+	case "$_cur" in ''|*[!0-9]*) _cur=0 ;; esac
+	log "resizefs: /dev/$_pbn 文件系统 ${_cur} MiB / 分区 ${_partmb} MiB（只动文件系统，不动分区表；数据保留）"
+	if [ "$_cur" -ge "$_partmb" ] && [ "$_cur" -gt 0 ]; then
+		progress "1/1 noop"
+		log "OK: /dev/$_pbn 的文件系统已经是 ${_cur} MiB（= 分区大小），无需改动"
+		echo 0 > "$STAT"; return 0
+	fi
+	progress "1/2 e2fsck -f -p（检查文件系统，大分区要几十秒~几分钟）"
+	beat_run "$_gd" "e2fsck 检查文件系统" e2fsck -f -p "$_pdev"; _frc=$?
+	if [ "$_frc" -ge 4 ]; then
+		log "FAIL: e2fsck $_pdev 报错 rc=$_frc（看上面的输出）"; echo 2 > "$STAT"; exit 2
+	fi
+	progress "2/2 resize2fs $_pdev（把文件系统扩到分区大小 ${_partmb} MiB）"
+	log "开始 resize2fs $_pdev（文件系统 $_cur → $_partmb MiB；日志每 2 秒刷新一行心跳）"
+	if ! beat_run "$_gd" "resize2fs 扩文件系统" resize2fs "$_pdev"; then
+		log "FAIL: resize2fs $_pdev 失败（看上面的输出）"; echo 2 > "$STAT"; exit 2
+	fi
+	sync
+	_after=$(ext4_fs_mb "$_pdev" 2>/dev/null || echo 0)
+	case "$_after" in ''|*[!0-9]*) _after=0 ;; esac
+	progress "2/2 done"
+	log "OK: /dev/$_pbn 的文件系统 $_cur → ${_after} MiB（分区 ${_partmb} MiB）——重启进正式系统后 df /overlay 应该就正常了"
 	echo 0 > "$STAT"
 	return 0
 }
@@ -1046,6 +1143,14 @@ case "$cmd" in
 		if [ "$pbg" = 1 ]; then echo 0 > "$STAT"; spawn_bg partadd "$pd" "$psz" "$pinode" "$plabel"
 		else run_partadd "$pd" "$psz" "$pinode" "$plabel"; fi
 		;;
+	resizefs)
+		rd="${1:-}"; ropt="${2:-}"
+		[ -n "$rd" ] || { echo '{"error":"用法: g68-install resizefs <盘名> [--bg]"}'; exit 2; }
+		case "$ropt" in
+			--bg) echo 0 > "$STAT"; spawn_bg resizefs "$rd" ;;
+			*)    run_resizefs "$rd" ;;
+		esac
+		;;
 	partdel)
 		pd="${1:-}"; pnum="${2:-}"; popt="${3:-}"
 		[ -n "$pd" ] && [ -n "$pnum" ] || { echo '{"error":"用法: g68-install partdel <盘名> <分区号> [--bg]"}'; exit 2; }
@@ -1114,7 +1219,7 @@ case "$cmd" in
 		esac
 		;;
 	*)
-		echo "用法: g68-install {list|images [--deep] [--cached] [--nomount] [--budget N]|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|space <盘名>|grow <盘名> <新大小MiB> [--bg]|partadd <盘名> <大小MiB> [--inode N] [--label NAME] [--bg]|partdel <盘名> <分区号> [--bg]|status|probe <路径>|diag|log [n]}"
+		echo "用法: g68-install {list|images [--deep] [--cached] [--nomount] [--budget N]|install <盘名> [--bg]|image <url|路径> <盘名> [--bg]|space <盘名>|grow <盘名> <新大小MiB> [--bg]|partadd <盘名> <大小MiB> [--inode N] [--label NAME] [--bg]|resizefs <盘名> [--bg]|partdel <盘名> <分区号> [--bg]|status|probe <路径>|diag|log [n]}"
 		exit 2
 		;;
 esac

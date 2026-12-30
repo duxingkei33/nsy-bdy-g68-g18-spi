@@ -28,6 +28,32 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 扫不到�
 | **v0.6.11：sfdisk dump 空格解析 + `list` 只读 + 非破坏重读（`blockdev --rereadpt`）+ 失败照实报** | ✅ 104 项 CLI + 106 项 JS 通过，待真机复测 |
 | **v0.6.12：新建分区实时心跳 + 默认填最大可建 + `-E lazy_itable_init=1`（大分区格式化不再像死机）** | ✅ 110 项 CLI + 117 项 JS 通过，待真机复测 |
 | **v0.6.13：进度条斜纹动画 + 心跳秒数 + inode 下拉（选到出说明）+ 醒目黄条 + 重启按钮固定页面底部** | ✅ 115 项 CLI + 148 项 JS 通过，待真机复测 |
+| **v0.6.14：分区 2 GiB 但 overlay 只有几 MB → 黄条提示 + 一键 `resizefs`（e2fsck+resize2fs，不动分区表）** | ✅ 128 项 CLI + 157 项 JS 通过，待真机复测 |
+
+### 2026-12-30 v0.6.14：分区 2 GiB、进正式系统 overlay 却只有几 MB
+
+真机：用应急系统装完 immortalwrt 整盘镜像，最后分区在应急系统里是 2 GiB，**进正式系统 `df /overlay` 只有几 MB**；
+回应急系统手动 `mkfs.ext4` 一次、重启才正常。
+
+**根因**：镜像里 `rootfs_data` 的**文件系统本身**只有几 MB（分区大小 ≠ 文件系统大小）。
+OpenWrt 首启只在「没有 / 不认识的 rootfs_data」时才自己格式化，遇到「合法但很小」的 ext4 就直接挂成 overlay。
+
+- 后端新增 `ext4_fs_mb`（读 ext4 超级块：偏移 1028 块数 / 1048 块大小，busybox `hexdump`；rootfs 里没有 dumpe2fs）；
+  `space` 多报 `last_fs_mb` 与 `fs_short`（文件系统比分区小 8 MiB 以上）。
+- 新命令 `g68-install resizefs <盘>`：`e2fsck -f -p` → `resize2fs`，**只动文件系统、不动分区表、数据保留**；
+  在用就拒、已满 noop、非 ext（squashfs）明确拒绝并提示走「新建分区」。
+- 页面：`fs_short` 时黄条 + 按钮「把 ext4 扩到分区大小（4 → 2048 MiB）」。
+
+### 进应急系统的最省事办法（零编译）：U 盘根目录放 `boot.scr`
+
+`device/spi-luci/boot-usb/` 里给了 `g68-emergency.cmd` 和打好的 `boot.scr`（Release 资产里也有）。
+**插上这个 U 盘再上电**，U-Boot 的 bootcmd 第一步 `bootflow scan -lbG usb` 就会找到它并 `source`，
+直接进 SPI 应急系统；拔掉 U 盘照常启动。原理：`CONFIG_BOOTMETH_SCRIPT=y`，bootflow 认 U 盘根目录的
+`boot.scr` / `boot.scr.uimg`（**不认空 txt**，要认就得改 bootcmd → 重编 U-Boot）。U 盘要有分区表 + FAT/ext4。
+
+```sh
+mkimage -A arm64 -O linux -T script -C none -n g68rescue -d g68-emergency.cmd boot.scr
+```
 
 ### 2026-12-30 v0.6.13：点完新建分区没反馈 + inode 不知道填多少 + 重启按钮不见了
 

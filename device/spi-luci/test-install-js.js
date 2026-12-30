@@ -1035,6 +1035,69 @@ function flush(n) {
 			env.v.rebootNote.textContent.indexOf('也可以重启') >= 0);
 	}
 
+
+	console.log('== 36) v0.6.14：最后分区 ext4 只有 4 MiB（分区 2048 MiB）→ 黄条 + 一键扩文件系统');
+	{
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const SPACE_FS = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_fs_mb: 4, fs_short: true,
+			last_max_mb: 243110, last_in_use: '', growable: true, parts: [] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE_FS;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const txt = collect(env.v.spaceBox);
+		ck('黄条写「文件系统只有 4 MiB，但分区有 2048 MiB」',
+			txt.indexOf('文件系统只有 4 MiB') >= 0 && txt.indexOf('但分区有 2048 MiB') >= 0);
+		ck('解释 rootfs_data / overlay 会只有几 MB', txt.indexOf('rootfs_data') >= 0 && txt.indexOf('df /overlay') >= 0);
+		ck('黄条用 alert-message warning 样式', !!findClass(env.v.spaceBox, 'alert-message warning'));
+		ck('有「把 ext4 扩到分区大小（4 → 2048 MiB）」按钮', !!findButton(env.v.spaceBox, '把 ext4 扩到分区大小'));
+		const btn = findButton(env.v.spaceBox, '把 ext4 扩到分区大小');
+		await btn.attrs.click();
+		const modal = collect(env.modal.modal.content);
+		ck('确认弹窗写 e2fsck -f -p → resize2fs', modal.indexOf('e2fsck -f -p /dev/nvme0n1p3') >= 0 &&
+			modal.indexOf('resize2fs /dev/nvme0n1p3') >= 0);
+		ck('弹窗写明「不动分区表」「数据保留」', modal.indexOf('不动分区表') >= 0 && modal.indexOf('数据保留') >= 0);
+		const ok = findButton(env.modal.modal.content, '确认扩容文件系统');
+		await ok.attrs.click();
+		await flush(6);
+		ck('确认后发了 `resizefs nvme0n1 --bg`',
+			env.calls.some(function(c) { return /resizefs nvme0n1 --bg$/.test(c); }));
+		ck('排队期间底部重启按钮被禁用（growPending）',
+			env.v.growPending === true && env.v.rebootBtn && env.v.rebootBtn.disabled === true);
+	}
+	{
+		// 反过来：文件系统已经等于分区大小 → 不该出现这个黄条/按钮
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const SPACE_OK = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_fs_mb: 2048, fs_short: false,
+			last_max_mb: 243110, last_in_use: '', growable: true, parts: [] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE_OK;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		ck('fs_short=false → 没有「把 ext4 扩到分区大小」按钮',
+			!findButton(env.v.spaceBox, '把 ext4 扩到分区大小'));
+	}
+
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');
 	process.exit(fail === 0 ? 0 : 1);
 })();

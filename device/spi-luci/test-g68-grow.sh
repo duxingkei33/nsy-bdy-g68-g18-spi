@@ -450,5 +450,18 @@ ck "status 的 log_tail 能看到心跳（页面每 3 秒就靠它刷新）" \
    "sh \"$T/g68-install\" status | python3 -c 'import json,sys;d=json.load(sys.stdin);assert \"⏳\" in d[\"log_tail\"] and \"OK: 已新建并格式化\" in d[\"log_tail\"], d[\"log_tail\"][-200:]'"
 unset FAKE_MKE2FS_SLEEP
 
+echo "== 22) v0.6.13：--inode 不是 2 的幂 → 动盘之前就拒绝（不留没格式化的裸分区）"
+mkdisk nvme0n18 "$TOTAL" "$P3"
+export FAKE_DISK=nvme0n18 FAKE_TABLE=dos
+unset FAKE_DUMP_PARTS
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_DISK=nvme0n18 sh "$T/g68-install" partadd nvme0n18 1024 --inode 300 >/dev/null 2>&1
+ck "退出码 2"                       "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+ck "日志写「不合法」+「2 的幂」"    "grep -q '不合法' \"$T/tmp/g68-install.log\" && grep -q '2 的幂' \"$T/tmp/g68-install.log\""
+ck "日志给了可选值 128/256/512/1024/2048/4096" \
+   "grep -q '128/256/512/1024/2048/4096' \"$T/tmp/g68-install.log\""
+ck "拒绝时没调 sfdisk --append"     "! grep -q -- '--append' \"$SHIMLOG\""
+ck "也没调 mke2fs"                  "! grep -q 'mke2fs' \"$SHIMLOG\""
+
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]

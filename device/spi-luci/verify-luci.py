@@ -578,6 +578,8 @@ def check_v067(entries):
         ("lazy_itable_init=1", "partadd 的 mke2fs 没加 -E lazy_itable_init=1（50GiB 分区会把 inode 表写零，好几分钟）"),
         ("beat_run", "耗时命令（mke2fs/e2fsck/resize2fs）没有心跳日志（真机：点完看着像死机）"),
         ("tail_log 40", "status 的 log_tail 还是 25 行（心跳 + mke2fs 输出容易把关键行挤出窗口）"),
+        # v0.6.13：-I 只能是 2 的幂，非法值必须在动盘之前就拒绝
+        ("只接受 128/256/512/1024/2048/4096", "partadd 没校验 --inode 是否 2 的幂（非法值会先建好分区再格式化失败，留下裸分区）"),
     ):
         if anchor not in sh:
             problems.append(f"g68-install 缺锚点 {anchor!r}：{why}")
@@ -603,6 +605,15 @@ def check_v067(entries):
         ("最大可建", "新建分区区没写「最大可建多少 MiB」（真机反馈：填多少没概念）"),
         ("正在新建分区并格式化", "新建分区进行中没有横幅提示（真机：点完就愣住，不知死机还是跑完）"),
         ("partPending", "新建/删除分区没有「进行中」标记（进行中会误显示重启按钮）"),
+        # v0.6.13：inode 预设+提示、醒目黄条、进度条动画+心跳秒数、重启按钮挪到页面底部
+        ("INODE_PRESETS", "inode_size(-I) 没有下拉预设（真机反馈：只给一个数字框不知道该填多少）"),
+        ("inodeNote", "选了 inode_size 没有对应说明（Docker 推荐 4096 / 普通数据盘 256 / inode 数估算）"),
+        ("alert-message warning", "新建分区那一栏的提示不够醒目（真机反馈看不清）"),
+        ("g68stripes", "进度条没有「还在动」的斜纹动画（真机：卡在 66% 看不出是死机还是跑完）"),
+        ("g68fill", "进度条填充块没挂动画 class"),
+        ("beatInfo", "页面没把心跳行解析成「已跑 N 秒」（日志里写了却看不懂）"),
+        ("syncRebootUi", "重启按钮没有统一的「忙→灰掉」同步逻辑"),
+        ("第 3 步 · 收尾", "重启按钮没挪到页面底部（真机：按钮没了找不到）"),
     ):
         if anchor not in js:
             problems.append(f"install.js 缺锚点 {anchor!r}：{why}")

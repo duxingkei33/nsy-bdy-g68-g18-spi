@@ -4,13 +4,14 @@
 > 本仓库维护 **SPI 应急系统（OpenWrt + LuCI，Release 标签 `spi-luci-v*`）与 SPI 引导镜像**（独立构建、独立发布）。核心能力：**冷启时 SPL 直接从 SPI NOR 的 FIT (`0x60000`) 加载 U-Boot proper，不再经 eMMC（`Trying to boot from MMC1`）**。这让**无 eMMC 的 SPI + NVMe 机器**也能自行开机，并按 `usb → mmc0 → nvme → dhcp` 轮询引导 U 盘 / eMMC / NVMe 上的系统（含飞牛 fnOS）。**该能力已于 2026-12-21 在本板真机 TTL 验证通过**（见 [真机验证状态](#真机验证状态)）。
 
 > [!IMPORTANT]
-> **当前版本：SPI 应急系统 v0.6.12（2026-12-30）** —— v0.6.7 真机已验：写 `SPI-full-luci-…-32MiB.img`（解压后 32 MiB）到 SPI NOR `0x0` → 成功；冷启扫不到外部可引导盘 → 落到 SPI 应急系统 → 成功；LuCI 登录（`root` / 空口令）；**NVMe 整盘刷写 + 扩容真机通过**。
+> **当前版本：SPI 应急系统 v0.6.13（2026-12-30）** —— v0.6.7 真机已验：写 `SPI-full-luci-…-32MiB.img`（解压后 32 MiB）到 SPI NOR `0x0` → 成功；冷启扫不到外部可引导盘 → 落到 SPI 应急系统 → 成功；LuCI 登录（`root` / 空口令）；**NVMe 整盘刷写 + 扩容真机通过**。
 > **v0.6.9 起不再自动把最后分区扩到最大**：写镜像完只显示剩余空间，由你**指定 OVN（rootfs_data）大小**，并可在网页**手动新建/删除分区**（新建默认立即格式化 ext4，支持 `mke2fs -I`，Docker/overlay 推荐 `-I 4096`）；扩容/分区操作期间提示「请勿重启、不要断电」，系统不会自动重启。
 > **v0.6.10 修「dd 完镜像页面只有旧分区」**：真机 0.6.9 刷完 immortalwrt 镜像后 `fdisk` 看到 p1 16M/p2 1000M/**p3 2G**，页面却只有 p1 511M/p2 2999M（内核里的分区表还是写盘前那一套）→ 现在写完盘**必让内核重读分区表**，「重新扫描磁盘」也先 `reread all`；内核表仍是旧的就黄条提示并禁止动分区（详见 CHANGELOG v0.6.10）。
 > **v0.6.11 修 v0.6.10 的两个 bug**：① 页面分区**全显示 0 MiB**（`parts_lines_disk` 解析 sfdisk 2.40 右对齐输出时把 `start=`/`size=` 后面的空格当成终止符，全解析成 0）；② 烧完镜像点「重新扫描磁盘」→**「0 块磁盘」**（同一个解析 bug 让每块盘都被判「内核表不一致」，`list` 里逐盘重读、无超时 → 打爆前端 8 秒超时 → 前端 `catch` 成空数组）。现在：解析去掉空格再取数字、0 尺寸表一律判不可用并退回 sysfs；`list` **纯只读**；重读默认**不写盘**（rootfs 新增 `blockdev` 包，`blockdev --rereadpt`）；`list` 失败会照实说「读磁盘列表失败」而不是「0 块磁盘」；`diag` 直接打印内核表 vs 磁盘表（详见 CHANGELOG v0.6.11）。
 > **v0.6.12 修「点新建分区后看着像死机」**：`mke2fs` 加 `-E lazy_itable_init=1,lazy_journal_init=1`（不加会把整张 inode 表写零：50 GiB + `-I 4096` ≈ 13 GB，要好几分钟）；耗时命令每 2 秒写一行 `⏳ … 已跑 N 秒` 心跳，页面每 3 秒轮询刷新；新建分区区写明「最大可建 N MiB」并**默认填最大值**；分区操作期间显示横幅且不给重启。
+> **v0.6.13 修「点新建分区后没反馈 / 重启按钮不见了」**：进度条加斜纹动画（`@keyframes g68stripes`）并在状态行解析心跳 `⏳ 已跑 N 秒（该盘已写 X MiB）` + 步骤链；`inode_size(-I)` 改成**下拉预设（256/512/1024/2048/4096/128 + 自定义）＋右边可手打**，选到就出说明并实时算 inode 数（Docker→4096、普通数据盘→256）；那一栏换成醒目黄条（流程/默认值/风险/MBR 4 主分区限制）；**重启按钮固定到页面底部「第 3 步 · 收尾」**，忙时在但禁用、空闲即可点（不再要求上次 exit=0）；后端 `partadd` 在动盘前校验 `-I` 必须是 2 的幂。
 > 使用说明见 [`device/spi-luci/README.md`](device/spi-luci/README.md#完整使用说明上电--进后台--刷固件)。
-> 产物与 sha256 以 Releases 页为准：`spi-luci-v0.6.12`（[releases](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest)）。
+> 产物与 sha256 以 Releases 页为准：`spi-luci-v0.6.13`（[releases](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/latest)）。
 > 旧版 v0.6.7 真机 NVMe 扩容日志见[下方](#nvme-真机刷机--自动扩容日志v067-实测参考)。
 >
 > 入口 → [SPI 应急系统（OpenWrt + LuCI）](#spi-应急系统openwrt--luci)。
@@ -47,7 +48,7 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 全都找不到可引导系统，才落到它。**不动 U-Boot、不动 SPI 分区表**——就是一个 FIT
 （内核 `Image.gz` + dtb + OpenWrt 24.10.1 官方 ipk 拼的最小 rootfs），起来是完整 LuCI。
 
-**当前版本 v0.6.12（2026-12-30）**（下表 ✅ 项均为 v0.6 起真机验过；v0.6.4~v0.6.12 的修复见 CHANGELOG）
+**当前版本 v0.6.13（2026-12-30）**（下表 ✅ 项均为 v0.6 起真机验过；v0.6.4~v0.6.13 的修复见 CHANGELOG）
 
 | 场景 | 结果 |
 | --- | --- |
@@ -63,27 +64,28 @@ SPI flash `0x200000` 处的**兜底救援系统**：冷启时 U-Boot 按 `usb �
 | **dd 完镜像 → 让内核重读分区表**（`reread_pt` / `pt_sync` / `g68-install reread`，v0.6.10） | ⚠ 真机 0.6.10 反馈「分区全 0 MiB」+「重新扫描 0 块磁盘」→ **v0.6.11 修** |
 | **v0.6.11：sfdisk dump 空格解析 + `list` 只读 + 非破坏重读（`blockdev --rereadpt`）+ 失败照实报** | ✅ 104 项 CLI + 106 项 JS 回归通过，待真机复测 |
 | **v0.6.12：新建分区实时心跳 + 默认填最大可建 + `-E lazy_itable_init=1`（50 GiB 格式化不再像死机）** | ✅ 110 项 CLI + 117 项 JS 通过，待真机复测 |
+| **v0.6.13：进度条斜纹动画 + 心跳秒数 + inode 下拉（选到出说明）+ 醒目黄条 + 重启按钮固定页面底部** | ✅ 115 项 CLI + 148 项 JS 通过，待真机复测 |
 | 扩容/分区操作期间提示「请勿重启、不要断电」+ 不显示/拒绝重启（v0.6.8） | ✅ **真机已验 v0.6.7 日志**，v0.6.8+ 待真机点一次 |
 | 「写入现成镜像」的来源选 **U 盘里的本地文件**（`/mnt/media0/xxx.img.gz`） | ⚠ 后端已扫到；写盘本身待真机复测 |
 | 「安装本应急系统到磁盘」（GPT + ext4 + extlinux） | ⚠ 脚本测试通过，真机未点过 |
 
 > [!CAUTION] 刷完直接掉 MaskROM？多半是 `.gz` 没解压就写进去了
-> `SPI-full-luci-v0.6.12-g68-32MiB.img.gz` **必须先解压**（RKDevTool「强制按地址写」不会解压 `.gz`）：
+> `SPI-full-luci-v0.6.13-g68-32MiB.img.gz` **必须先解压**（RKDevTool「强制按地址写」不会解压 `.gz`）：
 > 直接把 gz 写进 SPI，`0x8000` 处就没有 `RKNS` SPL → BootROM 找不到引导 → 掉 MaskROM，
 > 看起来就像「U-Boot 没打进去 / 根本没启动」。写之前先自检：
 > ```sh
-> gzip -dc SPI-full-luci-v0.6.12-g68-32MiB.img.gz | wc -c          # 必须 33554432
-> gzip -dc SPI-full-luci-v0.6.12-g68-32MiB.img.gz | xxd -s 0x8000 -l 4   # 必须 524b4e53 = "RKNS"
+> gzip -dc SPI-full-luci-v0.6.13-g68-32MiB.img.gz | wc -c          # 必须 33554432
+> gzip -dc SPI-full-luci-v0.6.13-g68-32MiB.img.gz | xxd -s 0x8000 -l 4   # 必须 524b4e53 = "RKNS"
 > ```
-> Release 里也放了**未压缩**的 `SPI-full-luci-v0.6.12-g68-32MiB.img`（同样 32 MiB，直接写 `0x0`）。
+> Release 里也放了**未压缩**的 `SPI-full-luci-v0.6.13-g68-32MiB.img`（同样 32 MiB，直接写 `0x0`）。
 
-**产物**（Release [`spi-luci-v0.6.12`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6.12)）
+**产物**（Release [`spi-luci-v0.6.13`](https://github.com/duxingkei33/nsy-bdy-g68-g18-spi/releases/tag/spi-luci-v0.6.13)）
 
 | 文件 | 用途 |
 | --- | --- |
-| `sys-luci-v0.6.12-g68.itb` | 只换应急系统：`usb reset ; fatload usb 0:1 0x00c00800 sys-luci-v0.6.12-g68.itb ; bootm 0x00c00800` |
-| `SPI-full-luci-v0.6.12-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），**先解压**再写 SPINOR `0x0` |
-| `SPI-full-luci-v0.6.12-g68-32MiB.img` | 同上，未压缩（RKDevTool 强制按地址写 `0x0` 直接用这个） |
+| `sys-luci-v0.6.13-g68.itb` | 只换应急系统：`usb reset ; fatload usb 0:1 0x00c00800 sys-luci-v0.6.13-g68.itb ; bootm 0x00c00800` |
+| `SPI-full-luci-v0.6.13-g68-32MiB.img.gz` | 整片 32 MiB（U-Boot + 应急系统），**先解压**再写 SPINOR `0x0` |
+| `SPI-full-luci-v0.6.13-g68-32MiB.img` | 同上，未压缩（RKDevTool 强制按地址写 `0x0` 直接用这个） |
 
 **起来之后（上电 → 进后台 → 刷固件，完整版见 [`device/spi-luci/README.md`](device/spi-luci/README.md)）**
 

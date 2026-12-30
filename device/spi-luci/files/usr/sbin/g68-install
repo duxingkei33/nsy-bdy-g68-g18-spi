@@ -813,6 +813,13 @@ run_partadd() {
 	[ -b "/dev/$_gd" ] || { echo "没有 /dev/$_gd" >> "$LOG"; echo 2 > "$STAT"; exit 2; }
 	case "$_szmb" in ''|*[!0-9]*) log "FAIL: 必须指定新分区大小（MiB）"; echo 2 > "$STAT"; exit 2 ;; esac
 	case "$_inode" in ''|*[!0-9]*) log "FAIL: --inode 必须是数字（推荐 4096）"; echo 2 > "$STAT"; exit 2 ;; esac
+	# v0.6.13：-I 只能是 128~4096 的 2 的幂 —— 在动盘之前就拦住（mke2fs 会拒绝别的值，
+	#   不然 sfdisk 已经建好分区、mke2fs 才报错，留下一个没格式化的裸分区）
+	case "$_inode" in
+		128|256|512|1024|2048|4096) ;;
+		*) log "FAIL: --inode $_inode 不合法 —— mke2fs 只接受 128/256/512/1024/2048/4096（2 的幂）；Docker/overlay 用 4096，普通数据盘 256"
+		   echo 2 > "$STAT"; exit 2 ;;
+	esac
 	[ "$_szmb" -ge 8 ] || { log "FAIL: 分区太小（$_szmb MiB，至少 8 MiB）"; echo 2 > "$STAT"; exit 2; }
 	case "$_label" in ''|*[!A-Za-z0-9_.-]*) log "FAIL: 卷标只能字母数字 _ . -"; echo 2 > "$STAT"; exit 2 ;; esac
 

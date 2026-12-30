@@ -47,6 +47,52 @@ function execT(args, ms) {
 	return Promise.race([ fs.exec(EXEC, args), timer ]);
 }
 
+// v0.6.13：inode_size（-I）预设 + 每个值到底什么意思（真机反馈：只给一个数字框，
+//   不知道该填多少；用户要求「可选 + 可编辑 + 选到就出提示」）。
+//   mke2fs 只接受 128~4096 的 2 的幂；后端同时按 -i = -I×64 放大 inode 间隔，
+//   所以 inode 表恒为分区大小的 1/64（≈1.6%）—— -I 的代价不是空间，而是 inode 个数。
+var INODE_PRESETS = [
+	{ v: 256, t: '256 · 默认（普通数据盘 / 共享文件推荐）' },
+	{ v: 512, t: '512 · 扩展属性较多（ACL / SELinux）' },
+	{ v: 1024, t: '1024 · 扩展属性更多（少见）' },
+	{ v: 2048, t: '2048 · 过渡值（很少用）' },
+	{ v: 4096, t: '4096 · Docker / overlay2 推荐' },
+	{ v: 128, t: '128 · ⚠ 不推荐（老式小 inode）' }
+];
+var INODE_HINT = {
+	128: '⚠ 不推荐：老 ext2/ext3 尺寸的 inode，时间戳只能到秒，扩展属性空间最小。',
+	256: '普通数据盘推荐（也是 mke2fs 的默认值）：inode 最多，能放很多小文件。',
+	512: '需要较多扩展属性（ACL / SELinux 标签）时用。',
+	1024: '扩展属性空间更大，xattr 很多的场景用（少见）。',
+	2048: '过渡值，实际很少用。',
+	4096: 'Docker / overlay2 推荐：每个 inode 4 KiB，trusted.overlay.* 等 xattr 空间最大；' +
+		'代价是 inode 个数只有 -I 256 的 1/16（Docker 数据根本身够用）。'
+};
+function fmtNum(n) {
+	return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+function inodeNote(sizeMb, inode) {
+	var n = parseInt(inode, 10), s = parseInt(sizeMb, 10);
+	var txt = INODE_HINT[n] || '非预设值：mke2fs 只接受 128~4096 的 2 的幂（128/256/512/1024/2048/4096）。';
+	if (s > 0 && n >= 128 && n <= 4096) {
+		var cnt = Math.floor(s * 1048576 / (n * 64));
+		txt += '　按 ' + s + ' MiB 算：约 ' + fmtNum(cnt) + ' 个 inode，inode 表约 ' +
+			fmtNum(Math.round(s / 64)) + ' MiB（分区的 1.6%，与 -I 无关）。';
+	}
+	return txt;
+}
+
+// 日志里的心跳行（device/spi-common/installer.sh beat_run）：
+//   ⏳ mke2fs 格式化 /dev/nvme0n1p4：已跑 12 秒（该盘已写 12288 MiB）—— 仍在进行，别断电
+// 取最后一条 → 页面就能显示「已跑 N 秒」，让人看出后台还活着（真机反馈：卡在 66% 一动不动）。
+function beatInfo(log) {
+	var re = /⏳[^：\n]*：已跑 (\d+) 秒（该盘已写 (\d+) MiB）/g;
+	var m, last = null;
+	while ((m = re.exec(log || '')) !== null)
+		last = { sec: parseInt(m[1], 10), mib: parseInt(m[2], 10) };
+	return last;
+}
+
 // meta: { disks: [], status: {}, images: [], imgNote: '', imgScanning: false }
 return view.extend({
 	disks: [],
@@ -246,8 +292,26 @@ return view.extend({
 				+ '还在写的话串口里 ps | grep dd / g68-install status 能看出来。'
 			]),
 			this.statusBox,
-			this.diagBox
+			this.diagBox,
+
+			// v0.6.13：重启按钮挪到页面最底部，而且**一直在**（真机反馈：分区跑完、
+			//   或者上一次操作没成功，上面那个按钮就消失了，找不着）。忙的时候按钮在但
+			//   灰掉并写明原因，跑完自动变回可点 —— 位置固定，不用到处找。
+			E('h3', {}, '第 3 步 · 收尾'),
+			E('div', { 'class': 'cbi-map-descr' },
+				'写镜像 / 扩容 / 新建分区**都不会自动重启**。看到上面「上次执行：完成」后，再点下面的按钮重启。'),
+			E('p', {}, [ this.rebootBtn = E('button', {
+				'class': 'cbi-button cbi-button-action important',
+				'click': ui.createHandlerFn(this, 'handleReboot')
+			}) ]),
+			this.rebootNote = E('div', { 'style': 'opacity:.85; font-size:.92em' }, '')
 		]);
+
+		// v0.6.13：进度条「还在动」的斜纹动画（真机反馈：卡在 66% 一动不动，看不出是死机还是跑完）
+		out.appendChild(E('style', {}, '@keyframes g68stripes { from { background-position: 0 0 } to { background-position: 32px 0 } }' +
+			'.g68fill { background-image: linear-gradient(45deg, rgba(255,255,255,.3) 25%, rgba(255,255,255,0) 25%,' +
+			' rgba(255,255,255,0) 50%, rgba(255,255,255,.3) 50%, rgba(255,255,255,.3) 75%, rgba(255,255,255,0) 75%);' +
+			' background-size: 32px 32px; animation: g68stripes .9s linear infinite; }'));
 
 		this.renderDisks();
 		this.detectAllSpaces();          // v0.6.7：开页面就报「哪块盘还有未分配空间」
@@ -567,13 +631,45 @@ return view.extend({
 				'type': 'number', 'class': 'cbi-input-text', 'style': 'width:7em',
 				'min': 8, 'max': d.free_mb, 'placeholder': '最大 ' + d.free_mb + ' MiB',
 				'value': defSz,
-				'input': function(ev) { self.partVal = ev && ev.target ? ev.target.value : self.partVal; }
+				'input': function(ev) {
+					self.partVal = ev && ev.target ? ev.target.value : self.partVal;
+					// 大小改了 → inode 数估算跟着变（inodeHint 在这之后才定义，事件触发时已存在）
+					if (inodeHint) inodeHint.textContent = inodeNote(self.partVal || d.free_mb, self.inodeVal);
+				}
 			});
+			// v0.6.13：inode_size（-I）= 下拉预设 + 右边数字可改，选了就出说明（含 inode 数估算）
+			var inodeHint = E('div', {
+				'style': 'font-size:.92em; opacity:.9; margin:.1em 0 .4em 0; line-height:1.45'
+			}, '');
+			var curInode = String(this.inodeVal || '4096');
 			var inodeIn = E('input', {
 				'type': 'number', 'class': 'cbi-input-text', 'style': 'width:5em',
-				'min': 128, 'max': 4096, 'value': String(this.inodeVal || '4096'),
-				'input': function(ev) { self.inodeVal = ev && ev.target ? ev.target.value : self.inodeVal; }
+				'min': 128, 'max': 4096, 'step': 1, 'value': curInode,
+				'input': function(ev) {
+					self.inodeVal = ev && ev.target ? ev.target.value : self.inodeVal;
+					// 手改数字 → 下拉框跟着跳到对应预设（不在预设里就选「自定义」）
+					inodeSel.value = INODE_HINT[parseInt(self.inodeVal, 10)] ? String(parseInt(self.inodeVal, 10)) : '';
+					inodeHint.textContent = inodeNote(self.partVal || d.free_mb, self.inodeVal);
+				}
 			});
+			var inodeSel = E('select', {
+				'class': 'cbi-input-select',
+				'change': function(ev) {
+					var v = (ev && ev.target ? ev.target.value : inodeSel.value) || '';
+					if (v) {                       // 选了预设 → 直接写进右边那个数字框
+						self.inodeVal = String(v);
+						inodeIn.value = String(v);
+					}
+					inodeHint.textContent = inodeNote(self.partVal || d.free_mb, self.inodeVal);
+				}
+			});
+			INODE_PRESETS.forEach(function(p) {
+				inodeSel.appendChild(E('option', { 'value': String(p.v) }, p.t));
+			});
+			inodeSel.appendChild(E('option', { 'value': '' }, '自定义…（右边填 128~4096）'));
+			inodeSel.value = (curInode === '128' || curInode === '256' || curInode === '512' ||
+				curInode === '1024' || curInode === '2048' || curInode === '4096') ? curInode : '';
+			inodeHint.textContent = inodeNote(defSz, curInode);
 			var labelIn = E('input', {
 				'type': 'text', 'class': 'cbi-input-text', 'style': 'width:8em',
 				'value': String(this.labelVal || 'g68data'),
@@ -585,18 +681,23 @@ return view.extend({
 			]));
 			box.appendChild(E('p', {}, [
 				'大小（MiB）：', szIn,
-				'  inode_size（-I）：', inodeIn,
+				'  inode_size（-I）：', inodeSel, ' ', inodeIn,
 				'  卷标：', labelIn, ' ',
 				E('button', {
 					'class': 'cbi-button cbi-button-action important',
 					'click': ui.createHandlerFn(this, function() { return self.handlePartAdd(); })
 				}, '新建分区并格式化 ext4')
 			]));
-			box.appendChild(E('div', { 'style': 'opacity:.8; font-size:.9em' },
-				'新建 → sfdisk --append（1 MiB 对齐）→ 回读校验 → mke2fs -t ext4 -I <inode> -L <label> -F ' +
-				'-E lazy_itable_init=1（立即格式化，新分区数据不可恢复）。' +
-				'Docker/overlay 推荐 -I 4096（默认 4096）；MBR 分区表最多 4 个主分区，GPT 无此限制。' +
-				'格式化大分区要几十秒到几分钟，页面每 3 秒刷新日志（会看到「⏳ … 已跑 N 秒」心跳），别断电。'));
+			box.appendChild(inodeHint);
+			// v0.6.13：这一栏要醒目（真机反馈：灰字说明看不清，点完不知道在干什么）——
+			//   直接用 LuCI 的黄色 alert 样式，把流程/默认值/风险写全。
+			box.appendChild(E('div', { 'class': 'alert-message warning', 'style': 'font-size:.93em' }, [
+				E('strong', {}, '新建 → sfdisk --append（1 MiB 对齐）→ 回读校验 → mke2fs -t ext4 -I -L -F（立即格式化，新分区数据不可恢复）。'),
+				E('br'), 'Docker/overlay 推荐 -I 4096（默认 4096）；普通数据盘用 256（mke2fs 默认，inode 最多）；' +
+					'MBR 分区表最多 4 个主分区，GPT 无此限制。',
+				E('br'), '格式化时 mke2fs 带 -E lazy_itable_init=1（只写元数据 + journal，几秒~几十秒），' +
+					'页面每 3 秒刷新日志（会看到「⏳ mke2fs：已跑 N 秒」心跳）+ 进度条斜纹在动 —— 那就说明后台还活着，别断电。'
+			]));
 		} else {
 			box.appendChild(E('p', { 'style': 'opacity:.85' }, '没有足够的未分配空间（< 8 MiB），无法新建分区。'));
 		}
@@ -752,9 +853,14 @@ return view.extend({
 		// v0.6.12：新建/删除分区（mke2fs 格式化大分区要几十秒~几分钟）同样要挂「进行中，请勿断电」的横幅
 		var partBusy = this.partPending || (st.running && (op === 'partadd' || op === 'partdel'));
 		var pct = Math.max(0, Math.min(100, parseInt(st.percent || '0', 10) || 0));
+		// v0.6.13：心跳行 → 「已跑 N 秒 / 已写 M MiB」（后台还活着的最直接证据）
+		var beat = beatInfo(st.log_tail);
 		var line = st.running ? ('正在执行: ' + (st.progress || '…') + '（' + pct + '%）')
 			: (st.exit && st.exit !== '0' && st.exit !== '-' ? ('上次失败，退出码 ' + st.exit)
 				: (st.exit === '0' ? '上次执行：完成' : '空闲'));
+		if (st.running && beat)
+			line += ' —— ⏳ 已跑 ' + beat.sec + ' 秒（该盘已写 ' + fmtNum(beat.mib) + ' MiB ≈ ' +
+				(beat.mib / 1024).toFixed(1) + ' GiB），还在跑，别断电';
 		if (growBusy)
 			line += ' —— 正在扩容，请勿重启、不要断电（盘越大越久，可能几分钟）';
 		else if (partBusy)
@@ -765,11 +871,23 @@ return view.extend({
 			'style': 'height:14px; background:#ddd; border-radius:7px; overflow:hidden; margin:.4em 0'
 		}, [
 			E('div', {
+				// v0.6.13：跑着的时候给填充条加斜纹动画 —— 一步一步走完之前，条子也在动，
+				//   一眼就看出「还在干活」而不是死机（真机反馈：卡在 66% 一动不动）。
+				'class': st.running ? 'g68fill' : '',
 				'style': 'height:100%; width:' + pct + '%; background:' +
 					(st.running ? '#2f7ed8' : (st.exit === '0' ? '#3fa34d' : (st.exit && st.exit !== '-' ? '#c0392b' : '#999'))) +
 					'; transition:width .3s'
 			})
 		]));
+		// 步骤进度（1/3 → 2/3 → 3/3）：直接把「现在在第几步」摊开写
+		if (st.running) {
+			box.appendChild(E('div', { 'style': 'font-size:.92em; opacity:.9; margin:-.2em 0 .4em 0' },
+				(beat ? '进度条斜纹在动 = 后台还活着；' : '') +
+				'心跳行每 2 秒写一条到下面日志，页面每 3 秒取一次：' +
+				(op === 'partadd' ? ' 1/3 sfdisk 建分区 → 2/3 mke2fs 格式化 → 3/3 收尾'
+					: (op === 'grow' ? ' 1/3 sfdisk 改表 → 2/3 e2fsck 检查 → 3/3 resize2fs 扩容'
+						: (op === 'partdel' ? ' 1/2 sfdisk 删分区 → 2/2 收尾' : ' 写入 → 校验 → 收尾')))));
+		}
 
 		// v0.6.8：扩容进行中的大号提示（别再让人以为卡住去点重启）
 		if (growBusy) {
@@ -792,7 +910,7 @@ return view.extend({
 			}, [
 				E('strong', {}, op === 'partdel' ? '⏳ 正在删除分区 —— 请不要断电。'
 					: '⏳ 正在新建分区并格式化（sfdisk --append → mke2fs ext4）——请不要断电。'),
-				E('br'), '大分区（几十 GiB）格式化要几十秒~几分钟；下面的日志**每 3 秒自动刷新**，' +
+				E('br'), '大分区（几十 GiB）格式化要几十秒~几分钟；上面的进度条斜纹在动、下面的日志**每 3 秒自动刷新**，' +
 					'会看到「⏳ mke2fs：已跑 N 秒」这样的心跳行。跑完这里会变成「上次执行：完成」并弹出一条提示，' +
 					'不需要你刷新页面。'
 			]));
@@ -802,18 +920,36 @@ return view.extend({
 			'style': 'max-height:22em; overflow:auto; padding:.6em; background:#111; color:#ddd; font-size:12px'
 		}, st.log_tail || '(暂无日志)'));
 
-		// 重启按钮的显示条件（v0.6.8 收紧）：
-		//   · 后台必须确实空闲（running=false）且上次成功（exit=0）
-		//   · **不能**有排队中/进行中的扩容（growPending / st.op=grow 且还在跑）
-		//   · 自动扩容成功后才显示，按钮文字写明「扩容已完成」
+		// v0.6.13：状态框里**不再**放重启按钮 —— 统一挪到页面最底部的「第 3 步 · 收尾」，
+		//   一直在、位置固定；这里只同步它的可点状态（忙→灰掉 + 写明原因）。
+		this.syncRebootUi(st);
+	},
+
+	// 页面底部那个「重启进入新系统」按钮的状态（v0.6.13）。
+	//   忙（后台在跑 / 扩容、新建分区排队）→ 灰掉、写原因；空闲 → 可点。
+	//   不再要求「上次 exit=0」才出现（真机反馈：上次没成功过按钮就永远不见了）。
+	syncRebootUi: function(st) {
+		if (!this.rebootBtn) return;
+		st = st || this.status || {};
+		var op = st.op || this.lastOp || '';
+		var busy = !!st.running || this.growPending || this.partPending;
 		var growOk = this.growDone || (op === 'grow' && !st.running && st.exit === '0');
-		if (!st.running && !this.growPending && st.exit === '0') {
-			box.appendChild(E('p', {}, [
-				E('button', {
-					'class': 'cbi-button cbi-button-action important',
-					'click': ui.createHandlerFn(this, 'handleReboot')
-				}, growOk ? '重启进入新系统（扩容已完成）' : '重启进入新系统')
-			]));
+		if (busy) {
+			this.rebootBtn.textContent = '重启进入新系统（暂时不可用：后台任务还在跑）';
+			this.rebootBtn.disabled = true;
+			this.rebootBtn.setAttribute && this.rebootBtn.setAttribute('disabled', 'disabled');
+			if (this.rebootBtn.attrs) this.rebootBtn.attrs.disabled = true;
+			if (this.rebootNote)
+				this.rebootNote.textContent = '⏳ 后台任务还在跑 —— 跑完会自动变回可点（现在即使点也会被拒绝，脚本不会强行重启）。';
+		} else {
+			this.rebootBtn.textContent = growOk ? '重启进入新系统（扩容已完成）' : '重启进入新系统';
+			this.rebootBtn.disabled = false;
+			this.rebootBtn.removeAttribute && this.rebootBtn.removeAttribute('disabled');
+			if (this.rebootBtn.attrs) delete this.rebootBtn.attrs.disabled;
+			if (this.rebootNote)
+				this.rebootNote.textContent = (st.exit === '0' ? '上次执行：完成 —— 可以重启了。'
+					: (st.exit && st.exit !== '-' ? '上次执行失败（退出码 ' + st.exit + '）—— 也可以重启再看一眼分区表。'
+						: '空闲 —— 随时可以重启（重启后 SPI 里的应急系统仍在）。'));
 		}
 	},
 
@@ -1056,9 +1192,9 @@ return view.extend({
 		var st = this.status || {};
 		// v0.6.8：后台还在跑（尤其是扩容 e2fsck/resize2fs）时，重启按钮不该出现；
 		//   万一被点到也直接拒绝，绝不「强行重启」。
-		if (st.running || this.growPending || this.partPending || st.op === 'grow' && st.exit !== '0') {
+		if (st.running || this.growPending || this.partPending) {
 			ui.addNotification(null, E('p', {},
-				'后台任务还在跑（扩容 / 新建分区中），现在不能重启 —— 等它完成，页面会自动出现可点的重启按钮'), 'warning');
+				'后台任务还在跑（扩容 / 新建分区中），现在不能重启 —— 等它完成，页面底部那个重启按钮会自动变回可点'), 'warning');
 			return Promise.resolve();
 		}
 		return ui.showModal('重启', [

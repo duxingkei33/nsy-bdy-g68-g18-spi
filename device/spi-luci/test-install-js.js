@@ -63,6 +63,30 @@ function findButton(n, text) {
 }
 const L = { bind: function(fn, self) { return fn.bind(self); } };
 
+// 按 tag 找第一个节点（v0.6.13：inode 预设下拉框 / 进度条填充块 用得上）
+function findTag(n, tag) {
+	if (n == null || typeof n === 'string') return null;
+	if (Array.isArray(n)) {
+		for (const c of n) { const r = findTag(c, tag); if (r) return r; }
+		return null;
+	}
+	if (n.tag === tag) return n;
+	for (const c of (n.children || [])) { const r = findTag(c, tag); if (r) return r; }
+	return null;
+}
+// 按 class 找第一个节点（alert-message warning / g68fill …）
+function findClass(n, cls) {
+	if (n == null || typeof n === 'string') return null;
+	if (Array.isArray(n)) {
+		for (const c of n) { const r = findClass(c, cls); if (r) return r; }
+		return null;
+	}
+	const c0 = (n.attrs && n.attrs['class']) || '';
+	if (c0.indexOf(cls) >= 0) return n;
+	for (const c of (n.children || [])) { const r = findClass(c, cls); if (r) return r; }
+	return null;
+}
+
 function makeEnv(behaviour, srcOverride) {
 	const calls = [];
 	const notes = [];          // addNotification 的内容（v0.6.7 起用来断言提示语）
@@ -677,6 +701,10 @@ function flush(n) {
 		ck('写明「正在扩容」+「请勿重启」', txt.indexOf('正在扩容') >= 0 && txt.indexOf('请勿重启') >= 0);
 		ck('提示里写明完成后才出现重启按钮', txt.indexOf('扩容已完成') >= 0);
 		ck('扩容期间没有「重启进入新系统」按钮', !findButton(env.v.statusBox, '重启进入新系统'));
+		// v0.6.13：按钮统一挪到页面底部，忙的时候在但灰掉 + 写明原因
+		ck('底部重启按钮在，但被禁用（暂时不可用：后台任务还在跑）',
+			env.v.rebootBtn && env.v.rebootBtn.disabled === true &&
+			env.v.rebootBtn.textContent.indexOf('暂时不可用') >= 0);
 		const before = env.modal.count;
 		await env.v.handleReboot();
 		ck('扩容期间直接调 handleReboot 也被拒（不弹重启确认窗）',
@@ -698,7 +726,10 @@ function flush(n) {
 			progress: '3/3 done', op: 'grow', log_tail: 'OK' };
 		env.v.renderStatus();
 		const txt = collect(env.v.statusBox);
-		ck('出现「重启进入新系统（扩容已完成）」按钮', !!findButton(env.v.statusBox, '重启进入新系统（扩容已完成）'));
+		ck('按钮文字变成「重启进入新系统（扩容已完成）」',
+			env.v.rebootBtn && env.v.rebootBtn.textContent === '重启进入新系统（扩容已完成）');
+		ck('底部重启按钮此时可点（没被禁用）', env.v.rebootBtn && !env.v.rebootBtn.disabled);
+		ck('状态框里不再有第二个重启按钮（避免两处重复）', !findButton(env.v.statusBox, '重启进入新系统'));
 		ck('不再显示「请勿重启」黄条', txt.indexOf('请勿重启') < 0);
 	}
 
@@ -867,6 +898,141 @@ function flush(n) {
 		const nb = env.notes.length;
 		await env.v.handleReboot();
 		ck('进行中点重启会被拒绝', env.notes.length > nb && env.notes[env.notes.length - 1].indexOf('不能重启') >= 0);
+	}
+
+	console.log('== 32) v0.6.13：inode_size(-I) 可选（下拉）+ 可编辑 + 选了出提示（真机：不知道该填多少）');
+	{
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const SPACE = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_max_mb: 243110, last_in_use: '', growable: true, parts: [] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const sel = findTag(env.v.spaceBox, 'select');
+		ck('inode 有下拉预设（select）', !!sel);
+		const vals = (sel ? sel.children : []).map(function(o) { return o.attrs.value; });
+		ck('预设含 256/512/1024/2048/4096/128 + 自定义',
+			['256', '512', '1024', '2048', '4096', '128', ''].every(function(v) { return vals.indexOf(v) >= 0; }));
+		ck('默认选中 4096（Docker 推荐）', sel && sel.value === '4096');
+		ck('默认提示写明 Docker/overlay2 推荐 + inode 数估算',
+			collect(env.v.spaceBox).indexOf('Docker / overlay2 推荐') >= 0 &&
+			/约 [\d,]+ 个 inode/.test(collect(env.v.spaceBox)));
+		// 选 256 → 值跟着变、提示换成「普通数据盘推荐」
+		sel.attrs.change({ target: { value: '256' } });
+		ck('选 256 → inodeVal 变 256', env.v.inodeVal === '256');
+		ck('提示改成「普通数据盘推荐」', collect(env.v.spaceBox).indexOf('普通数据盘推荐') >= 0);
+		// 选 128 → 提示「不推荐」
+		sel.attrs.change({ target: { value: '128' } });
+		ck('选 128 → 提示「不推荐」', collect(env.v.spaceBox).indexOf('不推荐') >= 0);
+		// 手打数字（可编辑）：128 之外随便写 300 → 提示「非预设值」
+		const numIn = (env.v.spaceBox.children || []);
+		const box = findClass(env.v.spaceBox, 'alert-message');
+		ck('这一栏是醒目黄条（alert-message warning）', !!box);
+		env.v.inodeVal = '300';
+		env.v.renderSpace();
+		ck('非 2 的幂（300）提示「只接受 128~4096 的 2 的幂」',
+			collect(env.v.spaceBox).indexOf('2 的幂') >= 0);
+		// 手改合法值 → 提交时照实传下去
+		env.v.inodeVal = '1024';
+		env.v.renderSpace();
+		const btn = findButton(env.v.spaceBox, '新建分区并格式化 ext4');
+		await btn.attrs.click();
+		const okBtn = findButton(env.modal.modal.content, '确认新建并格式化');
+		await okBtn.attrs.click();
+		await flush(6);
+		ck('手打的 1024 真的传给了 partadd', env.calls.some(function(c) { return /--inode 1024\b/.test(c); }));
+	}
+
+	console.log('== 33) v0.6.13：新建分区那一栏的醒目提示文案（流程/默认值/风险/MBR 限制）');
+	{
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const SPACE = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_max_mb: 243110, last_in_use: '', growable: true, parts: [] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const box = findClass(env.v.spaceBox, 'alert-message warning');
+		const t = collect(box);
+		ck('黄条写「新建 → sfdisk --append（1 MiB 对齐）→ 回读校验 → mke2fs -t ext4 -I -L -F」',
+			t.indexOf('新建 → sfdisk --append（1 MiB 对齐）→ 回读校验 → mke2fs -t ext4 -I -L -F') >= 0);
+		ck('写明「立即格式化，新分区数据不可恢复」', t.indexOf('立即格式化，新分区数据不可恢复') >= 0);
+		ck('写明 Docker 推荐 4096 / 普通数据盘 256', t.indexOf('Docker/overlay 推荐 -I 4096') >= 0 && t.indexOf('普通数据盘用 256') >= 0);
+		ck('写明 MBR 最多 4 个主分区、GPT 无此限制', t.indexOf('MBR 分区表最多 4 个主分区，GPT 无此限制') >= 0);
+		ck('写明 lazy_itable_init=1 + 进度条斜纹在动', t.indexOf('lazy_itable_init=1') >= 0 && t.indexOf('进度条斜纹在动') >= 0);
+	}
+
+	console.log('== 34) v0.6.13：进度条 + 心跳秒数（真机：卡在 66% 看不出是死机还是跑完）');
+	{
+		const BUSY = { running: true, step: '2/3', percent: 66,
+			progress: '2/3 mke2fs -t ext4 -I 4096 -L docker（格式化 50000 MiB，日志每 2 秒刷新）',
+			exit: '-', op: 'partadd',
+			log_tail: '12:00:01 开始格式化 /dev/nvme0n1p4\n' +
+				'12:00:03 ⏳ mke2fs 格式化 /dev/nvme0n1p4：已跑 2 秒（该盘已写 8 MiB）—— 仍在进行，别断电\n' +
+				'12:00:17 ⏳ mke2fs 格式化 /dev/nvme0n1p4：已跑 16 秒（该盘已写 12288 MiB）—— 仍在进行，别断电' };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return [];
+			if (args[0] === 'status') return BUSY;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			return {};
+		});
+		const data = await env.v.load();
+		const page = env.v.render(data);
+		env.v.renderStatus();
+		const st = collect(env.v.statusBox);
+		ck('状态行写「已跑 16 秒」（取最后一条心跳）', st.indexOf('已跑 16 秒') >= 0);
+		ck('状态行写「该盘已写 12,288 MiB」', st.indexOf('该盘已写 12,288 MiB') >= 0);
+		ck('填充条带 g68fill（斜纹动画）', !!findClass(env.v.statusBox, 'g68fill'));
+		ck('页面注入 @keyframes g68stripes', collect(page).indexOf('g68stripes') >= 0);
+		ck('写明步骤链「1/3 sfdisk 建分区 → 2/3 mke2fs 格式化 → 3/3 收尾」',
+			st.indexOf('1/3 sfdisk 建分区 → 2/3 mke2fs 格式化 → 3/3 收尾') >= 0);
+		ck('写明「进度条斜纹在动 = 后台还活着」', st.indexOf('进度条斜纹在动 = 后台还活着') >= 0);
+	}
+
+	console.log('== 35) v0.6.13：重启按钮一直在页面底部（不再要求上次 exit=0）');
+	{
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return DISKS;
+			if (args[0] === 'status') return { running: false, exit: '-', percent: 0, progress: '', op: '-', log_tail: '' };
+			if (args[0] === 'images') return CACHE_EMPTY;
+			return {};
+		});
+		const data = await env.v.load();
+		const page = env.v.render(data);
+		ck('空闲（exit=-）也有「重启进入新系统」按钮', !!env.v.rebootBtn &&
+			env.v.rebootBtn.textContent === '重启进入新系统');
+		ck('按钮没被禁用', env.v.rebootBtn && !env.v.rebootBtn.disabled);
+		ck('页面底部有「第 3 步 · 收尾」', collect(page).indexOf('第 3 步 · 收尾') >= 0);
+		ck('按钮挂在页面底部（不在状态框里）', !findButton(env.v.statusBox, '重启进入新系统') &&
+			collect(page).indexOf('重启进入新系统') >= 0);
+		ck('空闲时下面写明「随时可以重启」', env.v.rebootNote &&
+			env.v.rebootNote.textContent.indexOf('随时可以重启') >= 0);
+		// 上次失败过（exit=2）也能重启（不再把按钮藏起来）
+		env.v.status = { running: false, exit: '2', percent: 66, progress: '2/3 mke2fs', op: 'partadd', log_tail: 'x' };
+		env.v.renderStatus();
+		ck('上次失败（exit=2）按钮照样在、也能点', env.v.rebootBtn &&
+			env.v.rebootBtn.textContent === '重启进入新系统' && !env.v.rebootBtn.disabled);
+		ck('并且写明「上次执行失败…也可以重启」', env.v.rebootNote &&
+			env.v.rebootNote.textContent.indexOf('也可以重启') >= 0);
 	}
 
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');

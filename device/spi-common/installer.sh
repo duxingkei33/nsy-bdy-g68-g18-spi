@@ -193,6 +193,36 @@ kernel_err_text() {
 # ---------------------------------------------------------------------------
 progress() { echo "PROGRESS $1" >> "$LOG"; }
 
+# ---------------------------------------------------------------------------
+#  v0.6.12：耗时命令的「心跳」——真机反馈：点「新建分区并格式化」后页面只有一行
+#  「已开始新建分区：50000 MiB …」，之后日志不动，用户以为卡死/不知道完成没有。
+#  mke2fs 格式化 50 GiB（-I 4096 的 inode 表很大）真要跑几十秒到几分钟，
+#  e2fsck/resize2fs 同样久 —— 所以边跑边把「已跑几秒、该盘写了多少」写进日志，
+#  网页每 3 秒轮询 log_tail 就能看到实时进展。
+# ---------------------------------------------------------------------------
+disk_written_sectors() {   # disk_written_sectors <盘名> → 该盘累计写入扇区（512B）
+    awk '{print $7}' "${G68_SYSFS:-/sys}/block/$1/stat" 2>/dev/null || echo 0
+}
+
+beat_run() {   # beat_run <盘名> <说明> <命令...> —— 每 2 秒写一行心跳；rc = 命令的退出码
+    _bdisk="${1:-}"; _bdesc="${2:-命令}"; shift 2
+    "$@" >>"$LOG" 2>&1 &
+    _bp=$!
+    _b0=$(date +%s 2>/dev/null || echo 0)
+    _bw0=$(disk_written_sectors "$_bdisk")
+    while kill -0 "$_bp" 2>/dev/null; do
+        sleep 2
+        kill -0 "$_bp" 2>/dev/null || break
+        _bnow=$(date +%s 2>/dev/null || echo 0)
+        _bel=$(( _bnow - _b0 ))
+        _bw=$(disk_written_sectors "$_bdisk")
+        case "$_bw" in ''|*[!0-9]*) _bw=0 ;; esac
+        case "$_bw0" in ''|*[!0-9]*) _bw0=0 ;; esac
+        log "⏳ ${_bdesc}：已跑 ${_bel} 秒（该盘已写 $(( (_bw - _bw0) / 2048 )) MiB）—— 仍在进行，别断电"
+    done
+    wait "$_bp" 2>/dev/null
+}
+
 install_core() {
     _pick="$1"; _buuid="$2"; _ruuid="$3"
     _dev="/dev/$_pick"

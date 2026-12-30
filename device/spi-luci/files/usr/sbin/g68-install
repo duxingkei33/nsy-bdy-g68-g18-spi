@@ -125,7 +125,7 @@ status_json() {
 	op=$(cat "$OPF" 2>/dev/null || echo -)
 	printf '{"running":%s,"step":"%s","percent":%s,"progress":"%s","exit":"%s","op":"%s","log_tail":"%s"}\n' \
 		"$run" "$(progress_line | awk '{print $1}' | jsq)" "$(progress_pct)" \
-		"$(progress_line | jsq)" "$rc" "$(printf '%s' "$op" | jsq)" "$(tail_log 25)"
+		"$(progress_line | jsq)" "$rc" "$(printf '%s' "$op" | jsq)" "$(tail_log 40)";
 }
 
 # 把 U 盘/读卡器上的分区**只读**挂上来 —— B 方案的 rootfs 没装 block-mount，
@@ -782,16 +782,18 @@ run_grow() {   # run_grow <盘名> <新大小MiB> —— 扩到指定大小（�
 	fi
 	log "回读校验通过：sysfs 里 $(part_bn "$_gd" "$_lnum") = $_got 扇区（$(( _got / 2048 )) MiB）"
 
-	progress "2/3 e2fsck -f -p $_pdev"
+	progress "2/3 e2fsck -f -p $_pdev（检查文件系统，大分区要几十秒~几分钟）"
 	# 必须 -f：`e2fsck -p` 对干净的文件系统是空操作，resize2fs 随后会报
 	# 「Please run 'e2fsck -f /dev/xxx' first.」直接失败（CI loop 真跑实测）。
-	e2fsck -f -p "$_pdev" >>"$LOG" 2>&1; _frc=$?
+	log "开始 e2fsck -f -p $_pdev（大分区要一会儿；日志每 2 秒刷新一行心跳）"
+	beat_run "$_gd" "e2fsck 检查文件系统" e2fsck -f -p "$_pdev"; _frc=$?
 	if [ "$_frc" -ge 4 ]; then
 		log "FAIL: e2fsck $_pdev 报错 rc=$_frc（看上面的输出）"; echo 2 > "$STAT"; exit 2
 	fi
 
-	progress "3/3 resize2fs $_pdev"
-	if ! resize2fs "$_pdev" >>"$LOG" 2>&1; then
+	progress "3/3 resize2fs $_pdev（改文件系统大小，大分区要几分钟）"
+	log "开始 resize2fs $_pdev（把文件系统扩到 $(( _want / 2048 )) MiB；日志每 2 秒刷新一行心跳）"
+	if ! beat_run "$_gd" "resize2fs 扩文件系统" resize2fs "$_pdev"; then
 		log "FAIL: resize2fs $_pdev 失败（看上面的输出）"; echo 2 > "$STAT"; exit 2
 	fi
 	sync
@@ -868,9 +870,17 @@ run_partadd() {
 	_maxratio=$(( _szmb * 1048576 / 512 ))
 	[ "$_ratio" -gt "$_maxratio" ] && _ratio=$_maxratio
 	[ "$_ratio" -lt 1024 ] && _ratio=1024
-	progress "2/3 mke2fs -t ext4 -I $_inode -L $_label"
-	log "格式化 $_pdev：mke2fs -t ext4 -I $_inode -i $_ratio -L $_label -F（inode_size=$_inode，-i=$_ratio，Docker 推荐 4096）"
-	if ! mke2fs -t ext4 -I "$_inode" -i "$_ratio" -L "$_label" -F "$_pdev" >>"$LOG" 2>&1; then
+	progress "2/3 mke2fs -t ext4 -I $_inode -L $_label（格式化 ${_szmb} MiB，日志每 2 秒刷新）"
+	log "开始格式化 $_pdev：mke2fs -t ext4 -I $_inode -i $_ratio -L $_label -F -E lazy_itable_init=1,lazy_journal_init=1"
+	log "  inode_size=$_inode（Docker 推荐 4096）、-i=$_ratio（inode 间隔，按 -I*64 放大，免得 inode 表撑爆）"
+	# v0.6.12：加 -E lazy_itable_init=1,lazy_journal_init=1 —— 不加的话 mke2fs 要**立刻把整张
+	# inode 表写零**：50 GiB + -I 4096 就是 13 GB，NVMe 上也要好几分钟，真机看着就像死机。
+	# 打开 lazy 之后 mke2fs 只写元数据和 journal（几秒~几十秒），inode 表由内核首次挂载后惰性补齐。
+	log "  说明：lazy_itable_init=1 让 inode 表由内核首次挂载后惰性初始化，所以这一步只要几秒~几十秒；"
+	log "        期间页面每 3 秒刷新日志（会看到「⏳ mke2fs：已跑 N 秒」心跳），完成后这里会写 OK"
+	if ! beat_run "$_gd" "mke2fs 格式化 $_pdev" \
+	     mke2fs -t ext4 -I "$_inode" -i "$_ratio" -L "$_label" -F \
+	     -E lazy_itable_init=1,lazy_journal_init=1 "$_pdev"; then
 		log "FAIL: mke2fs $_pdev 失败（分区已建好但没格式化，可重跑或手动 mkfs.ext4 -I $_inode -i $_ratio）"; echo 2 > "$STAT"; exit 2
 	fi
 	sync

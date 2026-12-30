@@ -800,6 +800,75 @@ function flush(n) {
 	ck('status 超时 8 秒 → 15 秒', /execT\(\[ 'status' \], 15000\)/.test(src));
 	ck('查询成功后清掉「进度查询失败」那行', /indexOf\('进度查询失败'\) === 0/.test(src));
 
+	console.log('== 30) v0.6.12：新建分区区要写「最大可建多少」+ 默认填最大值（真机：填多少没概念）');
+	{
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const SPACE = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 241152, free_sectors: 493879296, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_max_mb: 243110, last_in_use: '', growable: true, parts: [] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return SPACE;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const txt = collect(env.v.spaceBox);
+		ck('写明「最大可建 241152 MiB（235.5 GiB）」',
+			txt.indexOf('最大可建 241152 MiB') >= 0 && txt.indexOf('235.5 GiB') >= 0);
+		// 找那个大小输入框（max == free_mb）
+		const inputs = [];
+		(function walk(n) {
+			if (!n || typeof n !== 'object') return;
+			if (Array.isArray(n)) { n.forEach(walk); return; }
+			if (n.tag === 'input') inputs.push(n);
+			(n.children || []).forEach(walk);
+		})(env.v.spaceBox);
+		const szIn = inputs.filter(function(i) { return String(i.attrs.max) === String(SPACE.free_mb); })[0];
+		ck('大小输入框默认值 = 最大值（241152）', !!szIn && String(szIn.attrs.value) === '241152');
+		ck('placeholder 也写最大值', !!szIn && String(szIn.attrs.placeholder).indexOf('最大') >= 0);
+		// 没手填 → 用最大值；手填过 → 用手填的
+		env.v.partVal = ''; env.v.spaceMap.nvme0n1 = SPACE;
+		env.v.renderSpace();
+		ck('清空后重新渲染仍然默认最大值',
+			collect(env.v.spaceBox).indexOf('最大可建 241152 MiB') >= 0);
+		ck('说明里写明 mke2fs -E lazy_itable_init=1 与「日志每 3 秒刷新」',
+			collect(env.v.spaceBox).indexOf('lazy_itable_init=1') >= 0 &&
+			collect(env.v.spaceBox).indexOf('3 秒刷新') >= 0);
+	}
+
+	console.log('== 31) v0.6.12：新建分区进行中 → 大字横幅 + 不能重启（真机：点完就懵，不知死机还是跑完）');
+	{
+		const BUSY = { running: true, step: '2/3', percent: 66,
+			progress: '2/3 mke2fs -t ext4 -I 4096 -L docker（格式化 50000 MiB，日志每 2 秒刷新）',
+			exit: '-', op: 'partadd',
+			log_tail: '12:00:01 开始格式化 /dev/nvme0n1p4\n12:00:03 ⏳ mke2fs 格式化 /dev/nvme0n1p4：已跑 2 秒（该盘已写 8 MiB）—— 仍在进行，别断电' };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return [];
+			if (args[0] === 'status') return BUSY;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		env.v.renderStatus();
+		const st = collect(env.v.statusBox);
+		ck('横幅写「⏳ 正在新建分区并格式化」', st.indexOf('正在新建分区并格式化') >= 0);
+		ck('横幅写明「日志每 3 秒自动刷新」+「⏳ mke2fs：已跑 N 秒」', st.indexOf('每 3 秒自动刷新') >= 0 && st.indexOf('已跑') >= 0);
+		ck('横幅写明「不需要你刷新页面」', st.indexOf('不需要你刷新页面') >= 0);
+		ck('进行中不给「重启进入新系统」按钮', !findButton(env.v.statusBox, '重启进入新系统'));
+		ck('状态行写「正在新建分区并格式化，请不要断电」', st.indexOf('请不要断电') >= 0);
+		// 万一直接调 handleReboot 也要被拒
+		const nb = env.notes.length;
+		await env.v.handleReboot();
+		ck('进行中点重启会被拒绝', env.notes.length > nb && env.notes[env.notes.length - 1].indexOf('不能重启') >= 0);
+	}
+
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');
 	process.exit(fail === 0 ? 0 : 1);
 })();

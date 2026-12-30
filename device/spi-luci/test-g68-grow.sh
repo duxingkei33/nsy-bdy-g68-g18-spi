@@ -130,6 +130,7 @@ done
 cat > "$T/bin/mke2fs" <<'EOS'
 #!/bin/sh
 echo "mke2fs $*" >> "$SHIMLOG"
+sleep ${FAKE_MKE2FS_SLEEP:-0}     # v0.6.12：>2 秒就够触发一次心跳（测 beat_run）
 exit ${FAKE_MKE2FS_RC:-0}
 EOS
 chmod +x "$T/bin/"*
@@ -427,6 +428,27 @@ ck "退回 sysfs：仍是 3 个分区、尺寸正常" \
 ck "0 尺寸表被判不可用 → 不标 stale"          "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));x=[e for e in d if e[\"dev\"]==\"nvme0n16\"][0];assert x[\"stale\"] is False,x'"
 unset FAKE_DUMP_PARTS
 export FAKE_DISK=nvme0n1 FAKE_TABLE=dos
+
+echo "== 21) v0.6.12：mke2fs 加 -E lazy_itable_init=1 + 跑的时候每 2 秒写一行心跳（不再像死机）"
+#  真机：点「新建分区并格式化」50000 MiB，页面只有一行「已开始新建分区…」之后就不动了。
+#  ① 不加 lazy_itable_init 的话 mke2fs 要把整张 inode 表写零（50 GiB + -I 4096 = 13 GB！）→ 好几分钟；
+#  ② 期间日志一个字都不变 → 用户以为死机。现在：加 lazy（只写元数据/journal，几秒~几十秒）
+#     + beat_run 每 2 秒写「⏳ 已跑 N 秒」心跳，页面每 3 秒轮询就能看到在动。
+mkdisk nvme0n17 "$TOTAL" "$P3"
+export FAKE_DISK=nvme0n17 FAKE_TABLE=dos
+unset FAKE_DUMP_PARTS
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"
+FAKE_MKE2FS_SLEEP=3 sh "$T/g68-install" partadd nvme0n17 4096 --inode 4096 --label docker >/dev/null 2>&1
+ck "退出码 0（3 秒的 mke2fs 也等到了）" "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 0 ]"
+ck "mke2fs 带 -E lazy_itable_init=1,lazy_journal_init=1" \
+   "grep -q -- '-E lazy_itable_init=1,lazy_journal_init=1' \"$SHIMLOG\""
+ck "日志里有心跳行（⏳ + 已跑 N 秒）" \
+   "grep -q '⏳ mke2fs' \"$T/tmp/g68-install.log\" && grep -q '已跑 [0-9]* 秒' \"$T/tmp/g68-install.log\""
+ck "日志写明「lazy inode 表 → 几秒~几十秒」" "grep -q 'lazy_itable_init=1 让 inode 表' \"$T/tmp/g68-install.log\""
+ck "日志最后是 OK: 已新建并格式化" "grep -q '^..:..:.. OK: 已新建并格式化' \"$T/tmp/g68-install.log\""
+ck "status 的 log_tail 能看到心跳（页面每 3 秒就靠它刷新）" \
+   "sh \"$T/g68-install\" status | python3 -c 'import json,sys;d=json.load(sys.stdin);assert \"⏳\" in d[\"log_tail\"] and \"OK: 已新建并格式化\" in d[\"log_tail\"], d[\"log_tail\"][-200:]'"
+unset FAKE_MKE2FS_SLEEP
 
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]

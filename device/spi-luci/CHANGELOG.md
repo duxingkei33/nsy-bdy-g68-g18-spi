@@ -1,5 +1,40 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-30 · v0.6.12：新建分区「点完就懵」—— 加心跳日志 + 默认填最大可建 + lazy_itable_init
+
+真机反馈（v0.6.11，点「新建分区并格式化 ext4」50000 MiB，卷标 docker，-I 4096）：
+页面只有一行「已开始新建分区：50000 MiB ext4（-I 4096，卷标 docker）」，之后日志一动不动 ——
+不知道是死机了还是已经在跑/跑完了；另外「剩余空间新建分区」那块没告诉我最大能填多少。
+
+**根因（为什么真的会跑很久）**：`mke2fs` 不加 `-E lazy_itable_init=1` 时会把**整张 inode 表写零**。
+50 GiB + `-I 4096`（一个 inode 就 4 KiB）→ inode 表约 **13 GB**，NVMe 上也要好几分钟；
+期间 mke2fs 只在阶段切换时才输出一行，页面 3 秒轮询到的 log_tail 完全不变 → 看着像死机。
+
+**修法（后端 `g68-install` / `installer.sh`）**
+1. `partadd` 的 `mke2fs` 加 **`-E lazy_itable_init=1,lazy_journal_init=1`**：只写元数据 + journal
+   （几秒~几十秒），inode 表由内核首次挂载后惰性补齐。（`-I 4096` 保留，Docker 需要）
+2. 新增 `disk_written_sectors <盘>`（`/sys/block/<盘>/stat` 第 7 列）+ `beat_run <盘> <说明> <命令...>`：
+   耗时命令后台跑，**每 2 秒往日志写一行心跳**：
+   `⏳ mke2fs 格式化 /dev/nvme0n1p4：已跑 12 秒（该盘已写 1.2 GiB）—— 仍在进行，别断电`。
+   `partadd` 的 mke2fs、`grow` 的 `e2fsck -f -p` / `resize2fs` 都走它。
+3. 日志前置说明写清：用了 lazy inode 表、这步大概多久、页面每 3 秒刷新、完成后会写 OK。
+4. `status` 的 `log_tail` 25 → **40 行**（心跳 + mke2fs 输出会把关键行挤出窗口）。
+5. 各 `PROGRESS` 文案带上耗时提示（如「2/3 mke2fs …（格式化 50000 MiB，日志每 2 秒刷新）」）。
+
+**修法（前端 `install.js`）**
+1. 「剩余空间新建分区」区新增一行：**`最大可建 <free_mb> MiB（x GiB）—— 默认已填上这个最大值，可以改小`**；
+   大小输入框**默认值 = 最大值**（`placeholder` 也写「最大 N MiB」）；`handlePartAdd` 空值按最大值。
+2. 新建/删除分区进行中：状态行写明「正在新建分区并格式化，请不要断电」+ **蓝色横幅**
+   「⏳ 正在新建分区并格式化（sfdisk --append → mke2fs ext4）——请不要断电。… 下面的日志**每 3 秒自动刷新**，
+   会看到「⏳ mke2fs：已跑 N 秒」心跳行。跑完这里会变成「上次执行：完成」并弹提示，**不需要你刷新页面**」。
+3. 新增 `partPending`：新建/删除分区期间**不显示重启按钮**，直接调 `handleReboot` 也拒绝。
+
+**测试**
+- `test-g68-grow.sh` 104 → **110** 项：新增「mke2fs 带 `-E lazy_itable_init=1,lazy_journal_init=1`」
+  「3 秒的 mke2fs 能等到退出码 0」「日志里有 ⏳ 心跳」「status 的 log_tail 能看到心跳」。
+- `test-install-js.js` 106 → **117** 项：「最大可建 N MiB」「输入框默认最大值」「进行中横幅 + 不给重启 + handleReboot 被拒」。
+- `verify-luci.py`：+3 个 g68-install 锚点（lazy_itable_init / beat_run / tail_log 40）、+3 个 install.js 锚点。
+
 ## 2026-12-30 · v0.6.11：修 v0.6.10 的两个真机 bug ——「所有分区 0 MiB」+「重新扫描 → 0 块磁盘」
 
 真机反馈（v0.6.10）：

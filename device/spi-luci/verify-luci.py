@@ -573,6 +573,11 @@ def check_v067(entries):
         ("pl_sane", "没有「0 尺寸分区表」闸门（解析出错会退化成所有分区 0 MiB）"),
         ("--write", "reread 没把「写盘兜底」收进 --write（以前 list/reread all 会给 U 盘也重写分区表）"),
         ('"need":%s', "reread all 没报 need/reread/stale 计数（页面没法照实说重读了几块）"),
+        # v0.6.12：大分区格式化不能把整张 inode 表写零（50GiB+ -I 4096 = 13GB，真机像死机），
+        # 并且要有心跳日志（页面每 3 秒轮询 log_tail）
+        ("lazy_itable_init=1", "partadd 的 mke2fs 没加 -E lazy_itable_init=1（50GiB 分区会把 inode 表写零，好几分钟）"),
+        ("beat_run", "耗时命令（mke2fs/e2fsck/resize2fs）没有心跳日志（真机：点完看着像死机）"),
+        ("tail_log 40", "status 的 log_tail 还是 25 行（心跳 + mke2fs 输出容易把关键行挤出窗口）"),
     ):
         if anchor not in sh:
             problems.append(f"g68-install 缺锚点 {anchor!r}：{why}")
@@ -594,6 +599,10 @@ def check_v067(entries):
         # v0.6.11：list 失败不能再说「0 块磁盘」
         ("读磁盘列表失败", "页面把 list 失败当成「0 块磁盘」显示了（真机踩过）"),
         ("重新扫描失败", "重新扫描失败时没有照实报错"),
+        # v0.6.12：新建分区区要写清最大可建 + 默认填最大值；进行中要有横幅
+        ("最大可建", "新建分区区没写「最大可建多少 MiB」（真机反馈：填多少没概念）"),
+        ("正在新建分区并格式化", "新建分区进行中没有横幅提示（真机：点完就愣住，不知死机还是跑完）"),
+        ("partPending", "新建/删除分区没有「进行中」标记（进行中会误显示重启按钮）"),
     ):
         if anchor not in js:
             problems.append(f"install.js 缺锚点 {anchor!r}：{why}")

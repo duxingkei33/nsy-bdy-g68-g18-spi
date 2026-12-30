@@ -78,6 +78,8 @@ return view.extend({
 	// 用户等不及差点点了重启）。扩容成功后才放行，并把按钮文字改成「扩容已完成」。
 	growPending: false,
 	growDone: false,
+	// v0.6.12：新建/删除分区也排队（页面横幅 + 不给重启按钮）
+	partPending: false,
 	statusBox: null,
 	diagBox: null,
 	titleEl: null,
@@ -559,10 +561,12 @@ return view.extend({
 			])
 		]));
 		if (d.free_mb >= 8) {
+			// v0.6.12：把「最大可建多少」写清楚，并且**默认就填最大值**（真机反馈：填多少合适没概念）
+			var defSz = (this.partVal != null && this.partVal !== '') ? String(this.partVal) : String(d.free_mb);
 			var szIn = E('input', {
 				'type': 'number', 'class': 'cbi-input-text', 'style': 'width:7em',
-				'min': 8, 'max': d.free_mb, 'placeholder': '大小 MiB',
-				'value': String(this.partVal || ''),
+				'min': 8, 'max': d.free_mb, 'placeholder': '最大 ' + d.free_mb + ' MiB',
+				'value': defSz,
 				'input': function(ev) { self.partVal = ev && ev.target ? ev.target.value : self.partVal; }
 			});
 			var inodeIn = E('input', {
@@ -575,6 +579,10 @@ return view.extend({
 				'value': String(this.labelVal || 'g68data'),
 				'input': function(ev) { self.labelVal = ev && ev.target ? ev.target.value : self.labelVal; }
 			});
+			box.appendChild(E('p', { 'style': 'margin:.2em 0' }, [
+				E('strong', {}, '最大可建 ' + d.free_mb + ' MiB（' + (d.free_mb / 1024).toFixed(1) +
+					' GiB）'), ' —— 默认已填上这个最大值，可以改小'
+			]));
 			box.appendChild(E('p', {}, [
 				'大小（MiB）：', szIn,
 				'  inode_size（-I）：', inodeIn,
@@ -585,8 +593,10 @@ return view.extend({
 				}, '新建分区并格式化 ext4')
 			]));
 			box.appendChild(E('div', { 'style': 'opacity:.8; font-size:.9em' },
-				'新建 → sfdisk --append（1 MiB 对齐）→ 回读校验 → mke2fs -t ext4 -I <inode> -L <label> -F（立即格式化，新分区数据不可恢复）。' +
-				'Docker/overlay 推荐 -I 4096（默认 4096）；MBR 分区表最多 4 个主分区，GPT 无此限制。'));
+				'新建 → sfdisk --append（1 MiB 对齐）→ 回读校验 → mke2fs -t ext4 -I <inode> -L <label> -F ' +
+				'-E lazy_itable_init=1（立即格式化，新分区数据不可恢复）。' +
+				'Docker/overlay 推荐 -I 4096（默认 4096）；MBR 分区表最多 4 个主分区，GPT 无此限制。' +
+				'格式化大分区要几十秒到几分钟，页面每 3 秒刷新日志（会看到「⏳ … 已跑 N 秒」心跳），别断电。'));
 		} else {
 			box.appendChild(E('p', { 'style': 'opacity:.85' }, '没有足够的未分配空间（< 8 MiB），无法新建分区。'));
 		}
@@ -648,6 +658,7 @@ return view.extend({
 		if (!dev) return Promise.resolve();
 		var d = this.spaceMap[dev] || {};
 		var size = parseInt(this.partVal, 10);
+		if (!size) size = parseInt(d.free_mb, 10);      // 没填 → 按最大值（和输入框默认一致）
 		var inode = parseInt(this.inodeVal || '4096', 10);
 		var label = String(this.labelVal || 'g68data').replace(/[^A-Za-z0-9_.-]/g, '');
 		if (!size || size < 8) {
@@ -686,6 +697,7 @@ return view.extend({
 	startPartAdd: function(dev, size, inode, label) {
 		var self = this;
 		this.lastOp = 'partadd';
+		this.partPending = true;
 		ui.addNotification(null, E('p', {}, '已开始新建分区：' + size + ' MiB ext4（-I ' + inode + '，卷标 ' + label + '）'), 'info');
 		return execT([ 'partadd', dev, String(size), '--inode', String(inode), '--label', String(label), '--bg' ], 15000).then(function() {
 			return self.pollStatus();
@@ -718,6 +730,7 @@ return view.extend({
 	startPartDel: function(dev, num) {
 		var self = this;
 		this.lastOp = 'partdel';
+		this.partPending = true;
 		ui.addNotification(null, E('p', {}, '已开始删除分区 /dev/' + dev + ' 的第 ' + num + ' 个分区'), 'info');
 		return execT([ 'partdel', dev, String(num), '--bg' ], 15000).then(function() {
 			return self.pollStatus();
@@ -736,12 +749,16 @@ return view.extend({
 		// 页面刷新后不知道 lastOp 也能认出来。
 		var op = st.op || this.lastOp || '';
 		var growBusy = this.growPending || (st.running && op === 'grow');
+		// v0.6.12：新建/删除分区（mke2fs 格式化大分区要几十秒~几分钟）同样要挂「进行中，请勿断电」的横幅
+		var partBusy = this.partPending || (st.running && (op === 'partadd' || op === 'partdel'));
 		var pct = Math.max(0, Math.min(100, parseInt(st.percent || '0', 10) || 0));
 		var line = st.running ? ('正在执行: ' + (st.progress || '…') + '（' + pct + '%）')
 			: (st.exit && st.exit !== '0' && st.exit !== '-' ? ('上次失败，退出码 ' + st.exit)
 				: (st.exit === '0' ? '上次执行：完成' : '空闲'));
 		if (growBusy)
 			line += ' —— 正在扩容，请勿重启、不要断电（盘越大越久，可能几分钟）';
+		else if (partBusy)
+			line += ' —— 正在' + (op === 'partdel' ? '删除分区' : '新建分区并格式化') + '，请不要断电（格式化大分区要几十秒~几分钟）';
 
 		box.appendChild(E('p', {}, line));
 		box.appendChild(E('div', {
@@ -763,6 +780,21 @@ return view.extend({
 				E('strong', {}, '⏳ 正在扩容文件系统（e2fsck + resize2fs）——请勿重启、不要断电。'),
 				E('br'), '大分区（几百 GiB）这一步要做几分钟，页面每 3 秒自动刷新；' +
 					'完成后这里会出现「重启进入新系统（扩容已完成）」按钮，届时再重启。'
+			]));
+		}
+
+		// v0.6.12：新建/删除分区期间也给大字横幅 + 实时日志说明（真机反馈：点完就愣住，
+		// 不知道是死机还是跑完了 —— 所以把「还要多久 / 日志会自己刷新」直接写在页面上）
+		if (partBusy) {
+			box.appendChild(E('p', {
+				'style': 'background:#e8f1fb; border:1px solid #a9c8ea; padding:.6em .8em; ' +
+					'border-radius:4px; margin:.4em 0'
+			}, [
+				E('strong', {}, op === 'partdel' ? '⏳ 正在删除分区 —— 请不要断电。'
+					: '⏳ 正在新建分区并格式化（sfdisk --append → mke2fs ext4）——请不要断电。'),
+				E('br'), '大分区（几十 GiB）格式化要几十秒~几分钟；下面的日志**每 3 秒自动刷新**，' +
+					'会看到「⏳ mke2fs：已跑 N 秒」这样的心跳行。跑完这里会变成「上次执行：完成」并弹出一条提示，' +
+					'不需要你刷新页面。'
 			]));
 		}
 
@@ -807,6 +839,7 @@ return view.extend({
 			//   扩容成功/失败 / 其它失败 → 给明确提示
 			if (wasRunning && !st.running) {
 				var op = st.op || self.lastOp;
+				self.partPending = false;      // v0.6.12：新建/删除分区的「进行中」横幅撤掉
 				if (st.exit === '0' && self.sel) {
 					// v0.6.9：不再自动把最后分区扩到最大！只刷新空间/分区表并提示用户自己指定大小或新建分区。
 					self.growPending = false;
@@ -1023,9 +1056,9 @@ return view.extend({
 		var st = this.status || {};
 		// v0.6.8：后台还在跑（尤其是扩容 e2fsck/resize2fs）时，重启按钮不该出现；
 		//   万一被点到也直接拒绝，绝不「强行重启」。
-		if (st.running || this.growPending || st.op === 'grow' && st.exit !== '0') {
+		if (st.running || this.growPending || this.partPending || st.op === 'grow' && st.exit !== '0') {
 			ui.addNotification(null, E('p', {},
-				'后台任务还在跑（扩容中），现在不能重启 —— 等它完成，页面会自动出现可点的重启按钮'), 'warning');
+				'后台任务还在跑（扩容 / 新建分区中），现在不能重启 —— 等它完成，页面会自动出现可点的重启按钮'), 'warning');
 			return Promise.resolve();
 		}
 		return ui.showModal('重启', [

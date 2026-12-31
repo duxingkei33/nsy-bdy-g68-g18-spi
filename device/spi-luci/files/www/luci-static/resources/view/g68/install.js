@@ -539,11 +539,16 @@ return view.extend({
 			return;
 		}
 		var freeGiB = (d.free_mb / 1024).toFixed(1);
+		// v0.6.16（B1）：MBR 主分区槽位（后端 space 从分区表算出来的；GPT 无此限制 → slotsLeft<0）
+		var isDos = (d.table === 'dos');
+		var slotsLeft = (typeof d.mbr_slots_left === 'number') ? d.mbr_slots_left : -1;
+		var mbrFull = isDos && !!d.mbr_full;
 
 		box.appendChild(E('p', {}, [
 			E('strong', {}, '/dev/' + dev + '（' + d.table + '）'),
 			' 总 ' + d.total_mb + ' MiB；剩余未分配 ', E('strong', {}, freeGiB + ' GiB'),
-			'（' + d.free_mb + ' MiB）'
+			'（' + d.free_mb + ' MiB）',
+			(isDos && slotsLeft >= 0 ? '；MBR 主分区槽位已用 ' + (4 - slotsLeft) + '/4' : '')
 		]));
 
 		// v0.6.10：内核里的分区表还是旧的（dd 完整盘镜像后内核没重读）→ 明确提示，且不给动表。
@@ -556,6 +561,41 @@ return view.extend({
 				E('br'),
 				'dd 只改了磁盘，内核没重读分区表（/dev 里连 p3 都还没有）—— 这时去改分区会改到旧表上。' +
 					'点「重新扫描磁盘」（会先让内核重读分区表）；不行就重启一次再看。'
+			]));
+		}
+
+		// ---- v0.6.16（B1）：MBR 主分区槽位提示（动态判断，全从后端读出来的分区表算，不写死盘名/分区号/容量） ----
+		//   ① 已用满 4 个主分区 + 盘尾还有空间 → 黄条写明「建不了新分区」+ 一键把最后分区扩到最大（grow + resize2fs，数据保留）
+		//   ② 还剩 1 个槽位（第 4 个分区）→ 提前警告：建完这个就不能再新建分区了
+		if (mbrFull) {
+			var mbrWhy = '';
+			var canGrowMax = (!d.stale && d.growable && d.last_max_mb && d.last_max_mb > d.last_size_mb);
+			if (!canGrowMax) {
+				mbrWhy = d.stale ? '内核分区表还是旧的 —— 先点「重新扫描磁盘」重读分区表，再扩。'
+					: (d.last_in_use ? '最后分区 /dev/' + d.last_part + ' 正在使用（' + d.last_in_use + '）—— 先 unmount 再扩。'
+						: '（最后分区不是 ext2/3/4，或者盘尾已经没有可扩的空间）');
+			}
+			var mbrNode = E('div', { 'class': 'alert-message warning', 'style': 'font-size:.93em; margin:.5em 0' }, [
+				E('strong', {}, '⚠ MBR 分区表 4 个主分区已满，剩下 ' + freeGiB + ' GiB 建不了新分区'),
+				E('br'), 'MBR（dos）每块盘最多 4 个主分区（这个盘现在已用 ' + (4 - (slotsLeft < 0 ? 0 : slotsLeft)) +
+					'/4 个）—— 盘尾这 ' + freeGiB + ' GiB 只能用「并进最后分区」的方式用起来（数据保留）：',
+				E('br'), 'sfdisk -N ' + d.last_num + ' 改表 → e2fsck -f -p → resize2fs 扩文件系统（几秒~几分钟，过程中别断电、别重启）',
+				(mbrWhy ? E('div', { 'style': 'margin-top:.3em' }, mbrWhy) : '')
+			]);
+			box.appendChild(mbrNode);
+			if (canGrowMax) {
+				box.appendChild(E('p', { 'style': 'margin:.2em 0' }, [
+					E('button', {
+						'class': 'cbi-button cbi-button-action important',
+						'click': ui.createHandlerFn(this, function() { return self.handleGrowMax(); })
+					}, '把最后分区 /dev/' + d.last_part + ' 扩到 ' + d.last_max_mb + ' MiB（' + d.last_size_mb + ' → ' + d.last_max_mb + ' MiB，数据保留）')
+				]));
+			}
+		} else if (isDos && slotsLeft === 1) {
+			box.appendChild(E('div', { 'class': 'alert-message warning', 'style': 'font-size:.93em; margin:.5em 0' }, [
+				E('strong', {}, '⚠ MBR 还剩 1 个主分区槽位（第 4 个，也是最后一个）'),
+				E('br'), '再新建一个主分区之后，MBR 就再也不能新建分区了 —— 盘尾剩下的空间只能靠「把最后分区扩到最大」用起来。' +
+					'所以这一个槽位要么一次建到最大，要么留着别用（以后扩最后分区）。GPT 盘没有这个限制。'
 			]));
 		}
 
@@ -674,10 +714,14 @@ return view.extend({
 		box.appendChild(E('div', { 'style': 'margin-top:.8em; padding-top:.4em; border-top:1px solid #ddd' }, [
 			E('p', { 'style': 'margin:.2em 0' }, [
 				E('strong', {}, '剩余空间新建分区'),
-				'（默认立即格式化为 ext4；新建前不会动已有分区）'
+				'（默认立即格式化为 ext4；新建前不会动已有分区）',
+				(isDos && slotsLeft > 0 ? '　MBR 还剩 ' + slotsLeft + ' 个主分区槽位' : '')
 			])
 		]));
-		if (d.free_mb >= 8) {
+		if (mbrFull) {
+			// v0.6.16（B1）：MBR 4 个主分区已满 → 新建必然失败（后端会拦），这里不再给按钮
+			box.appendChild(E('p', { 'style': 'opacity:.85' }, 'MBR 的 4 个主分区槽位已经用满，不能再新建分区 —— 盘尾未分配空间请用上面的「把最后分区扩到最大」用起来（数据保留）。GPT 盘没有这个限制。'));
+		} else if (d.free_mb >= 8) {
 			// v0.6.12：把「最大可建多少」写清楚，并且**默认就填最大值**（真机反馈：填多少合适没概念）
 			var defSz = (this.partVal != null && this.partVal !== '') ? String(this.partVal) : String(d.free_mb);
 			var szIn = E('input', {
@@ -805,7 +849,21 @@ return view.extend({
 		});
 	},
 
-	handleGrow: function() {
+	// v0.6.16（B1）：MBR 4 个主分区已满时的一键「把最后分区扩到最大」—— 复用现成的 grow（sfdisk -N + e2fsck + resize2fs），
+	//   最大值 = 后端按分区表算出来的 last_max_mb（不写死任何容量）
+	handleGrowMax: function() {
+		var dev = this.sel;
+		if (!dev) return Promise.resolve();
+		var d = this.spaceMap[dev] || {};
+		if (!d.growable || !d.last_max_mb || d.last_max_mb <= d.last_size_mb) {
+			ui.addNotification(null, E('p', {}, '这块盘现在不能扩到最大（最后分区不是 ext2/3/4 / 分区在用 / 盘尾没空间）'), 'warning');
+			return Promise.resolve();
+		}
+		this.ovnVal = String(d.last_max_mb);
+		return this.handleGrow(d.last_max_mb);
+	},
+
+	handleGrow: function(mbOverride) {
 		var self = this, dev = this.sel;
 		if (!dev) return Promise.resolve();
 		var d = this.spaceMap[dev] || {};
@@ -813,7 +871,7 @@ return view.extend({
 			ui.addNotification(null, E('p', {}, '这块盘现在不能调整大小（最后分区不是 ext2/3/4 / 没有空余 / 分区在用）'), 'warning');
 			return Promise.resolve();
 		}
-		var mb = parseInt(this.ovnVal != null ? this.ovnVal : '', 10);
+		var mb = parseInt(mbOverride != null ? mbOverride : (this.ovnVal != null ? this.ovnVal : ''), 10);
 		if (!mb || mb <= d.last_size_mb) {
 			ui.addNotification(null, E('p', {}, '请填一个大于当前 ' + d.last_size_mb + ' MiB 的新大小'), 'warning');
 			return Promise.resolve();
@@ -822,9 +880,12 @@ return view.extend({
 			ui.addNotification(null, E('p', {}, '超过最大可扩 ' + d.last_max_mb + ' MiB（盘尾空间不够）'), 'warning');
 			return Promise.resolve();
 		}
+		var restGiB = (d.free_mb / 1024 - (mb - d.last_size_mb) / 1024);
+		var restTxt = restGiB > 0.05
+			? '（剩下约 ' + restGiB.toFixed(1) + ' GiB 继续保留为未分配空间）'
+			: '（盘尾未分配空间会全部用掉）';
 		return ui.showModal('调整 OVN 分区 /dev/' + d.last_part, [
-			E('p', {}, '把 /dev/' + d.last_part + ' 从 ' + d.last_size_mb + ' MiB 扩到 ' + mb + ' MiB' +
-				'（剩下约 ' + (d.free_mb / 1024 - (mb - d.last_size_mb) / 1024).toFixed(1) + ' GiB 继续保留为未分配空间）'),
+			E('p', {}, '把 /dev/' + d.last_part + ' 从 ' + d.last_size_mb + ' MiB 扩到 ' + mb + ' MiB' + restTxt),
 			E('ul', {}, [
 				E('li', {}, '改分区表（sfdisk -N ' + d.last_num + '）→ e2fsck -f -p → resize2fs'),
 				E('li', {}, 'ext4 扩容就地做、数据保留；只能扩不能缩；', E('strong', {}, '过程中不要断电、不要重启')),

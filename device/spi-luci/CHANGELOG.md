@@ -1,5 +1,36 @@
 # CHANGELOG —— SPI 应急系统（OpenWrt + LuCI）
 
+## 2026-12-31 · v0.6.16（B1）：MBR 主分区槽位（`mbr_slots_left`/`mbr_full`）+ 满了给「把最后分区扩到最大」一键路
+
+**真机场景**：immortalwrt 整盘镜像自带 p1/p2/p3 + 用户新建的 p4（Docker，1024 MiB 没占满）→
+MBR（dos）4 个主分区槽位用满，盘尾 ~235 GiB 建不了新分区；以前页面没有任何事先提示，点了才报
+`FAIL: 这是 MBR（dos）分区表且已有 4 个主分区`。
+
+**原则**：不硬编码 —— 表类型、已用槽位、最大可扩容量全部来自读出的分区表（dos → 4 个主分区；GPT 无此限制）。
+
+**修法（后端 `g68-install`）**
+1. `space` 新增 `mbr_slots_left`（dos：4 − 编号 1..4 的分区个数，下限 0；GPT：`-1` 表示不受限）与 `mbr_full`。
+2. `partadd` 因 MBR 槽位被拒时，日志多给一条出路：`grow <盘> <盘尾能扩到的 MiB>`（数据保留）。
+
+**修法（前端 `install.js`）**
+- `handleGrowMax()` + `handleGrow(mbOverride)`：MBR 满了以后黄条里给按钮
+  「把最后分区 /dev/xxx 扩到 N MiB（当前 → N MiB，数据保留）」，确认弹窗写明「盘尾未分配空间会全部用掉」。
+- `mbr_full` 时黄条：「⚠ MBR 分区表 4 个主分区已满，剩下 X GiB 建不了新分区」+ 替代办法
+  （`sfdisk -N <n>` → `e2fsck -f -p` → `resize2fs`）；同时不再显示「新建分区并格式化 ext4」。
+  最后分区在用 / 非 ext / 内核表 stale → 照出黄条、不给按钮、写明原因。
+- `mbr_slots_left === 1`（第 4 个分区）→ 提前警告：再建一个就不能再新建了。
+- 头部多一行「MBR 主分区槽位已用 N/4」；GPT 盘不显示任何 MBR 提示。
+
+**测试**
+- `test-g68-grow.sh` 143 → **160** 项：dos 3 分区 → `mbr_slots_left=1/false`；建 p4 后 → `0/true`、
+  `last_max_mb=8092`（按盘尾算）、`growable=true`；再建 p5 → exit 2 且日志给出算出来的 `grow nvme0n21 8092`；
+  真跑 `grow <盘> 8092` → exit 0、p4 尺寸到位、e2fsck+resize2fs 都在 p4；扩完 `free_mb=0/growable=false`；
+  GPT（4 个分区）→ `mbr_slots_left=-1 / mbr_full=false`。
+- `test-install-js.js` 169 → **187** 项：满 → 黄条 + 头部 4/4 + 按钮文字带算出来的 241152 + 没有新建按钮；
+  点按钮 → 弹窗 → 发 `grow nvme0n1 241152 --bg`；1 槽位 → 提前警告且仍能新建；GPT → 无任何 MBR 提示；
+  满 + 分区在用 → 黄条无按钮并写明原因。
+- `verify-luci.py`：+3 个 `g68-install` 锚点、+4 个 `install.js` 锚点。
+
 ## 2026-12-30 · v0.6.15：**扫每个分区**（不只最后分区）+ `resizefs` 可指定分区号
 
 用户追问 v0.6.14 的「把 ext4 扩到分区大小（4 → 2048 MiB）」是不是硬编码。核查结论：

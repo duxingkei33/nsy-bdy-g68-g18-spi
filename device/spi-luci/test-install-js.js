@@ -1182,6 +1182,142 @@ function flush(n) {
 			txt.indexOf('⚠ 文件系统只有 8 MiB（分区 100 MiB）') >= 0);
 	}
 
+	console.log('== 38) v0.6.16（B1）：MBR 主分区槽位 —— 满了黄条 + 一键「把最后分区扩到最大」；还剩 1 槽位提前警告');
+	{
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		// 真机同款：p1/p2/p3 镜像自带 + p4（Docker 1024 MiB，没占满）→ MBR 4/4 满，盘尾 237.4 GiB 空着
+		const FULL = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 240128, free_sectors: 491782144, last_num: 4, last_part: 'nvme0n1p4',
+			last_fs: 'ext4', last_size_mb: 1024, last_fs_mb: 1024, fs_short: false, fs_short_n: 0,
+			fs_short_parts: [], last_max_mb: 241152, last_in_use: '', growable: true, stale: false,
+			mbr_slots_left: 0, mbr_full: true,
+			parts: [ { num: 1, part: 'nvme0n1p1', size_mb: 16, fs: 'ext2', fs_mb: 16, fs_short: false, in_use: '' },
+			         { num: 2, part: 'nvme0n1p2', size_mb: 1000, fs: 'ext4', fs_mb: 1000, fs_short: false, in_use: '' },
+			         { num: 3, part: 'nvme0n1p3', size_mb: 2048, fs: 'ext4', fs_mb: 2048, fs_short: false, in_use: '' },
+			         { num: 4, part: 'nvme0n1p4', size_mb: 1024, fs: 'ext4', fs_mb: 1024, fs_short: false, in_use: '' } ] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return FULL;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const txt = collect(env.v.spaceBox);
+		ck('黄条写明「MBR 分区表 4 个主分区已满，剩下 234.5 GiB 建不了新分区」',
+			txt.indexOf('MBR 分区表 4 个主分区已满，剩下 234.5 GiB 建不了新分区') >= 0);
+		ck('黄条写清替代办法（并进最后分区 + sfdisk -N 4 → e2fsck → resize2fs）',
+			txt.indexOf('并进最后分区') >= 0 && txt.indexOf('sfdisk -N 4') >= 0);
+		ck('头部显示槽位「MBR 主分区槽位已用 4/4」', txt.indexOf('MBR 主分区槽位已用 4/4') >= 0);
+		const maxBtn = findButton(env.v.spaceBox, '把最后分区 /dev/nvme0n1p4 扩到 241152 MiB');
+		ck('有「把最后分区 /dev/nvme0n1p4 扩到 241152 MiB」按钮（容量来自 last_max_mb，不写死）', !!maxBtn);
+		ck('满了以后不再有「新建分区并格式化 ext4」按钮', !findButton(env.v.spaceBox, '新建分区并格式化 ext4'));
+		ck('写明「MBR 的 4 个主分区槽位已经用满，不能再新建分区」',
+			txt.indexOf('4 个主分区槽位已经用满，不能再新建分区') >= 0);
+		// 点「扩到最大」→ 确认弹窗 → 发 grow nvme0n1 241152 --bg（没填输入框也能用）
+		await maxBtn.attrs.click();
+		await flush(4);
+		ck('弹窗标题是调整 /dev/nvme0n1p4', env.modal.modal && env.modal.modal.title.indexOf('调整 OVN 分区 /dev/nvme0n1p4') >= 0);
+		const mtx = collect(env.modal.modal.content);
+		ck('弹窗写明「从 1024 MiB 扩到 241152 MiB」+「盘尾未分配空间会全部用掉」',
+			mtx.indexOf('从 1024 MiB 扩到 241152 MiB') >= 0 && mtx.indexOf('盘尾未分配空间会全部用掉') >= 0);
+		ck('确认前没发 grow', !env.calls.some(function(c) { return / grow /.test(c); }));
+		const okBtn = findButton(env.modal.modal.content, '确认调整大小');
+		await okBtn.attrs.click();
+		await flush(6);
+		ck('确认后发 `grow nvme0n1 241152 --bg`',
+			env.calls.some(function(c) { return /grow nvme0n1 241152 --bg$/.test(c); }));
+	}
+	{
+		// 还剩 1 个槽位（第 4 个）→ 提前警告，但仍允许新建（不拦）
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const ONE = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 243174, free_sectors: 497984000, last_num: 3, last_part: 'nvme0n1p3',
+			last_fs: 'ext4', last_size_mb: 2048, last_fs_mb: 2048, fs_short: false, fs_short_n: 0,
+			fs_short_parts: [], last_max_mb: 242176, last_in_use: '', growable: true, stale: false,
+			mbr_slots_left: 1, mbr_full: false,
+			parts: [ { num: 1, part: 'nvme0n1p1', size_mb: 16, fs: 'ext2', fs_mb: 16, fs_short: false, in_use: '' },
+			         { num: 2, part: 'nvme0n1p2', size_mb: 1000, fs: 'ext4', fs_mb: 1000, fs_short: false, in_use: '' },
+			         { num: 3, part: 'nvme0n1p3', size_mb: 2048, fs: 'ext4', fs_mb: 2048, fs_short: false, in_use: '' } ] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return ONE;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const txt = collect(env.v.spaceBox);
+		ck('还剩 1 槽位 → 提前警告「MBR 还剩 1 个主分区槽位（第 4 个，也是最后一个）」',
+			txt.indexOf('MBR 还剩 1 个主分区槽位（第 4 个，也是最后一个）') >= 0);
+		ck('警告里说明后果（再建就不能新建 / 只能扩最后分区）',
+			txt.indexOf('就再也不能新建分区了') >= 0 && txt.indexOf('把最后分区扩到最大') >= 0);
+		ck('还剩 1 槽位时仍然能新建（按钮在）', !!findButton(env.v.spaceBox, '新建分区并格式化 ext4'));
+		ck('新建区写明「MBR 还剩 1 个主分区槽位」', txt.indexOf('MBR 还剩 1 个主分区槽位') >= 0);
+	}
+	{
+		// GPT 盘：没有 4 主分区限制 → 不出现任何 MBR 黄条
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const G = { status: 'ok', disk: 'nvme0n1', table: 'gpt', total_mb: 244198,
+			free_mb: 243174, free_sectors: 497984000, last_num: 4, last_part: 'nvme0n1p4',
+			last_fs: 'ext4', last_size_mb: 1024, last_fs_mb: 1024, fs_short: false, fs_short_n: 0,
+			fs_short_parts: [], last_max_mb: 241152, last_in_use: '', growable: true, stale: false,
+			mbr_slots_left: -1, mbr_full: false,
+			parts: [ { num: 1, part: 'nvme0n1p1', size_mb: 16, fs: 'ext2', fs_mb: 16, fs_short: false, in_use: '' },
+			         { num: 2, part: 'nvme0n1p2', size_mb: 1000, fs: 'ext4', fs_mb: 1000, fs_short: false, in_use: '' },
+			         { num: 3, part: 'nvme0n1p3', size_mb: 2048, fs: 'ext4', fs_mb: 2048, fs_short: false, in_use: '' },
+			         { num: 4, part: 'nvme0n1p4', size_mb: 1024, fs: 'ext4', fs_mb: 1024, fs_short: false, in_use: '' } ] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return G;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const txt = collect(env.v.spaceBox);
+		ck('GPT 盘不出现 MBR 黄条 / 槽位计数', txt.indexOf('MBR 分区表 4 个主分区已满') < 0 &&
+			txt.indexOf('MBR 主分区槽位已用') < 0 && txt.indexOf('MBR 还剩') < 0);
+		ck('GPT 盘仍可新建分区（4 个分区也不拦）', !!findButton(env.v.spaceBox, '新建分区并格式化 ext4'));
+	}
+	{
+		// MBR 满但最后分区在用（挂载）→ 黄条照出，但不给「扩到最大」按钮，写明原因
+		const BIG = [ { dev: 'nvme0n1', model: 'x', size_gib: 238.5, desc: 'x', parts: [] } ];
+		const FULL_U = { status: 'ok', disk: 'nvme0n1', table: 'dos', total_mb: 244198,
+			free_mb: 243174, free_sectors: 497984000, last_num: 4, last_part: 'nvme0n1p4',
+			last_fs: 'ext4', last_size_mb: 1024, last_fs_mb: 1024, fs_short: false, fs_short_n: 0,
+			fs_short_parts: [], last_max_mb: 241152, last_in_use: '挂载在 /mnt/0', growable: false,
+			stale: false, mbr_slots_left: 0, mbr_full: true, parts: [] };
+		const env = makeEnv(function(cmd, args) {
+			if (args[0] === 'list') return BIG;
+			if (args[0] === 'status') return STATUS;
+			if (args[0] === 'images') return CACHE_EMPTY;
+			if (args[0] === 'space') return FULL_U;
+			return {};
+		});
+		const data = await env.v.load();
+		env.v.render(data);
+		await flush(8);
+		env.v.sel = 'nvme0n1';
+		env.v.renderSpace();
+		const txt = collect(env.v.spaceBox);
+		ck('满 + 最后分区在用 → 黄条照出，但没「扩到最大」按钮',
+			txt.indexOf('4 个主分区已满') >= 0 && !findButton(env.v.spaceBox, '把最后分区'));
+		ck('写明原因（正在使用 /mnt/0）', txt.indexOf('正在使用（挂载在 /mnt/0）') >= 0);
+	}
+
 	console.log('======== 结果: PASS=' + pass + ' FAIL=' + fail + ' ========');
 	process.exit(fail === 0 ? 0 : 1);
 })();

@@ -592,6 +592,10 @@ def check_v067(entries):
         ('fs_mb\\":', "每个分区没带 fs_mb（页面只能标最后分区）"),
         ("resizefs <盘名> [分区号]", "resizefs 用法没写可选分区号"),
         ("没有第 $_lnum 个分区", "resizefs 指定不存在的分区号没报错"),
+        # v0.6.16（B1）：MBR 主分区槽位（全从分区表算）+ 满了给出「并进最后分区」的路
+        ('"mbr_slots_left":%s', "space 没报 mbr_slots_left（页面判断不了 MBR 还剩几个主分区槽位）"),
+        ('"mbr_full":%s', "space 没报 mbr_full（MBR 4 主分区已满时页面没法提示/给扩到最大的入口）"),
+        ("并进最后分区", "partadd 遇到 MBR 4 个主分区已满时没给出「并进最后分区」的 grow 命令"),
     ):
         if anchor not in sh:
             problems.append(f"g68-install 缺锚点 {anchor!r}：{why}")
@@ -634,6 +638,11 @@ def check_v067(entries):
         # v0.6.15：每个分区都扫，按钮在自己的分区行里
         ("扩到分区大小（", "分区行里没有「扩到分区大小（X → Y MiB）」按钮（非最后分区扩不了）"),
         ("非最后分区的按钮在上面的分区列表里", "黄条没说明非最后分区的按钮在分区列表那行"),
+        # v0.6.16（B1）：MBR 主分区槽位提示 + 一键把最后分区扩到最大
+        ("handleGrowMax", "MBR 满了以后没有「把最后分区扩到最大」的入口（一键 grow）"),
+        ("MBR 分区表 4 个主分区已满", "MBR 4 主分区已满时没有黄条提示（剩余空间建不了新分区）"),
+        ("把最后分区", "黄条里的按钮没写明「把最后分区 /dev/xxx 扩到 N MiB」"),
+        ("还剩 1 个主分区槽位", "MBR 还剩 1 个槽位（第 4 个分区）时没有提前警告"),
     ):
         if anchor not in js:
             problems.append(f"install.js 缺锚点 {anchor!r}：{why}")

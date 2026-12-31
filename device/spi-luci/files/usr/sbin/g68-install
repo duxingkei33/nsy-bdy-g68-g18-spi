@@ -12,6 +12,7 @@
 #    g68-install status                  上次/当前操作进度（JSON，给网页轮询）
 #    g68-install probe <路径>             本地文件在不在/多大（JSON；页面输入框失焦核对用）
 #    g68-install space <盘名>             盘尾还有多少未分配空间（JSON，只读；页面自动检测用）
+#                                        v0.6.16 起还报 mbr_slots_left / mbr_full（MBR 4 主分区槽位，全从分区表算）
 #    g68-install grow <盘名> <新大小MiB> [--bg]  把最后一个分区扩到**指定大小**（不再默认扩到最大；只能扩不能缩）
 #    g68-install partadd <盘名> <大小MiB> [--inode N] [--label NAME] [--bg]  新建分区并默认格式化 ext4（-I 推荐 4096）
 #    g68-install resizefs <盘名> [分区号] [--bg]  把该分区（不写 = 最后一个）的 ext4 **文件系统**扩到整个分区
@@ -680,6 +681,21 @@ space_json() {   # space_json <盘名>
 	case "$_lst" in ''|*[!0-9]*) _lst=0 ;; esac
 	case "$_lsz" in ''|*[!0-9]*) _lsz=0 ;; esac
 	_free=$(free_sectors "$_sd" "$_tbl" "$_pl")
+	# v0.6.16（B1）：MBR 主分区槽位 —— 全部从**读出来的分区表**算（表类型 + 编号 1..4 的分区个数），
+	#   不写死盘名/分区号/容量。dos 最多 4 个主分区（编号 1..4）；GPT 没这个限制 → slots_left=-1。
+	#   真机场景：immortalwrt 镜像自带 p1/p2/p3 + 用户新建的 p4 → 4/4 满，盘尾 237 GiB 建不了新分区，
+	#   只能并进最后分区（grow + resize2fs，数据保留）。
+	_mbr_prim=0; _slots=-1; _mbrfull=false
+	if [ "$_tbl" = dos ]; then
+		for _ml in $_pl; do
+			_mn=$(printf '%s' "$_ml" | cut -d: -f1)
+			case "$_mn" in ''|*[!0-9]*) continue ;; esac
+			[ "$_mn" -le 4 ] && _mbr_prim=$(( _mbr_prim + 1 ))
+		done
+		_slots=$(( 4 - _mbr_prim ))
+		[ "$_slots" -lt 0 ] && _slots=0
+		[ "$_slots" = 0 ] && _mbrfull=true
+	fi
 	_lfs=""; _lpart=""; _luse=""
 	if [ "$_lnum" -gt 0 ]; then
 		_lpart=$(part_bn "$_sd" "$_lnum")
@@ -736,9 +752,9 @@ space_json() {   # space_json <盘名>
 	_maxmb=0
 	[ "${_lnum:-0}" -ge 1 ] && _maxmb=$(( (_tot - _rsv - _lst) / 2048 ))
 
-	printf '{"status":"ok","disk":"%s","table":"%s","total_mb":%s,"free_mb":%s,"free_sectors":%s,"last_num":%s,"last_part":"%s","last_fs":"%s","last_size_mb":%s,"last_fs_mb":%s,"fs_short":%s,"fs_short_n":%s,"fs_short_parts":[%s],"last_max_mb":%s,"last_in_use":"%s","growable":%s,"stale":%s,"parts":[%s]}\n' \
+	printf '{"status":"ok","disk":"%s","table":"%s","total_mb":%s,"free_mb":%s,"free_sectors":%s,"last_num":%s,"last_part":"%s","last_fs":"%s","last_size_mb":%s,"last_fs_mb":%s,"fs_short":%s,"fs_short_n":%s,"fs_short_parts":[%s],"last_max_mb":%s,"last_in_use":"%s","growable":%s,"stale":%s,"mbr_slots_left":%s,"mbr_full":%s,"parts":[%s]}\n' \
 		"$(printf '%s' "$_sd" | jsq)" "$_tbl" "$(( _tot / 2048 ))" "$(( _free / 2048 ))" "$_free" \
-		"$_lnum" "$_lpart" "$_lfs" "$(( _lsz / 2048 ))" "$_lfsmb" "$_fsshort" "$_sn" "$_snp" "$_maxmb" "$(printf '%s' "$_luse" | jsq)" "$_grow" "$_stale" "$_pj"
+		"$_lnum" "$_lpart" "$_lfs" "$(( _lsz / 2048 ))" "$_lfsmb" "$_fsshort" "$_sn" "$_snp" "$_maxmb" "$(printf '%s' "$_luse" | jsq)" "$_grow" "$_stale" "$_slots" "$_mbrfull" "$_pj"
 }
 
 run_grow() {   # run_grow <盘名> <新大小MiB> —— 扩到指定大小（必须显式；只能扩不能缩；在用就拒）
@@ -964,9 +980,11 @@ run_partadd() {
 	_lsz=$(printf '%s' "$_last" | cut -d: -f3); _lsz=${_lsz:-0}
 	_rsv=0; [ "$_tbl" = gpt ] && _rsv=$(gpt_rsv "$_gd")
 	_want=$(( _szmb * 2048 ))
-	# 分区表限制：MBR 最多 4 个主分区（扩展分区不做，太容易把表搞坏）
+	# 分区表限制：MBR 最多 4 个主分区（扩展分区/逻辑分区还没做，见 v0.6.16 说明）
 	if [ "$_tbl" = dos ] && [ "$_lnum" -ge 4 ]; then
-		log "FAIL: 这是 MBR（dos）分区表且已有 4 个主分区 —— 不能再建（GPT 盘无此限制）"; echo 2 > "$STAT"; exit 2
+		log "FAIL: 这是 MBR（dos）分区表且已有 4 个主分区 —— 不能再建（GPT 盘无此限制）"
+		log "      盘尾未分配的空间可以并进最后分区用起来：grow $_gd $(( (_tot - _rsv - _lst) / 2048 ))（数据保留，sfdisk -N + resize2fs）"
+		echo 2 > "$STAT"; exit 2
 	fi
 	# 新分区从「最后一个分区结尾」按 1 MiB 对齐开始
 	_end=$(( _lst + _lsz ))

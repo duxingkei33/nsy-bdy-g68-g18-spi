@@ -588,5 +588,53 @@ FAKE_FS_GROW=0 sh "$T/g68-install" resizefs nvme0n20 >/dev/null 2>&1
 ck "不写分区号 → 还是扩最后分区 p3（已满→noop）" \
    "grep -q 'nvme0n20p3' \"$T/tmp/g68-install.log\" && grep -q '无需改动' \"$T/tmp/g68-install.log\""
 
+echo "== 25) v0.6.16（B1）：MBR 主分区槽位（mbr_slots_left / mbr_full）—— 全从分区表算，满了给「并进最后分区」的路"
+#  真机场景：immortalwrt 镜像自带 p1/p2/p3 + 用户新建的 p4（Docker，没占满）→ MBR 4/4 满，
+#  盘尾 237 GiB 建不了新分区。B1：space 报槽位，页面黄条 + 一键把最后分区扩到最大（grow + resize2fs）。
+mkdisk nvme0n21 "$TOTAL" "$P3"
+export FAKE_DISK=nvme0n21 FAKE_TABLE=dos
+unset FAKE_DUMP_PARTS
+sh "$T/g68-install" space nvme0n21 > "$T/out.json" 2>/dev/null
+ck "dos + 3 个主分区 → mbr_slots_left=1" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"mbr_slots_left\"]==1,d'"
+ck "dos + 3 个主分区 → mbr_full=false" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"mbr_full\"] is False,d'"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"; echo 0 > "$T/tmp/g68-install.state"
+sh "$T/g68-install" partadd nvme0n21 1024 --inode 4096 --label docker >/dev/null 2>&1
+ck "建第 4 个（最后一个槽位）→ 退出码 0" "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 0 ]"
+sh "$T/g68-install" space nvme0n21 > "$T/out.json" 2>/dev/null
+ck "4/4 满 → mbr_slots_left=0 / mbr_full=true" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"mbr_slots_left\"]==0 and d[\"mbr_full\"] is True,d'"
+ck "last_num=4 / last_part=nvme0n21p4" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"last_num\"]==4 and d[\"last_part\"]==\"nvme0n21p4\",d'"
+ck "last_max_mb=8092（按盘尾算，不是写死的容量）" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"last_max_mb\"]==8092,d[\"last_max_mb\"]'"
+ck "growable=true（满了也还能把最后分区扩到最大）" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"growable\"] is True,d'"
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"; echo 0 > "$T/tmp/g68-install.state"
+sh "$T/g68-install" partadd nvme0n21 100 >/dev/null 2>&1
+ck "再建第 5 个 → 退出码 2"               "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 2 ]"
+ck "日志写「4 个主分区」"                 "grep -q '4 个主分区' \"$T/tmp/g68-install.log\""
+ck "日志给出「并进最后分区」的 grow 命令（大小是算出来的 8092）" \
+   "grep -q 'grow nvme0n21 8092' \"$T/tmp/g68-install.log\""
+ck "被拒绝时没调 sfdisk --append"         "! grep -q -- '--append' \"$SHIMLOG\""
+# 页面那个「扩到最大」按钮 = grow <盘> <last_max_mb>：真跑一遍必须成功、尺寸到位、空间用尽
+: > "$SHIMLOG"; : > "$T/tmp/g68-install.log"; echo 0 > "$T/tmp/g68-install.state"
+sh "$T/g68-install" grow nvme0n21 8092 >/dev/null 2>&1
+ck "grow 到 last_max_mb → 退出码 0"       "[ \"\$(tail -1 \"$T/tmp/g68-install.state\")\" = 0 ]"
+ck "p4 尺寸 = 8092 MiB（$(( 8092 * 2048 )) 扇区）" \
+   "[ \"\$(cat \"$T/sys/block/nvme0n21/nvme0n21p4/size\")\" = $(( 8092 * 2048 )) ]"
+ck "e2fsck + resize2fs 都在 p4 上跑过"    "grep -q 'e2fsck -f -p .*nvme0n21p4' \"$SHIMLOG\" && grep -q 'resize2fs .*nvme0n21p4' \"$SHIMLOG\""
+sh "$T/g68-install" space nvme0n21 > "$T/out.json" 2>/dev/null
+ck "扩到最大后 free_mb=0 / growable=false / 槽位仍是 0" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"free_mb\"]==0 and d[\"growable\"] is False and d[\"mbr_slots_left\"]==0,d'"
+# GPT 盘没有「4 个主分区」这个限制 → slots_left=-1 / mbr_full=false（页面不该对 GPT 报 MBR 满）
+FAKE_TABLE=gpt sh "$T/g68-install" space nvme0n21 > "$T/out.json" 2>/dev/null
+ck "GPT（4 个分区）→ mbr_slots_left=-1 / mbr_full=false" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"mbr_slots_left\"]==-1 and d[\"mbr_full\"] is False,d'"
+ck "GPT 带 4 个分区时 last_num 照样是 4" \
+   "python3 -c 'import json;d=json.load(open(\"$T/out.json\"));assert d[\"last_num\"]==4,d'"
+export FAKE_TABLE=dos
+
 echo "======== 结果: PASS=$pass FAIL=$fail ========"
 [ "$fail" = 0 ]
